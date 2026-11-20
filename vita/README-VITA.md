@@ -70,10 +70,18 @@ The Vita's buttons are the PSP's. The game's own menus work as on the PSP (CROSS
 ## The settings menu
 
 Hold **SELECT + START** for half a second (or tap the **top-right corner of the touch screen**) while playing. The game pauses, a menu with
-two pages (Graphics, Performance) opens; UP/DOWN choose a row, LEFT/RIGHT change it, L/R switch page, CIRCLE or START close it.
+three pages (Graphics, Performance, Controls) opens; UP/DOWN choose a row, LEFT/RIGHT change it, L/R switch page, CIRCLE or START close it.
 Enemy density and view distance are on the Performance page: view distance changes at once, enemy density at the next mission.
 The choices are saved in `ux0:data/infected/settings.txt`. SELECT + START together with L or R is not the menu (that is the way out
 of the game). `SETTINGS.md` lists every option, what it costs and which ones need a restart.
+
+### Settings from version 1.0
+
+The menu of 1.0 wrote **every** row to `settings.txt`, so a player who only opened the menu has `gfx.antialiasing=off` in the file, the same as one who chose it.
+Version 1.1 has anti-aliasing **Auto** as its default. At the first start of 1.1 (`aa_auto.done` records that it ran), a `settings.txt` in which *every other
+row is at its default* has no choice in it, and its Off becomes Auto (`log.txt`: `settings: gfx.antialiasing off in settings.txt was the old default; it is now Auto`).
+A file in which anything else was changed keeps its Off, and so does a real FXAA or MSAA choice: the Off may have been chosen. (`gfx.antialiasing=off` in
+`config.txt` still decides for the run.)
 
 ## Where things are (`ux0:data/infected/`)
 
@@ -81,11 +89,12 @@ of the game). `SETTINGS.md` lists every option, what it costs and which ones nee
 | --- | --- |
 | `Infected.iso` | the game disc (yours) |
 | `config.txt` | optional settings of this port (below); read once at start |
-| `settings.txt` | the port's user settings (`key=value`), written by the in-game settings menu (every option of `SETTINGS.md`); delete it for the defaults |
+| `settings.txt` | the port's user settings (`key=value`), written by the in-game settings menu (every option of `SETTINGS.md`; it writes every row, chosen or not); delete it for the defaults |
+| `cpu_clock_500.done`, `aa_auto.done` | markers: the start that moved an old 1.0 `perf.cpu_clock=444` to 500 MHz, and an untouched 1.0 `gfx.antialiasing=off` to Auto (see "Settings from version 1.0" below). Delete one to run its check again |
 | `texpack_2x.bin`, `texpack_4x.bin` | optional HD texture packs (yours to copy; the menu row "HD textures" turns on when one is there). `texpack_4x.bin` is the **mixed** 4x pack (about 98 MB) |
 | `log.txt` | the log of the **last** run (rewritten each start); send it with any report |
 | `ms0/PSP/SAVEDATA/ULUS10054xxxx/` | the game's save data (the PSP memory stick is emulated by the folder `ms0/`); a copy of a PSP save folder dropped in works |
-| `shader_cache/v2/{v,f}/XX/<hash>.gxp` | compiled shaders, one file per GLSL source |
+| `shader_cache/v3/{v,f}/XX/<hash>.gxp` | compiled shaders, one file per GLSL source (`v2/` is the 1.0 build's: the two sit side by side) |
 | `dumps/` | GE dumps for `bench=ge_replay` (below) |
 | `pad.script` | optional scripted input (`pad_script_file=pad.script`) for unattended runs |
 
@@ -100,9 +109,16 @@ Everything has a default; the file is only needed to change something.
 | --- | --- | --- |
 | `threaded_renderer` | `1` | `0` runs the game, display lists and drawing on one core as in the first build. The user-facing switch is `perf.threaded_renderer=split/on/off` in `settings.txt` (the menu's Renderer thread; the Vita's default is Split); this key overrides it with on or off (restart needed) |
 | `log_sync` | `0` | flush `log.txt` after every line (slower; use it to find a crash) |
+| `log_async` | `1` | `log.txt` is written by a thread of its own (core 2, lowest priority): callers copy their line into a 256-line queue and go on; a full queue drops the new line and says so (`[log] N line(s) dropped`). `0` writes in the caller (as before). `log_sync=1` always writes in the caller. The `[stab]` line shows `log async queued= dropped= maxq=` |
+| `stdio_lock`, `fopen_lock` | `1`, `1` | one lock around the C stdio writes (`printf`, `fprintf`, `fwrite`, ... from the audio, GL and guest threads shared newlib's `FILE` and could corrupt the heap) and around `fopen`/`freopen`/`fclose` (two threads could be handed the same free `FILE`). Applies to every caller, libraries included (`--wrap` at link time). The `[stab]` line shows `stdio locked= opens= wait<=us openhold<=us`. `0` takes the lock off |
+| `power_tick` | `1` | `sceKernelPowerTick` (auto suspend, OLED off, OLED dimming) about once a second while the game runs, and whenever the game itself asks (movies, attract loops); the screen no longer dims in a movie. `0` leaves the console's own timers alone. `[stab]`: `power ticks=` |
+| `resume_handling` | `1` | a power callback; after the console slept: the ARM clock is put back and measured, core 3 is probed again, the audio port is checked and opened again if dead, the disc image is opened again before its next read, and a file the app reads (HD movies, HD textures) whose read fails is opened again once (`file: ... read failed, opened again`). Log: `suspend N`, `resume N: ...`; `[stab]`: `suspends= resumes= clock_after=` |
+| `audio_fade`, `audio_cushion` | `1`, `1` | a gap in the audio (the device wanted more than the game had written) is run down from the last sample over 2 ms and the sound after it comes in from zero, instead of a click; a gap under 250 ms counts as an underrun and makes the margin a restarted sound starts ahead of the device 20 ms longer (up to 128 ms; 20 ms shorter after every 30 s without one). `[stab]`: `audio underruns= cushion=`, and `underruns=` of the `[stat]` line |
+| `audio_retry` | `1` | when `sceAudioOutOutput` fails (sleep, Home) the port is released and opened again and the period is played once more; `[stab]`: `port_reopens=` |
+| `core3_retries`, `core3_watchdog` | `6`, `1` | the probe of core 3 is tried up to 6 times (8 ms apart); the audio pump on core 3 reports periods that come three times too late (`core3 watchdog:` lines) and moves to core 2 after three in a row |
 | `fatal_wait` | `1` | the error screen waits for START; `0` shows it for three seconds then exits |
 | `watchdog` | `8` | seconds without a flip before `[watchdog]` lines are logged (0 = off) |
-| `clocks` | `1` | set CPU/GPU/bus to the maximum clocks |
+| `clocks` | `1` | set CPU/GPU/bus to the maximum clocks, and keep the PSVshellPlus 500 MHz profile (`ur0:data/PSVshell/profiles/INFC00001`) in place for `perf.cpu_clock` (a change acts from the next start; `log.txt`: `500 MHz from the next start`, `PSVshellPlus profile ... written`; a profile of your own is left alone) |
 | `hud` / `overlay` | `0` / | on-screen status text; `overlay=cpu` or `composite` |
 | `trace_hle=N` / `hle_top=N` / `dump_threads=N` / `stats_hle=1` | off | diagnostics (first N system calls, the N most called ones each second, a thread table every N seconds, timing of system calls) |
 | `verify_iso=1`, `iso_sha256=<hex>` | off | hash the whole ISO at start and compare |
@@ -115,6 +131,13 @@ Everything has a default; the file is only needed to change something.
 | `gl_compact_vertices` | `1` | 3D draws are written without the vertex fields their shader does not read (24 or 36 bytes a vertex instead of 40); `0` writes the whole vertex. Same pictures on the PC replay; unmeasured on the console |
 | `gl_scratch_buffers` | `1` | draw from vitaGL's per-frame GPU memory instead of client arrays (no per-draw copy and index scan); `0` turns it off |
 | `gl_vgl_skip_redundant` | `1` | vitaGL leaves out GXM program, texture and vertex-stream calls that set what the draw before set (our vitaGL patch 0003). Measured: vitaGL's draws 4.2 ms a frame against 4.6-7.4, fps within the run-to-run spread (31.5 against 30-31), pictures right. `0` sets everything for every draw |
+| `gl_blend_elide` | `1` | a draw whose blend cannot change the colour (SRC_ALPHA/ONE_MINUS_SRC_ALPHA with the alpha always 255, or ONE/ZERO) is drawn with blending off: same picture, less work for the tile GPU. Exact rules only (no rounding); `0` blends as before. `[perf]` shows `blend draws N, off M (K kpx)` |
+| `gl_alpha_census` | `1` | counts (never reorders) alpha-tested draws that come before an opaque draw over the same area: `[perf]` `discard-before-opaque N (K kpx)`. `0` stops counting |
+| `gl_target_precreate` | `1` | every render target and post-effect texture (FXAA, the 85% scene twin, post effects) is made when the display target is, not at first use; a target that cannot be made logs one line and the effect is skipped. `[gl] made late` names anything made during play. `0` makes them on first use |
+| `gl_warm_check` | `1` | at the end of the start-up warm-up: `[gl] warm-up check: OK` or `INCOMPLETE` (every program of `shader_cache/variants.txt`, the FXAA fast, scene-scale and blend-elide programs was linked from the cache); a shader compiled on the device logs `[gl] shader compiled on the device`, and one linked during play `[gl] program linked during play`; `[perf]` shows `late: shaders N targets M` |
+| `gl_vgl_gc_pause_ms` | `16` | after a failed GPU allocation vitaGL waited a whole second (up to four times) for its garbage collector (our vitaGL patch 0005); now it waits at most this many milliseconds, leaving as soon as the cycle is done. `0` keeps the second |
+| `gl_scene_depth_trim` | `1` | a framebuffer scene that starts with a full depth clear skips loading the old depth (our vitaGL patch 0007). The release vitaGL never loads depth, so here it only counts (`[vgl] depth ... trimmed=`) |
+| `gl_scene_mask_skip` | `0` | experiment, off: leaves out the full-target mask-update draw at the start of a scene without scissor. Not proven picture-safe; compare on the console (`[vgl] mask quads skipped=`) |
 | `gl_timing=N`, `gl_gpu_timing=1` | off | every N frames a `[gl-time]` line: where the GL thread's time goes (`submit()` as a whole with the `append` into scratch memory and the `flush` inside it, draws, uploads, read-backs, present; the extra clock reads cost about 3 ms a frame); with `gl_gpu_timing` the present also waits for the GPU, which shows its backlog |
 | `gl_fill_test=1`, `gl_null_draw=1` | off | bottleneck tests: every draw cut to 2x2 pixels (no fill or shading left), or no draw calls at all |
 | `gl_display_scale_percent` | `0` | the display drawn at this percentage of the PSP's size (150 = 720x408); `perf.resolution` in the menu sets 150 |
@@ -122,6 +145,19 @@ Everything has a default; the file is only needed to change something.
 | `ge_split_slots`, `ge_split_presents_ahead` | `1024`, `1` | the split's draw ring and how many presents the walker may be ahead of the GL thread (more of either measured no faster) |
 | `ge_split_early_sync` | `0` | `1`: a GE job counts as done once the walker is through it, not once it is drawn, so the game's `sceGeDrawSync` waits less. Measured slower (27 against 30 fps: the GL thread, already the busiest, then runs at 100 %) and a texture the game rewrites right after the sync may show its new contents a frame early |
 | `atrac_ahead` | `1` | the game's ATRAC3plus music and voice: the frame after the one the game just took is decoded on the helper core (core 3 when the system lets the game use it, else core 2) while the game runs on, so the next request only copies samples (about 3 ms a frame was spent decoding on the game's core in mission 1). Same samples as decoding in place (83,709 requests compared on the PC); unmeasured on the console. `0` decodes on the game's core as before |
+| `gl_alpha_elide` | `1` | the alpha test of a draw whose fragments cannot fail it (every alpha 255: opaque vertices or material, an opaque texture) is dropped, so its program has no `discard`; same pictures (PC replay); `0` keeps every test. Unmeasured on the console |
+| `gl_alpha_elide_range` | `1` | with `gl_alpha_elide`: the wider rule, alpha bounded as an interval (a constant fade of an opaque texture passes "greater than 0" too); `0` goes back to "every fragment at alpha 255" only |
+| `gl_fxaa_quality` | `fast` | the FXAA pass (Anti-aliasing FXAA, and Auto when it is on): `fast` is 5 texture reads for a flat pixel and 7 for an edge pixel, `high` the first version (9 for every pixel, 4 of them dependent). The fast one is not yet measured on the console |
+| `gl_aa_auto` | `1` | what the menu's Anti-aliasing **Auto** does: `1` FXAA while the renderer has room for it and off while it does not (below), `0` Auto means Off (the behaviour before Auto existed), `2` Auto means FXAA always (to compare). `gfx.antialiasing=off` (or `fxaa`) fixes the menu row itself |
+| `gl_aa_auto_retry_s`, `gl_aa_auto_need_idle_us` | `10`, `3000` | Auto's quiet time before FXAA is tried again after going off (seconds), and how long the GL thread must sleep per frame for want of work (microseconds) for FXAA to be tried. A try that fails within 6 s doubles the first (up to 80 s) and raises the second (up to 9000) |
+| `gl_scene_scale` | `1` | the last rung of Auto: when FXAA is already off and the GPU still cannot keep up, the 3D scene is drawn at `gl_scene_scale_percent` of the display size and enlarged before the HUD (HUD and menus stay full size); back to full size after the same quiet time as FXAA. `0` never, `2` always (to compare) |
+| `gl_scene_scale_percent`, `gl_scene_scale_retry_s`, `gl_scene_scale_need_idle_us` | `85`, `10`, `3000` | the size of the scaled scene, and the back-off and headroom rules of that rung (same meaning as the `gl_aa_auto_*` pair) |
+| `hd_recolour_dxt`, `hd_recolour_check` | `1`, `0` | recoloured HD textures are kept as DXT1/DXT5 (8 times smaller than RGBA8) instead of RGBA8; `0` restores RGBA8. `hd_recolour_check=1` logs the PSNR of each encode |
+| `io_cache`, `io_cache_mb`, `io_cache_ahead`, `io_cache_worker` | `1`, `8`, `4`, `1` | disc reads go through a cache of 64 KiB blocks (`io_cache_mb` MiB, least recently used out first) that has its own file handle, and a worker thread (on core 3 when the application may use it, else core 2, at low priority) reads blocks ahead of a sequential reader (`io_cache_ahead` blocks) and where the game's own UMD read-ahead command says it will read soon. The bytes are the file's. Reads of 1 MiB or more skip the cache. `io_cache=0` reads the disc as before (one seek and read on the game thread); `io_cache_worker=0` keeps the cache and drops the read-ahead. A failed read is tried once more after the file was opened again |
+| `ui_boot_art` | `1` | the start-up and error screens are drawn on the disc's own pictures: `PSP_GAME/PIC1.PNG` (480x272, enlarged to 960x544 with a bicubic filter, dimmed) and `PSP_GAME/ICON0.PNG` (144x80, enlarged 2x, as the logo). They are read from the disc image after its `BOOT.BIN` was checked and cached in `ux0:data/infected/art/boot_art.bin`, so the next start shows them at once. Nothing of the game is in the package. No disc image yet, or a disc without those files: the text-only screen. `0` always text only |
+| `present_vblank_lock` | `0` | with a 30 frames a second cap (the menu's Frame cap) every present is held for two display vblanks (vitaGL's swap interval 2) instead of one, so pictures cannot come at 1-3-2 vblank spacings. Off until the console shows it helps (below). At the 60 cap it changes nothing |
+| `gl_ui_upscale` | `1` | small HUD textures that look like pixel art are enlarged by MMPX once, so the HUD is not blurred at 960x544; `0` leaves them alone |
+| `gl_prewarm` | `1` | the shader programs earlier runs used (and the FXAA program, when FXAA or Auto may use it) are linked while the renderer has nothing to draw (the logos); `0` links every program at its first draw |
 | `gl_skip_invisible` | `1` | draws whose every fragment has alpha 0 and that then change nothing (a sprite or effect faded out) are not sent to vitaGL. About 2 draws a frame in the mission-1 replay, pictures identical; `0` draws them |
 | `hd_async` | `1` | HD replacement textures are read from the memory card by a thread of their own; the original is drawn until the replacement arrives (a frame or two). `0` reads them on the GL thread as before: every HD texture from its first frame, and a 5-60 ms hitch each time a new one appears |
 | `cost_probe` | `1` | the start-up `costs:` line (what a clock read, an event signal, a mutex and `thread_local` cost on this console; a few ms) |
@@ -139,9 +175,12 @@ Everything has a default; the file is only needed to change something.
 
 ## Reading log.txt
 
-* Start of the file: build date, config actually used, the settings list (the HD row can read `greyed: No texture pack installed.` there even when a pack is in place: it is printed before the renderer looks for the packs; the `[hdtex] mode ... pack of N textures` line and the menu are right), memory line (`mem user_free=... heap=.../...`), `shader cache: N shipped file(s) copied`,
+* Start of the file: build date, config actually used, the settings list (the HD row reads `usable` when a texture pack is in the data folder, `greyed: No texture pack installed.` when none is), memory line (`mem user_free=... heap=.../...`), `shader cache: N shipped file(s) copied`,
   the ISO check, `threaded renderer: guest executor on core 0, GE thread on core 1` (or `off`), and `[gl] program ... linked`
   lines (one per shader variant as the game first uses it, with the number of variants so far).
+* `[vgl] scenes display=.. fbo=.. begin_ms=.. | mask quads .. | depth .. | shaders cache=.. compiled=.. failed=.. | alloc_fail=.. gc_pauses=..`: once a second, vitaGL's own counters since the start (patches 0005-0007): scenes begun and the time beginning them, mask-update draws, shaders from the cache against compiled on the device, failed GPU allocations and the garbage collector waits. If a scene cannot begin after eight tries the log has `GL: FATAL sceGxmBeginScene refused` and the app returns to the home screen instead of freezing.
+* Near the start, `[gl] speed features: specialize=1 alpha_elide=1/1 skip_invisible=1 compact_vertices=1 vgl_skip_redundant=1 scratch_buffers=1 merge=1 ui_upscale=1 prewarm=1 fxaa_quality=fast aa_auto=1`: the drawing speed-ups as this run has them (the player build has all of them on; a `0` means a `config.txt` line turned it off). `[gl] warm-up: the FXAA program is ready, N ms` says the Auto/FXAA shader was made during the logos.
+* `[aa] auto: fxaa off (gpu late: frame 52.1 ms, present 9.3 ms, gl lag 15.2 ms, skipped 0; next try in 10 s, room needed 3.0 ms) [change 1]` and `[aa] auto: fxaa on (quiet and the gl thread has room, last frame 33.4 ms) [change 2]`: Auto's decisions (anti-aliasing Auto only). A few lines at the start of a mission are normal; a stream of them (more than a few a minute) is a scene the GPU cannot afford with FXAA, and a sign to look at `[stat]`'s `aa=` figures.
 * Once a second: `[stat] ... t=61s flips=3571(+30) presented=30 frame=33.6ms ge=split:walk 73% gl 89% | ms/frame guest=22.4 hle=off gewalk=24.7 (vertex=N.N) glsubmit=0.0 present=1.7 decode=3.2 audio=0.5 io=0.0 idle=7.5 (gesync=8.4 flipwait=0.0) | splitwait=0.0 walkidle=9.2 glidle=3.7 | draws/f=719 gl_draws/f=383 | switches/s=... | audio q=... underruns=0(+0)`.
   `flips(+N)` is the game's frames in the last second. `ge=split:walk 73% gl 89%` is how busy the two renderer threads were
   (a thread is busy whenever it is not asleep: `walkidle`/`glidle` are their sleeps, `splitwait` the walker waiting for the GL
@@ -149,6 +188,8 @@ Everything has a default; the file is only needed to change something.
   then part of the frame). `guest` is the game's own busy time: the frame less what it slept (`idle`), of which `gesync` waited in
   `sceGeDrawSync`/`sceGeListSync` for the renderer and `flipwait` at a flip for a renderer frames behind. The thread nearest 100 %
   is the bottleneck. `(vertex=N)` is the part of `gewalk` spent decoding (and skinning) the draws' vertices; it is already inside `gewalk`, not beside it.
+  After `ss=`/`aa=` the line has `| ioc=hit 31 miss 2 wait 0 pf 18 err 0` (the disc cache, this second, in 64 KiB blocks: found, read by the game thread, found being read by the worker, read ahead by the worker, failed even after a reopen; absent with `io_cache=0`; `io=` is still the game thread's milliseconds per frame in disc reads) and `| pace=0/29/1/0 lock=1`: presents of this second that came 1, 2, 3 or 4 or more display vblanks after the one before, and the swap interval in use (`lock=2` is `present_vblank_lock`). Every 10 s the log also gets `[pace] 10.0s: 299 presents, vblanks between presents: 1:0 2:290 3:9 4+:0 (same vblank:0) mean 2.03, swap interval 1`.
+  With anti-aliasing Auto the line ends with `| aa=auto:on(off 1, on 1)`: FXAA on or off now, and how many times Auto has switched it off and back on since the start. While the last rung of Auto is in use (`gl_scene_scale`, not `0`) the line also has `| ss=full(down 0, up 0, 0 frames)`: whether the 3D picture is drawn at the smaller size now (`scaled`) or at full size (`full`), how often Auto went down to the smaller size and back, and how many frames were drawn small.
   `[split] walker on core 2, GL on core 1; 1024 draw slots, ...` once at start says the split is running, and
   `[split] thread_local storage is shared between threads` would mean a build whose C++ runtime is single-threaded (VITAGL_NOTES.md section 4).
   `[gl-time] slow texture upload 11.2 ms: 0x... 256x128 format 5 ... | HD replacement ... | pack read 0.0 ms, GPU waits 0.0 ms`: an upload that
@@ -159,6 +200,24 @@ Everything has a default; the file is only needed to change something.
   function with `arm-vita-eabi-addr2line -e infected.elf 0x...`.
 * `quit requested from the pad`, `runtime stopped: ...`, `clean exit` end a normal run. `FATAL:` lines come with an error screen.
 * `[savedata]` lines show save loads and writes with their paths.
+
+## Present pacing, and the A/B session
+
+`[pace]` and `pace=` measure what the display shows, whatever the game thinks it did: at every present (`vglSwapBuffers` returned) the platform reads the display's vblank counter and counts the vblanks since the present before. A 30 fps game on a 60 Hz display should show `2` every time. 3s mixed with 1s are the uneven 30 (a 33 ms picture between 50 ms ones). Measured at the time the swap returns, which with the display queue full is when a buffer came free; a swap that waits for the GPU shows as a 3 or 4+ and so does a slow frame, so read it beside `frame=`.
+
+What the console session should compare (`present_vblank_lock=0` against `1`, with the menu's frame cap at 30, in mission 1):
+* the `[pace]` lines: with `0`, how many `1` and `3` there are per 10 s; with `1` there should be none (the swap waits two vblanks), and `4+` must not grow (a frame that missed its two vblanks);
+* fps median, p5 and the 1 % low of `bench=play` (the A/B runner below), and how it feels: judder in pans of the camera;
+* the input: `lock=2` adds up to one vblank of delay to a present that missed its slot. If the fps median drops by more than the noise, leave it off.
+vitaGL at the pinned commit (`e119b3e`) keeps one swap interval for its display queue thread (`sceDisplayWaitVblankStartMulti(interval)` after each frame is shown); `eglSwapInterval(display, n)` sets it (the display argument is unused), `vglWaitVblankStart(true)` is the same as 1.
+
+`vita/tools/ab_session.sh` is the unattended A/B session for one visit to the console (the Mac's bash, curl and python3; vitacompanion running; the game, a disc image and the bot's memory-stick profile in place):
+```
+vita/tools/ab_session.sh --vita 192.168.1.50 --rounds 3 --seconds 240
+vita/tools/ab_session.sh --vita 192.168.1.50 --only io_cache,present_vblank_lock --rounds 5
+vita/tools/ab_session.sh --dry-run          # the plan, nothing touched
+```
+For each pair of `vita/tools/ab_variants.txt` (`base:` lines for every run, `pair: name | A: lines | B: lines`; add your own) it writes `config.txt`, launches the game, lets `bench=play` play mission 1 for `--seconds`, waits for `clean exit` in the log (then `destroy`), pulls `log.txt`, and alternates A, B, A, B over the rounds so the run-to-run noise (about 1 fps) lands on both sides. At the end `ab_report.py` prints fps median, p5 and 1 % low per variant, the disc cache hit rate, the pace shares and, per pair, B - A with a 95 % bootstrap interval over the rounds (three or more rounds). It reads and writes only `ux0:data/infected/config.txt`, `settings.txt` (copied, restored if it changed) and `log.txt`; never `ux0:app/*/sce_sys` and never the saves. `config.txt` is put back at the end and on Ctrl-C. The results (`manifest.tsv`, `runs/N.log`, `report.txt`) stay in `ab_session_<date>/`. `vita/tools/test/test_ab_session.sh` tests all of it against a pretend console.
 
 ## Benchmarks (what to send back)
 

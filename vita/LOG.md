@@ -18,7 +18,7 @@ Third-party trees live in `third_party/` and build output in `build/`, `sysroot/
 
 | What | URL | Version |
 |---|---|---|
-| vitaGL | https://github.com/Rinnegatamante/vitaGL | `dca4b9d143290d78ec043131a19be36c78cdc7b5` (2026-10-07, "Fix alignment issue and add mips support to paletted textures."), unmodified |
+| vitaGL | https://github.com/Rinnegatamante/vitaGL | `e119b3ec158067725659a25b650ebb8f537d1e8f` ("Add HAVE_ACCURATE_MSAA for per-fbo MSAA settings."; was `9bf3e3f4e55efd1f4a191b179144f7f9a98cd925` until 6 Nov 2026, see "6 Nov 2026" below) plus `scripts/patches/vitagl-0001..0004` (was `dca4b9d143290d78ec043131a19be36c78cdc7b5`, 2026-10-07, until 30 Oct; see "30 Oct 2026" below) |
 | vitaShaRK | https://github.com/Rinnegatamante/vitaShaRK | `df24065e65098b2d1ac533760109ad4367573f28` |
 | SceShaccCgExt | https://github.com/Rinnegatamante/SceShaccCgExt | `102192366c25fe7b8fec073d665494b6172605c3` |
 | math-neon | https://github.com/Rinnegatamante/math-neon | `0faab814782c071ff4015527f1ca955ab1ccc470` |
@@ -136,9 +136,63 @@ Library sizes (sysroot): `libvitaGL.a` 6,398,508 B, `_debug` 6,831,756 B, `_fast
   `dir_copy_tree` now `sceIoRemove` the target first.
 * `log_sync` in `selftest.cfg` could never take effect (the config is read after platform init): `plat::log_set_sync()` added.
 
+## 30 Oct 2026 - vitaGL moved from `dca4b9d` to `9bf3e3f`
+
+* Pin in `scripts/fetch-third-party.sh`; the patches (`scripts/patches/vitagl-000{1..4}-*.patch`) applied to the new base in order.
+  0001 and 0002 unchanged, 0004 only shifted (`vitaGL.h` hunk 1161 -> 1171), **0003 changed**: `vgl_gxm_state_touched()` also marks
+  `dirty_shader_vert_unifs` / `dirty_shader_frag_unifs`, because upstream's `glUseProgram` no longer does when the program is unchanged and the
+  clear, blit, scissor-mask and fixed-function paths reserve the default uniform buffers (reasons: `VITAGL_NOTES.md` section 14).
+  **0005 dropped**: upstream `76f43e6` is the same change.
+* Libraries rebuilt with the default variants (`build-sysroot.sh`, release vitaGL + FFmpeg nopt); the app with `app/build.sh --lean-lib ...`.
+  Splashscreen: all variants still build with `NO_SPLASHSCREEN=1`, so upstream's new boot splash code is compiled out (checked in the object file).
+* The shader cache moved: vitaGL now uses `shader_cache/v3/{v,f}/XX/<16-digit hash>.gxp` (was `v2`, unpadded). `scripts/shader-cache-to-v3.sh`
+  converts the 1.0 cache (70 files, 10 of them with 15-digit names) for `build.sh --shader-cache`. The 1.0 eboot keeps using `v2`, the new one `v3`;
+  both folders may exist in `ux0:data/infected/shader_cache/`.
+* Upstream commits reviewed one by one against the port's GL calls: `VITAGL_NOTES.md` section 14. Expected gain is small and on the CPU side of the
+  GL thread (cheaper uniform uploads, `36219c3` and `6f56e3f`); nothing here was run on the console yet.
+
+**Console comparison (one session).** Everything except patch 0003 is compiled in, so the A side is the 1.0 `eboot.bin`:
+
+1. Keep `eboot_1.0.bin` (the `eboot.bin` of the 1.0 VPK) and `eboot_new.bin` (the new VPK's) side by side. Install the new VPK (VitaShell); the
+   install is the B side. To switch sides, copy the wanted file over `ux0:app/INFC00001/eboot.bin` (FTP or VitaShell) and start the game. Nothing else
+   differs between the two VPKs but the shader cache folder it ships (`v2` vs `v3`), and `ux0:data/infected` already has the `v2` one from 1.0.
+2. Same `config.txt` for every run, for example `bench=play`, `gl_timing=600` (`[gl-time]` lines: draws, uploads, swap) and no other change, so
+   `[play]` fps/low1%/`guest`/`ge` and `[gl-time]` are comparable. Run each side at least twice (the bot's game differs by about 2 fps a run).
+3. Runs, in this order, B first so a crash shows up early: B (new eboot); A (1.0 eboot); B with `gl_vgl_skip_redundant=0` (isolates patch 0003 in the
+   new library). Optional: B with `gl_scratch_buffers=0`.
+4. Before the first B run delete `ux0:data/infected/shader_cache/v3` if it exists, so the log shows the shipped files being copied
+   (`shader cache: 70 shipped file(s) copied`) and no `[gl] program ... linked` slow compiles at start.
+5. Look for: no vitaGL splash at start (first frames are the port's own), pictures equal to A in mission 1 (HUD, fades, post passes after clears),
+   `log.txt` without `vitaGL` errors, and the same `FINAL` line fields in `[play]`.
+
 ## Open (UNVERIFIED) items, each tied to a test
 
 See `VITAGL_NOTES.md` section 13 and `vita/README.md` section 7. Short form: `ATTRIBUTE2` honoured on 3.74 and the size of the user pool (T2), core indices
 reported by `sceKernelGetCpuId` and thread priority range (T4), BGM port at 44.1 kHz (T5), shader compiler memory and runtime GLSL on hardware (T6), FBO
 orientation / depth survival (T6/T7), per-draw CPU costs and the best path (T8), FFmpeg `pt` at runtime and decoder cost (T9), memory-card throughput (T10),
 SceVideodec/SceAvcdec usability next to the vitaGL pools (not exercised).
+
+## 6 Nov 2026 - vitaGL moved from `9bf3e3f` to `e119b3e`
+
+Three upstream commits: `fbb190f` (fixes a leak when a depth-stencil buffer with stencil is destroyed), `f10e8e6` (runtime warnings for
+dummy functions) and `e119b3e` (HAVE_ACCURATE_MSAA, per-FBO MSAA settings; **left off**, the port does not use MSAA). No change to the
+shader-cache hash or layout, so the v3 cache stays valid. Patches 0001-0004 were rebased (context only), except 0003: with the new
+`shared.h` the fragment-program setup exists in two variants (`#ifdef HAVE_ACCURATE_MSAA` and the plain one), and 0003 now routes both
+through `rs_set_fragment_program`. Built and checked on the PC only for the patch application; the console run is the first test of the
+new tree.
+
+## 6 Nov 2026 - polish-1.1: the two polish branches merged, loose ends
+
+* PortableKit patches re-exported as 0074 (HD recolours as DXT), 0075 (scene-scale rung in Auto, cull statistics) and 0076 (CPU clock row shows
+  the measured clock and why it is not 500); 76 patches. PC: all 49 PortableKit ctests pass; `settings_matrix.sh` on mission-1 dumps: all rows as the menu says;
+  replays of 100 mission-1 flips with `gl_scene_scale=0` are byte-identical to the default, with `=2` 98 of 100 frames are drawn smaller,
+  none went back at once, no 3D draw tested depth after the enlargement. `hd_recolour_dxt` from config.txt (INFECTED_HD_RECOLOUR_DXT)
+  reaches the HD loader: 7.81 MB resident with `0`, 3.29 MB with `1` on the same flips.
+* The status line has `ss=scaled|full(down N, up N, F frames)` next to `aa=` while the scene-scale rung is in use.
+* Direct present (drawing the last pass straight into the display framebuffer instead of the full-screen blit) was looked at and **not
+  done**: FXAA runs where the HUD starts and the HUD is drawn into the same target after it (0 of 100 replayed mission-1 frames ran FXAA at
+  present), the guest owns that target (copies, glow chain, read-backs, next frame), and the blit is the only place the counter and menu are
+  added. A switch that only helps frames without a HUD would not change what players see; nothing was changed.
+* 500 MHz: the kernel module (`vita/clock500`) was dropped before it was ever run. The game keeps the PSVshellPlus profile for itself in place
+  (`platform_vita.cpp`: `psvshell_installed`, `psvshell_profile_set`; temporary file, then rename; a profile that is neither of the two exact variants is left alone);
+  a new one acts from the next start; the row reads `444 MHz (500 from the next start)` or `444 MHz (500 needs PSVshellPlus)`.

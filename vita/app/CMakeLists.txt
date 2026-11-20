@@ -44,7 +44,7 @@ set(LIVEAREA_DIR "${CMAKE_BINARY_DIR}/livearea" CACHE PATH "generated LiveArea t
 set(RETROFLOW_DIR "${CMAKE_BINARY_DIR}/retroflow" CACHE PATH "RetroFlow pictures (COVERS/Homebrew/<id>.png, BACKGROUNDS/Homebrew/<id>.png); the app copies them to ux0:data/RetroFlow/ on its first start when RetroFlow is installed")
 set(NEWLIB_HEAP_MIB "176" CACHE STRING "_newlib_heap_size_user in MiB (see src/app_memory.cpp for the budget)")
 set(INFECTED_TEXT_PAD 0 CACHE STRING "bytes of padding in .text (build.sh sets it so vita-elf-create finds room after the code segment)")
-set(INFECTED_SHADER_CACHE_DIR "" CACHE PATH "a vitaGL shader cache (the shader_cache folder of a run: v2/v/XX/*.gxp, v2/f/XX/*.gxp) to ship in the VPK; it is copied to ux0:data/infected/shader_cache on the first start")
+set(INFECTED_SHADER_CACHE_DIR "" CACHE PATH "a vitaGL shader cache (the shader_cache folder of a run: v3/v/XX/*.gxp, v3/f/XX/*.gxp; a 1.0 cache with v2/ goes through vita/scripts/shader-cache-to-v3.sh first) to ship in the VPK; it is copied to ux0:data/infected/shader_cache on the first start")
 set(INFECTED_NO_GL OFF CACHE BOOL "build without the GL renderer (headless logging renderer only)")
 
 if(VITAGL_VARIANT STREQUAL "release")
@@ -116,6 +116,7 @@ set(APP_SOURCES
   src/app_main.cpp
   src/app_config.cpp
   src/app_log.cpp
+  src/app_stdio_lock.cpp
   src/app_memory.cpp
   src/app_ui.cpp
   src/app_status.cpp
@@ -125,6 +126,8 @@ set(APP_SOURCES
   src/app_settings.cpp
   src/app_hd_movie.cpp
   src/app_iso.cpp
+  src/app_boot_art.cpp
+  src/boot_art_core.cpp
   src/app_install.cpp
   src/app_bench.cpp
   src/sha256_stream.cpp
@@ -171,7 +174,9 @@ target_compile_definitions(infected PRIVATE ${PK_DEFS}
   # Our vitaGL has patch 0003 (scripts/patches): the GL renderer's vgl_skip_redundant setting can switch it on.
   PORTABLEKIT_VITAGL_SKIP_REDUNDANT=1
   # and patch 0004: the HD textures' compressed mip chains are reserved at level 0 (no wait for the GPU between levels).
-  PORTABLEKIT_VITAGL_RESERVE_MIPS=1)
+  PORTABLEKIT_VITAGL_RESERVE_MIPS=1
+  # and patches 0005 (bounded wait for the garbage collector, counters) and 0006/0007 (scene begin checked, scene counters and options).
+  PORTABLEKIT_VITAGL_STATS=1 PORTABLEKIT_VITAGL_SCENE=1)
 if(VITAGL_VARIANT STREQUAL "debug")
   target_compile_definitions(infected PRIVATE INFECTED_VGL_DEBUG=1)
 endif()
@@ -201,7 +206,9 @@ target_link_options(infected PRIVATE "LINKER:-u,g_lean_entry" "LINKER:-u,g_lean_
 # objects carry GIMPLE; the rest of the application is linked as before.
 option(INFECTED_LEAN_LTO "LEAN_LIB holds LTO objects" OFF)
 if(INFECTED_LEAN_LTO)
-  target_link_options(infected PRIVATE -flto=2 -flto-partition=balanced -O2 -fno-math-errno -ffp-contract=off
+  # -frandom-seed: without a fixed seed GCC seeds the LTO partitions from the clock/temporary names, and two links of the same
+  # objects differ in a few hundred bytes of code (builder/kit proves the kit's link is byte-identical to this one).
+  target_link_options(infected PRIVATE -flto=2 -flto-partition=balanced -frandom-seed=infected -O2 -fno-math-errno -ffp-contract=off
                       -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb)
 endif()
 # libgcc and libstdc++ decide whether the program has threads by a WEAK reference to pthread_cancel (gthr-posix.h,
@@ -219,6 +226,12 @@ target_link_options(infected PRIVATE "LINKER:-u,pthread_cancel" "LINKER:-u,pthre
   "LINKER:-u,pthread_cond_init" "LINKER:-u,pthread_cond_destroy" "LINKER:-u,pthread_create" "LINKER:-u,pthread_join"
   "LINKER:-u,pthread_detach" "LINKER:-u,pthread_equal" "LINKER:-u,pthread_self" "LINKER:-u,sched_yield"
   "LINKER:-u,pthread_mutexattr_init" "LINKER:-u,pthread_mutexattr_settype" "LINKER:-u,pthread_mutexattr_destroy")
+# One lock around the stdio calls that write and the ones that open and close files (src/app_stdio_lock.cpp): newlib's FILE is not
+# safe for two threads here. --wrap redirects every caller, the libraries included.
+target_link_options(infected PRIVATE
+  "LINKER:--wrap,printf" "LINKER:--wrap,vprintf" "LINKER:--wrap,puts" "LINKER:--wrap,putchar" "LINKER:--wrap,fprintf"
+  "LINKER:--wrap,vfprintf" "LINKER:--wrap,fputs" "LINKER:--wrap,fputc" "LINKER:--wrap,putc" "LINKER:--wrap,fwrite"
+  "LINKER:--wrap,fflush" "LINKER:--wrap,fopen" "LINKER:--wrap,freopen" "LINKER:--wrap,fdopen" "LINKER:--wrap,fclose")
 add_custom_command(TARGET infected POST_BUILD
   COMMAND sh -c "if ${CMAKE_NM} \"$1\" | grep -E '^ +w (pthread_|sched_)'; then echo 'error: pthread functions above are weak and undefined: add them to the -u list (vita/app/CMakeLists.txt)'; exit 1; fi" sh "$<TARGET_FILE:infected>"
   VERBATIM)

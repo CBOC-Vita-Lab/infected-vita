@@ -5,6 +5,7 @@
 #include "app_config.h"
 #include "platform.h"
 
+#include "gpu/hd_texture_pack.hpp"
 #include "kernel/kernel.hpp"
 #include "overlay/overlay_host.hpp"
 #include "settings/port_settings.hpp"
@@ -18,7 +19,16 @@ std::uint32_t g_applied_generation = 0;
 int g_applied_cpu_mhz = 0;       // the clock the settings asked for last (0 = nothing yet)
 int g_applied_vsync = -1;
 
+// The constructor greys the HD row ("No texture pack installed.") and the renderer lifts it when it first looks for the pack, which is
+// after the settings list is logged and after the first menu frame: look now, so the log and the menu are right from the start.
+void lift_hd_reason() {
+    port::Settings& s = port::settings();
+    if (s.unavailable_reason(port::Key::GfxHdTextures) != nullptr && portablekit::gpu::hd_pack_present(portablekit::gpu::hd_data_root()))
+        s.set_unavailable(port::Key::GfxHdTextures, nullptr);
+}
+
 void log_non_default() {
+    lift_hd_reason();
     port::Settings& s = port::settings();
     plat::logf("settings: %s (%s)", s.path().empty() ? "(no file)" : s.path().c_str(), s.dirty() ? "changed" : "as stored");
     for (std::size_t i = 0; i < port::kKeyCount; ++i) {
@@ -31,35 +41,49 @@ void log_non_default() {
 
 void apply() {
     port::Settings& s = port::settings();
-    // perf.cpu_clock: 444 (the retail maximum) or 500 (needs a plugin that lifts the limit; the setter's answer is logged).
-    // config.txt's clocks=0 keeps the application away from the clocks altogether.
+    // perf.cpu_clock: 444 (the retail maximum) or 500. 500 MHz comes from a PSVshellPlus profile for this title (ur0:data/PSVshell/profiles/INFC00001)
+    // that the game keeps in place: PSVshellPlus applies a profile when the app becomes active, so a profile written now acts from the next start.
+    // The system's user-mode setter stays at 444 either way, so the MEASURED clock decides, and the menu's row shows it (port::set_measured_cpu_clock).
+    // config.txt's clocks=0 keeps the application away from the clocks (and the profile) altogether.
     if (app::cfg_bool("clocks", true)) {
         const int want = (int)port::cpu_clock_mhz();
         if (want != g_applied_cpu_mhz) {
             g_applied_cpu_mhz = want;
-            if (want != 444) {
-                int applied = 0;
-                const int rc = plat::clock_set_arm(want, &applied);
-                // With a PSVshellPlus profile for this title (INFC00001) the clock runs at 500 while the system still reports 444 and
-                // the game's own requests are ignored: the measured clock decides, not the setter's answer.
-                const int measured = plat::clock_measure_mhz();
-                if (measured >= want - want / 20) {
-                    plat::logf("settings: the ARM clock runs at %d MHz (measured; the system reports %d)", measured, applied);
-                } else if (rc < 0 || applied != want) {
-                    plat::logf("settings: the ARM clock stays at %d MHz (%d MHz was refused by the system)", applied, want);
-                    if (applied != 0 && applied < want) (void)plat::clock_set_arm(444, &applied);
-                }
-            } else if (g_applied_generation != 0) {
-                int applied = 0;
-                (void)plat::clock_set_arm(444, &applied);   // back from 500
+            const bool installed = plat::psvshell_installed();
+            int written = 0;
+            if (installed) written = plat::psvshell_profile_set(want);
+            const int measured = plat::clock_measure_mhz();
+            port::set_measured_cpu_clock(measured);
+            port::set_cpu_clock_reason(nullptr, nullptr);
+            if (want != 444 && measured >= want - want / 20) {
+                plat::logf("settings: the ARM clock runs at %d MHz (measured; PSVshellPlus profile)", measured);
+            } else if (want != 444 && !installed) {
+                port::set_cpu_clock_reason("500 needs PSVshellPlus", "500 MHz needs PSVshellPlus (see INSTALL.md). The game stays at 444 MHz.");
+                plat::logf("settings: the ARM clock stays at %d MHz measured: 500 MHz needs PSVshellPlus, which is not installed", measured);
+            } else if (want != 444 && written == 1) {
+                port::set_cpu_clock_reason("500 from the next start", "500 MHz from the next start (PSVshellPlus applies its profile when the game starts).");
+                plat::logf("settings: 500 MHz from the next start (the PSVshellPlus profile was written; the clock measures %d MHz now)", measured);
+            } else if (want != 444 && written == -1) {
+                port::set_cpu_clock_reason("your PSVshell profile", "The game found a PSVshellPlus profile of your own for it and left it alone.");
+                plat::logf("settings: the ARM clock stays at %d MHz measured: the PSVshellPlus profile for this game is the player's own", measured);
+            } else if (want != 444) {
+                plat::logf("settings: the ARM clock stays at %d MHz measured (PSVshellPlus profile: %s)", measured, written < 0 ? "could not be written" : "in place, applied at the next start");
+            } else if (written == 1) {
+                plat::logf("settings: 444 MHz from the next start (the PSVshellPlus profile was changed to 444; the clock measures %d MHz now)", measured);
+            } else {
+                plat::logf("settings: the ARM clock is %d MHz (measured)", measured);
             }
         }
     }
-    const int vs = vsync() ? 1 : 0;
+    // present_vblank_lock=1 (config.txt, default 0 until the console has shown it helps): with a 30 frames a second cap every present is
+    // held for two vblanks (vitaGL's swap interval 2), so the pictures cannot come at 1-3-2 vblank spacings. At 60 it changes nothing.
+    int vs = vsync() ? 1 : 0;
+    if (vs && app::cfg_bool("present_vblank_lock", false) && port::frame_cap() == port::FrameCap::Fps30) vs = 2;
     if (vs != g_applied_vsync) {
         g_applied_vsync = vs;
-        plat::gl_set_vsync(vs != 0);
-        plat::logf("settings: display sync %s (perf.frame_cap=%s)", vs ? "on" : "off", s.value(port::Key::PerfFrameCap));
+        plat::gl_set_present_interval(vs);
+        plat::logf("settings: display sync %s (perf.frame_cap=%s, present_vblank_lock=%s)", vs == 2 ? "on, every second vblank" : (vs ? "on" : "off"),
+                   s.value(port::Key::PerfFrameCap), app::cfg_bool("present_vblank_lock", false) ? "1" : "0");
     }
     g_applied_generation = s.generation();
 }
@@ -67,17 +91,12 @@ void apply() {
 }  // namespace
 
 void init() {
-    // The Vita's own default: the renderer thread split in two (display lists and vertex decoding on core 2, the GL calls
-    // on core 1). Measured in mission 1 with the bot: 29-31 fps against 25 with one renderer thread (README-VITA.md).
-    // A settings.txt that names another value keeps it.
-    port::settings().set_platform_default(port::Key::PerfThreadedRenderer, "split");
-    // And 30 frames a second: the game's own rate on a PSP, and what the console holds in a mission (it averages 30-32
-    // uncapped, unevenly); a steady 30 looks smoother than 27-34 and leaves the cores time to spare.
-    port::settings().set_platform_default(port::Key::PerfFrameCap, "30");
-    // And the CPU at 500 MHz (the retail maximum is 444): 12 % more cycles for all three threads at once, which is the cheapest
-    // frame time there is. It needs a plugin that lifts the limit (the clock setter's answer is logged: when the system refuses,
-    // apply() keeps 444); the menu's "CPU clock" row goes back to 444 for a cooler console. A settings.txt that names a value keeps it.
-    port::settings().set_platform_default(port::Key::PerfCpuClock, "500");
+    // The Vita's own defaults (one list for the app and the replayer, PortableKit's apply_vita_defaults): the renderer thread split in
+    // two (mission 1: 29-31 fps against 25 with one renderer thread), 30 frames a second (the game's own rate; a steady 30 looks smoother
+    // than 27-34), the CPU at 500 MHz (12 % more cycles for all three threads; the app keeps 444 when the system refuses, and the menu's
+    // "CPU clock" row goes back to 444 for a cooler console) and anti-aliasing Auto (FXAA while the renderer has room for it).
+    // A settings.txt that names a value keeps it.
+    port::apply_vita_defaults(port::settings());
     portablekit::overlay_host::init_settings();   // the data root comes from INFECTED_DATA_DIR (ux0:data/infected/)
     // The menu writes every row to settings.txt, so a console that has used the menu holds perf.cpu_clock=444, the old default,
     // and 444 would win over the new default for good. Once (the marker file records it), that 444 becomes 500; a 444 chosen
@@ -91,6 +110,18 @@ void init() {
                        saved ? "saved" : "NOT saved");
         }
         plat::file_write_all(plat::Root::Data, "cpu_clock_500.done", "1\n", 2);
+    }
+    // Anti-aliasing Auto is new in 1.1. The menu of 1.0 wrote every row to settings.txt, so a console that has used the menu holds
+    // gfx.antialiasing=off, the old default, and Off would win over Auto for good. Once (the marker file records it): a settings.txt
+    // in which every other row is at its default has no choice in it, and its Off becomes Auto; a file in which the player changed
+    // anything else keeps its Off (it may be a choice), and so does a real FXAA or MSAA choice. A config.txt override is left alone.
+    if (!plat::file_exists(plat::Root::Data, "aa_auto.done")) {
+        port::Settings& s = port::settings();
+        if (s.adopt_auto_antialiasing()) {
+            const bool saved = s.save();
+            plat::logf("settings: gfx.antialiasing off in settings.txt was the old default; it is now Auto (%s)", saved ? "saved" : "NOT saved");
+        }
+        plat::file_write_all(plat::Root::Data, "aa_auto.done", "1\n", 2);
     }
     log_non_default();
 }
@@ -109,6 +140,7 @@ void install_appliers() {
     {
         // The list printed by init() comes before the renderer has looked for the HD packs: say what the menu will show.
         port::Settings& s = port::settings();
+        lift_hd_reason();
         const char* reason = s.unavailable_reason(port::Key::GfxHdTextures);
         plat::logf("settings: gfx.hd_textures = %s%s%s%s", s.value(port::Key::GfxHdTextures), reason ? "  [greyed: " : "  [usable]",
                    reason ? reason : "", reason ? "]" : "");

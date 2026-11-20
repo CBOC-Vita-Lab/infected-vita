@@ -3,45 +3,38 @@ sceGxmSetFragmentProgram, sceGxmSetFragmentTexture and sceGxmSetVertexStream cal
 such draw set; every other path that sets those (clears, blits, the scissor test, fixed function, legacy draws) and
 every scene begun or ended moves vgl_gxm_state_epoch, which drops the record. Off by default.
 
---- a/source/vitaGL.h
-+++ b/source/vitaGL.h
-@@ -1157,6 +1157,10 @@
- // Overloads a buffer object with a pre-GPU mapped memory block with a copy-less action.
- void vglBufferData(GLenum target, const GLvoid *data);
- 
-+// Infected port (patch 0003): skip setting a GXM vertex program, fragment program, fragment texture or vertex stream
-+// that the previous custom-shader draw already set and nothing has changed since (off by default).
-+void vglSkipRedundantState(GLboolean enable);
-+
- // calloc implementation for vitaGL internal memory pools.
- void *vglCalloc(uint32_t nmember, uint32_t size);
- 
---- a/source/shared.h
-+++ b/source/shared.h
-@@ -454,6 +454,11 @@
- 	vgl_error = x; \
- 	return y;
- 
-+// Infected port (patch 0003): moved by every path that sets the GXM programs, fragment textures or vertex streams other
-+// than the custom-shader draws, and by every scene begun or ended, so that those draws know what they last set is stale.
-+extern uint32_t vgl_gxm_state_epoch;
-+#define vgl_gxm_state_touched() (vgl_gxm_state_epoch++)
-+
- extern size_t max_vcache_size;
- extern size_t max_fcache_size;
- static inline __attribute__((always_inline)) void patch_vertex_program(SceGxmShaderPatcherId id, const SceGxmVertexAttribute *attr, uint32_t attr_num, const SceGxmVertexStream *stream, uint32_t stream_num, SceGxmVertexProgram **prog) {
+Rebased onto upstream 9bf3e3f (30 Oct 2026). That commit makes glUseProgram(current program) return before it marks the
+custom-shader uniforms dirty. The paths this patch already lists as setting GXM state behind the custom draws' back (clear,
+framebuffer blit, scissor-test mask, fixed function, legacy draws, every scene begun or ended) also reserve the default
+uniform buffers, so vgl_gxm_state_touched() now marks dirty_shader_vert_unifs / dirty_shader_frag_unifs too: the next
+custom-shader draw uploads its uniforms again after any of them, with or without a glUseProgram in between.
+
+Rebased onto upstream e119b3e (2 Nov 2026), which adds fbb190f (the depth/stencil leak fix), f10e8e6 (warnings for dummy functions) and e119b3e (HAVE_ACCURATE_MSAA, left off): hunks moved, no change of behaviour.
+Upstream e119b3e splits setup_frag_program() in custom_shaders.c into a HAVE_ACCURATE_MSAA variant and the plain one; the fragment-program call is now routed through rs_set_fragment_program() in both.
+
+diff --git a/source/custom_shaders.c b/source/custom_shaders.c
+index 08326ae..9922f09 100644
 --- a/source/custom_shaders.c
 +++ b/source/custom_shaders.c
-@@ -224,7 +224,7 @@
+@@ -226,7 +226,7 @@ char vgl_file_cache_path[256];
+ 		p->msaa_mode = VGL_ACTIVE_MSAA_MODE; \
+ 		rebuild_frag_shader(p->fshader->id, &p->fprog, (SceGxmProgram *)p->vshader->prog, is_fbo_float ? SCE_GXM_OUTPUT_REGISTER_FORMAT_HALF4 : SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4); \
+ 	} \
+-	sceGxmSetFragmentProgram(gxm_context, p->fprog);
++	rs_set_fragment_program(p->fprog);
+ #else
+ #define setup_frag_program() \
+ 	if ((p->blend_info.raw != blend_info.raw) || (is_fbo_float != p->is_fbo_float)) { \
+@@ -234,7 +234,7 @@ char vgl_file_cache_path[256];
  		p->blend_info.raw = blend_info.raw; \
  		rebuild_frag_shader(p->fshader->id, &p->fprog, (SceGxmProgram *)p->vshader->prog, is_fbo_float ? SCE_GXM_OUTPUT_REGISTER_FORMAT_HALF4 : SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4); \
  	} \
 -	sceGxmSetFragmentProgram(gxm_context, p->fprog);
 +	rs_set_fragment_program(p->fprog);
+ #endif
  	
  #define align_attributes(attributes, streams) \
- 	if (p->has_unaligned_attrs) { \
-@@ -395,6 +395,78 @@
+@@ -409,6 +409,78 @@ typedef struct {
  	SceGxmVertexProgram *vprog;
  } vertex_layout_cache_entry;
  
@@ -120,7 +113,7 @@ every scene begun or ended moves vgl_gxm_state_epoch, which drops the record. Of
  #define VERTEX_LAYOUT_CACHE_ENTRIES 4
  static uint32_t vertex_program_layout_current_ver = 0;
  static vertex_layout_cache_entry vertex_layout_cache[VERTEX_LAYOUT_CACHE_ENTRIES] = {};
-@@ -839,7 +911,7 @@
+@@ -858,7 +930,7 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
  				vglSetTexLodBias(&tex->gxm_tex, tex->lod_bias);
  				tex->overridden = GL_FALSE;
  			}
@@ -129,7 +122,7 @@ every scene begun or ended moves vgl_gxm_state_epoch, which drops the record. Of
  #ifdef HAVE_GLSL_TEXTURE_SIZE
  			glsl_samplers_info *info = p->frag_texunits[i]->sampler;
  			if (info) {
-@@ -900,16 +972,16 @@
+@@ -919,16 +991,16 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
  		SceGxmVertexStream *streams = layout_entry->stream;
  		vertex_layout_setup_ptrs(p, layout_entry->is_packed, lowest, highest - lowest, highest, ptrs);
  		p->vprog = layout_entry->vprog;
@@ -149,7 +142,7 @@ every scene begun or ended moves vgl_gxm_state_epoch, which drops the record. Of
  					}
  				}
  			}
-@@ -1021,7 +1093,7 @@
+@@ -1040,7 +1112,7 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
  #if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
  	vertex_layout_cache_insert(p, VERTEX_LAYOUT_MULTI_DRAW, 0, is_packed, GL_FALSE, attributes, streams);
  #endif
@@ -158,7 +151,7 @@ every scene begun or ended moves vgl_gxm_state_epoch, which drops the record. Of
  
  	// Uploading both fragment and vertex uniforms data
  	upload_uniforms();
-@@ -1034,14 +1106,14 @@
+@@ -1053,14 +1125,14 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
  			if (is_active) {
  #ifdef STRICT_DRAW_COMPLIANCE
  				if (is_packed[i])
@@ -177,7 +170,7 @@ every scene begun or ended moves vgl_gxm_state_epoch, which drops the record. Of
  #endif
  			}
  		}
-@@ -1097,7 +1169,7 @@
+@@ -1116,7 +1188,7 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean
  				vglSetTexLodBias(&tex->gxm_tex, tex->lod_bias);
  				tex->overridden = GL_FALSE;
  			}
@@ -186,7 +179,7 @@ every scene begun or ended moves vgl_gxm_state_epoch, which drops the record. Of
  #ifdef HAVE_GLSL_TEXTURE_SIZE
  			glsl_samplers_info *info = p->frag_texunits[i]->sampler;
  			if (info) {
-@@ -1158,17 +1230,17 @@
+@@ -1177,17 +1249,17 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean
  		void *ptrs[VERTEX_ATTRIBS_NUM];
  		vertex_layout_setup_ptrs(p, layout_entry->is_packed, first, count, count, ptrs);
  		p->vprog = layout_entry->vprog;
@@ -208,7 +201,7 @@ every scene begun or ended moves vgl_gxm_state_epoch, which drops the record. Of
  			}
  		}
  #ifdef HAVE_PROFILING
-@@ -1302,7 +1374,7 @@
+@@ -1321,7 +1393,7 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean
  #if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
  	vertex_layout_cache_insert(p, VERTEX_LAYOUT_ARRAYS, layout_variant, is_packed, GL_FALSE, attributes, streams);
  #endif
@@ -217,7 +210,7 @@ every scene begun or ended moves vgl_gxm_state_epoch, which drops the record. Of
  
  	// Uploading both fragment and vertex uniforms data
  	upload_uniforms();
-@@ -1313,16 +1385,16 @@
+@@ -1332,16 +1404,16 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean
  		GLboolean is_active = (cur_vao->vertex_attrib_state & (1 << attr_idx)) ? GL_TRUE : GL_FALSE;
  		if (is_active) {
  #ifdef DRAW_SPEEDHACK
@@ -238,7 +231,7 @@ every scene begun or ended moves vgl_gxm_state_epoch, which drops the record. Of
  		}
  		if (!p->has_unaligned_attrs) {
  			attributes[i].regIndex = i;
-@@ -1383,7 +1455,7 @@
+@@ -1402,7 +1474,7 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
  				vglSetTexLodBias(&tex->gxm_tex, tex->lod_bias);
  				tex->overridden = GL_FALSE;
  			}
@@ -247,7 +240,7 @@ every scene begun or ended moves vgl_gxm_state_epoch, which drops the record. Of
  #ifdef HAVE_GLSL_TEXTURE_SIZE
  			glsl_samplers_info *info = p->frag_texunits[i]->sampler;
  			if (info) {
-@@ -1463,17 +1535,17 @@
+@@ -1482,17 +1554,17 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
  			void *ptrs[VERTEX_ATTRIBS_NUM];
  			vertex_layout_setup_ptrs(p, layout_entry->is_packed, 0, top_idx, top_idx, ptrs);
  			p->vprog = layout_entry->vprog;
@@ -269,7 +262,7 @@ every scene begun or ended moves vgl_gxm_state_epoch, which drops the record. Of
  				}
  			}
  #ifdef HAVE_PROFILING
-@@ -1639,7 +1711,7 @@
+@@ -1658,7 +1730,7 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
  #if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
  	vertex_layout_cache_insert(p, VERTEX_LAYOUT_ELEMENTS, (uint8_t)index_type, is_packed, is_full_vbo, attributes, streams);
  #endif
@@ -278,7 +271,7 @@ every scene begun or ended moves vgl_gxm_state_epoch, which drops the record. Of
  
  	// Uploading both fragment and vertex uniforms data
  	upload_uniforms();
-@@ -1650,16 +1722,16 @@
+@@ -1669,16 +1741,16 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
  		GLboolean is_active = (cur_vao->vertex_attrib_state & (1 << attr_idx)) ? GL_TRUE : GL_FALSE;
  		if (is_active) {
  #ifdef DRAW_SPEEDHACK
@@ -299,7 +292,7 @@ every scene begun or ended moves vgl_gxm_state_epoch, which drops the record. Of
  		}
  		if (!p->has_unaligned_attrs) {
  			attributes[i].regIndex = i;
-@@ -1688,7 +1760,7 @@
+@@ -1707,7 +1779,7 @@ void _vglDrawObjects_CustomShadersIMPL() {
  	setup_frag_program();
  
  	// Setting up required vertex shader
@@ -308,7 +301,7 @@ every scene begun or ended moves vgl_gxm_state_epoch, which drops the record. Of
  
  	// Uploading textures on relative texture units
  	for (int i = 0; i < p->max_frag_texunit_idx; i++) {
-@@ -1699,7 +1771,7 @@
+@@ -1718,7 +1790,7 @@ void _vglDrawObjects_CustomShadersIMPL() {
  #ifndef TEXTURES_SPEEDHACK
  			tex->last_frame = vgl_framecount;
  #endif
@@ -317,7 +310,7 @@ every scene begun or ended moves vgl_gxm_state_epoch, which drops the record. Of
  #ifdef HAVE_GLSL_TEXTURE_SIZE
  			glsl_samplers_info *info = p->frag_texunits[i]->sampler;
  			if (info) {
-@@ -3872,7 +3944,7 @@
+@@ -3929,7 +4001,7 @@ void vglVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean nor
  	}
  
  	// Setting vertex stream to passed index in sceGxm
@@ -326,7 +319,7 @@ every scene begun or ended moves vgl_gxm_state_epoch, which drops the record. Of
  #endif
  }
  
-@@ -3881,7 +3953,7 @@
+@@ -3938,7 +4010,7 @@ void vglVertexAttribPointerMapped(GLuint index, const GLvoid *pointer) {
  
  #ifdef ENABLE_LEGACY_PIPELINE
  	// Setting vertex stream to passed index in sceGxm
@@ -335,58 +328,11 @@ every scene begun or ended moves vgl_gxm_state_epoch, which drops the record. Of
  #endif
  }
  
---- a/source/gxm.c
-+++ b/source/gxm.c
-@@ -574,6 +574,7 @@
- static inline __attribute__((always_inline)) void scene_end(void) {
- 	// Ends current gxm scene
- 	query_fence.value++;
-+	vgl_gxm_state_touched(); // Infected port (patch 0003)
- 	sceGxmEndScene(gxm_context, NULL, &query_fence);
- 	if (system_app_mode && vsync_interval)
- 		sceDisplayWaitVblankStartMulti(vsync_interval);
-@@ -622,6 +623,7 @@
- 				shared_fb_info.vsync = vsync_interval;
- 				gxm_back_buffer_index = (shared_fb_info.index + 1) % 2;
- 			}
-+			vgl_gxm_state_touched(); // Infected port (patch 0003)
- 			int r = sceGxmBeginScene(gxm_context, 0, gxm_render_target,
- 				NULL, NULL,
- 				gxm_sync_objects[gxm_back_buffer_index],
-@@ -672,8 +674,10 @@
- #ifdef RECYCLE_RENDERTARGETS
- 			fbo_rt->last_frame = vgl_framecount;
- #endif
-+			vgl_gxm_state_touched(); // Infected port (patch 0003)
- 			int r = sceGxmBeginScene(gxm_context, 0, fbo_rt->rt,
- #else
-+			vgl_gxm_state_touched(); // Infected port (patch 0003)
- 			int r = sceGxmBeginScene(gxm_context, 0, active_write_fb->target,
- #endif
- 					NULL, NULL, NULL,
---- a/source/misc.c
-+++ b/source/misc.c
-@@ -670,6 +670,7 @@
- 	sceGxmSetFrontPolygonMode(gxm_context, SCE_GXM_POLYGON_MODE_TRIANGLE_FILL);
- 	sceGxmSetBackPolygonMode(gxm_context, SCE_GXM_POLYGON_MODE_TRIANGLE_FILL);
- 
-+	vgl_gxm_state_touched(); // Infected port (patch 0003)
- 	sceGxmSetVertexProgram(gxm_context, clear_vertex_program_patched);
- 	sceGxmSetFragmentProgram(gxm_context, is_fbo_float ? clear_fragment_program_float_patched : clear_fragment_program_patched);
- 
---- a/source/framebuffers.c
-+++ b/source/framebuffers.c
-@@ -840,6 +840,7 @@
- 	sceGxmSetBackPolygonMode(gxm_context, SCE_GXM_POLYGON_MODE_TRIANGLE_FILL);
- 
- 	// Set framebuffer blit shader
-+	vgl_gxm_state_touched(); // Infected port (patch 0003)
- 	sceGxmSetVertexProgram(gxm_context, blit_vertex_program_patched);
- 	if (is_fbo_float) {
- 		sceGxmSetFragmentProgram(gxm_context, blit_fragment_program_float_patched);
+diff --git a/source/draw.c b/source/draw.c
+index f1e9964..32829d7 100644
 --- a/source/draw.c
 +++ b/source/draw.c
-@@ -595,12 +595,14 @@
+@@ -598,12 +598,14 @@ void vglDrawObjects(GLenum mode, GLsizei count) {
  #ifndef TEXTURES_SPEEDHACK
  			texture_slots[tex_unit->tex_id[0]].last_frame = vgl_framecount;
  #endif
@@ -401,17 +347,19 @@ every scene begun or ended moves vgl_gxm_state_epoch, which drops the record. Of
  		sceGxmSetVertexStream(gxm_context, 0, vertex_object);
  		sceGxmDraw(gxm_context, gxm_p, SCE_GXM_INDEX_FORMAT_U16, index_object, count);
  	}
+diff --git a/source/ffp.c b/source/ffp.c
+index d7336cc..c03a924 100644
 --- a/source/ffp.c
 +++ b/source/ffp.c
-@@ -1180,6 +1180,7 @@
- 		ffp_blend_info.raw = blend_info.raw;
+@@ -1190,6 +1190,7 @@ uint8_t reload_ffp_shaders(SceGxmVertexAttribute *attrs, SceGxmVertexStream *str
+ #endif
  	}
  
 +	vgl_gxm_state_touched(); // Infected port (patch 0003)
  	sceGxmSetVertexProgram(gxm_context, ffp_vertex_program_patched);
  	sceGxmSetFragmentProgram(gxm_context, ffp_fragment_program_patched);
  
-@@ -1355,6 +1356,7 @@
+@@ -1387,6 +1388,7 @@ void _glDrawArrays_FixedFunctionIMPL(GLint first, GLsizei count) {
  			vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 0);
  			tex->overridden = GL_FALSE;
  		}
@@ -419,7 +367,7 @@ every scene begun or ended moves vgl_gxm_state_epoch, which drops the record. Of
  		sceGxmSetFragmentTexture(gxm_context, i, &tex->gxm_tex);
  	}
  	
-@@ -1455,6 +1457,7 @@
+@@ -1479,6 +1481,7 @@ void _glDrawArrays_FixedFunctionIMPL(GLint first, GLsizei count) {
  #endif
  				}
  			}
@@ -427,7 +375,7 @@ every scene begun or ended moves vgl_gxm_state_epoch, which drops the record. Of
  			sceGxmSetVertexStream(gxm_context, j++, ptr);
  		}
  	}
-@@ -1494,6 +1497,7 @@
+@@ -1518,6 +1521,7 @@ void _glMultiDrawArrays_FixedFunctionIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
  			vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 0);
  			tex->overridden = GL_FALSE;
  		}
@@ -435,7 +383,7 @@ every scene begun or ended moves vgl_gxm_state_epoch, which drops the record. Of
  		sceGxmSetFragmentTexture(gxm_context, i, &tex->gxm_tex);
  	}
  	
-@@ -1611,6 +1615,7 @@
+@@ -1627,6 +1631,7 @@ void _glMultiDrawArrays_FixedFunctionIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
  	
  	for (int i = 0; i < drawcount; i++) {
  		for (int z = 0; z < j; z++) {
@@ -443,7 +391,7 @@ every scene begun or ended moves vgl_gxm_state_epoch, which drops the record. Of
  			sceGxmSetVertexStream(gxm_context, z, ptrs[z] + (first[i] - lowest) * strides[z]);
  		}
  		sceGxmDraw(gxm_context, gxm_p, SCE_GXM_INDEX_FORMAT_U16, idx_ptr, count[i]);
-@@ -1708,6 +1713,7 @@
+@@ -1724,6 +1729,7 @@ void _glDrawElements_FixedFunctionIMPL(uint16_t *idx_buf, GLsizei count, uint32_
  			vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 0);
  			tex->overridden = GL_FALSE;
  		}
@@ -451,7 +399,7 @@ every scene begun or ended moves vgl_gxm_state_epoch, which drops the record. Of
  		sceGxmSetFragmentTexture(gxm_context, i, &tex->gxm_tex);
  	}
  
-@@ -1791,6 +1797,7 @@
+@@ -1799,6 +1805,7 @@ void _glDrawElements_FixedFunctionIMPL(uint16_t *idx_buf, GLsizei count, uint32_
  #endif
  			}
  		}
@@ -459,7 +407,7 @@ every scene begun or ended moves vgl_gxm_state_epoch, which drops the record. Of
  		sceGxmSetVertexStream(gxm_context, i, ptr);
  	}
  #ifdef HAVE_PROFILING
-@@ -2777,6 +2784,7 @@
+@@ -2785,6 +2792,7 @@ void glEnd(void) {
  				vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 0);
  				tex->overridden = GL_FALSE;
  			}
@@ -467,7 +415,7 @@ every scene begun or ended moves vgl_gxm_state_epoch, which drops the record. Of
  			sceGxmSetFragmentTexture(gxm_context, i, &tex->gxm_tex);
  		}
  	} else if (texture_units[0].state) { // Texturing usage
-@@ -2809,6 +2817,7 @@
+@@ -2817,6 +2825,7 @@ void glEnd(void) {
  			vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 0);
  			tex->overridden = GL_FALSE;
  		}
@@ -475,7 +423,7 @@ every scene begun or ended moves vgl_gxm_state_epoch, which drops the record. Of
  		sceGxmSetFragmentTexture(gxm_context, 0, &tex->gxm_tex);
  	} else { // No texturing usage
  		ffp_vertex_attrib_state = (1 << FFP_ATTRIB_POSITION) | (1 << FFP_ATTRIB_COLOR);
-@@ -2824,6 +2833,7 @@
+@@ -2832,6 +2841,7 @@ void glEnd(void) {
  
  	// Uploading vertex streams and performing the draw
  	for (int i = 0; i < ffp_vertex_num_params; i++) {
@@ -483,13 +431,104 @@ every scene begun or ended moves vgl_gxm_state_epoch, which drops the record. Of
  		sceGxmSetVertexStream(gxm_context, i, legacy_pool);
  	}
  
+diff --git a/source/framebuffers.c b/source/framebuffers.c
+index bbb9d0a..fac15d8 100644
+--- a/source/framebuffers.c
++++ b/source/framebuffers.c
+@@ -930,6 +930,7 @@ void glBlitNamedFramebuffer(GLuint readFramebuffer, GLuint drawFramebuffer, GLin
+ 	sceGxmSetBackPolygonMode(gxm_context, SCE_GXM_POLYGON_MODE_TRIANGLE_FILL);
+ 
+ 	// Set framebuffer blit shader
++	vgl_gxm_state_touched(); // Infected port (patch 0003)
+ 	sceGxmSetVertexProgram(gxm_context, blit_vertex_program_patched);
+ 	if (is_fbo_float) {
+ 		sceGxmSetFragmentProgram(gxm_context, blit_fragment_program_float_patched);
+diff --git a/source/gxm.c b/source/gxm.c
+index 622c30a..1c9a8f0 100644
+--- a/source/gxm.c
++++ b/source/gxm.c
+@@ -585,6 +585,7 @@ void start_shader_patcher(void) {
+ static inline __attribute__((always_inline)) void scene_end(void) {
+ 	// Ends current gxm scene
+ 	query_fence.value++;
++	vgl_gxm_state_touched(); // Infected port (patch 0003)
+ 	sceGxmEndScene(gxm_context, NULL, &query_fence);
+ 	if (system_app_mode && vsync_interval)
+ 		sceDisplayWaitVblankStartMulti(vsync_interval);
+@@ -636,6 +637,7 @@ void scene_reset(void) {
+ 				shared_fb_info.vsync = vsync_interval;
+ 				gxm_back_buffer_index = (shared_fb_info.index + 1) % 2;
+ 			}
++			vgl_gxm_state_touched(); // Infected port (patch 0003)
+ 			int r = sceGxmBeginScene(gxm_context, 0, gxm_render_target,
+ 				NULL, NULL,
+ 				gxm_sync_objects[gxm_back_buffer_index],
+@@ -690,8 +692,10 @@ void scene_reset(void) {
+ #ifdef RECYCLE_RENDERTARGETS
+ 			fbo_rt->last_frame = vgl_framecount;
+ #endif
++			vgl_gxm_state_touched(); // Infected port (patch 0003)
+ 			int r = sceGxmBeginScene(gxm_context, 0, fbo_rt->rt,
+ #else
++			vgl_gxm_state_touched(); // Infected port (patch 0003)
+ 			int r = sceGxmBeginScene(gxm_context, 0, active_write_fb->target,
+ #endif
+ 					NULL, NULL, NULL,
+diff --git a/source/misc.c b/source/misc.c
+index 1cad6a5..7740dab 100644
+--- a/source/misc.c
++++ b/source/misc.c
+@@ -670,6 +670,7 @@ void glClear(GLbitfield mask) {
+ 	sceGxmSetFrontPolygonMode(gxm_context, SCE_GXM_POLYGON_MODE_TRIANGLE_FILL);
+ 	sceGxmSetBackPolygonMode(gxm_context, SCE_GXM_POLYGON_MODE_TRIANGLE_FILL);
+ 
++	vgl_gxm_state_touched(); // Infected port (patch 0003)
+ 	sceGxmSetVertexProgram(gxm_context, clear_vertex_program_patched);
+ 	sceGxmSetFragmentProgram(gxm_context, is_fbo_float ? clear_fragment_program_float_patched : clear_fragment_program_patched);
+ 
+diff --git a/source/shared.h b/source/shared.h
+index b7984b0..647edfb 100644
+--- a/source/shared.h
++++ b/source/shared.h
+@@ -454,6 +454,14 @@ extern GLboolean prim_is_non_native; // Flag for when a primitive not supported
+ 	vgl_error = x; \
+ 	return y;
+ 
++// Infected port (patch 0003): moved by every path that sets the GXM programs, fragment textures or vertex streams other
++// than the custom-shader draws, and by every scene begun or ended, so that those draws know what they last set is stale.
++// The same paths (clear, blit, scissor-test mask, fixed function) also reserve the default uniform buffers, and since
++// upstream 9bf3e3f glUseProgram(current program) no longer marks the custom uniforms dirty, they mark them here: the next
++// custom-shader draw uploads its uniforms again, as it did when the program call did it.
++extern uint32_t vgl_gxm_state_epoch;
++#define vgl_gxm_state_touched() (vgl_gxm_state_epoch++, dirty_shader_vert_unifs = GL_TRUE, dirty_shader_frag_unifs = GL_TRUE)
++
+ extern size_t max_vcache_size;
+ extern size_t max_fcache_size;
+ static inline __attribute__((always_inline)) void patch_vertex_program(SceGxmShaderPatcherId id, const SceGxmVertexAttribute *attr, uint32_t attr_num, const SceGxmVertexStream *stream, uint32_t stream_num, SceGxmVertexProgram **prog) {
+diff --git a/source/tests.c b/source/tests.c
+index 373473c..8147353 100644
 --- a/source/tests.c
 +++ b/source/tests.c
-@@ -257,6 +257,7 @@
+@@ -257,6 +257,7 @@ void update_scissor_test() {
  	const float scissor_depth = 1.0f;
  
  	// Setting current vertex program to clear screen one and fragment program to scissor test one
 +	vgl_gxm_state_touched(); // Infected port (patch 0003)
  	sceGxmSetVertexProgram(gxm_context, clear_vertex_program_patched);
  	sceGxmSetFragmentProgram(gxm_context, scissor_test_fragment_program);
+ 
+diff --git a/source/vitaGL.h b/source/vitaGL.h
+index ddc7a53..97d7153 100644
+--- a/source/vitaGL.h
++++ b/source/vitaGL.h
+@@ -1168,6 +1168,10 @@ void *vglAllocFromScratch(size_t size);
+ // Overloads a buffer object with a pre-GPU mapped memory block with a copy-less action.
+ void vglBufferData(GLenum target, const GLvoid *data);
+ 
++// Infected port (patch 0003): skip setting a GXM vertex program, fragment program, fragment texture or vertex stream
++// that the previous custom-shader draw already set and nothing has changed since (off by default).
++void vglSkipRedundantState(GLboolean enable);
++
+ // calloc implementation for vitaGL internal memory pools.
+ void *vglCalloc(uint32_t nmember, uint32_t size);
  

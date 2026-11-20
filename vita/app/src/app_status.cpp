@@ -1,4 +1,5 @@
 #include "app_status.h"
+#include "kernel/iso_image.hpp"
 
 #include <stdio.h>
 #include <string.h>
@@ -12,6 +13,7 @@
 
 #include "app_config.h"
 #include "app_memory.h"
+#include "app_stdio_lock.h"
 #include "app_ui.h"
 #include "platform.h"
 
@@ -20,6 +22,7 @@
 #include "psprecomp/runtime.hpp"
 #include "audio/audio_sink.hpp"
 #include "gpu/ge_worker.hpp"
+#include "gpu/gl/gl_platform.h"
 #include "gpu/gl/gl_renderer.hpp"
 #include "gpu/split_renderer.hpp"
 #include "settings/port_settings.hpp"
@@ -27,6 +30,7 @@
 #include "infected_tuning.hpp"
 #include "hle/hle_common.hpp"
 #include "kernel/kernel.hpp"
+#include "kernel/iso_image.hpp"
 #include "perf/bringup_stats.hpp"
 #include "perf/frame_stats.hpp"
 #include "perf/phase_timers.hpp"
@@ -51,6 +55,9 @@ struct Snap {
     uint64_t submits = 0;
     uint64_t presented = 0;
     uint64_t lean_calls = 0, interp_calls = 0, hle_calls = 0;
+    portablekit::IsoCacheStats io;   // the disc read cache (all zero without it)
+    bool io_on = false;
+    plat::PaceStats pace;
 };
 
 Snap g_last;
@@ -113,7 +120,10 @@ Snap take() {
     s.interp_calls = e.interpreted_calls;
     s.hle_calls = e.hle_calls;
     s.switches = kernel().switch_count();
-    s.underruns = plat::audio_is_open() ? plat::audio_stats().underruns : 0;
+    s.io_on = portablekit::iso_cache_stats(s.io);
+    plat::gl_pace_stats(&s.pace);
+    // gaps of the pump (the device found nothing) and of the sink (producers behind the device while audio was playing)
+    s.underruns = (plat::audio_is_open() ? plat::audio_stats().underruns : 0) + portablekit::audio::AudioSink::instance().telemetry().underruns;
     if (gpu::Renderer* r = media_renderer()) {
         s.presented = r->frames_presented();
         s.submits = r->draws_submitted();
@@ -321,7 +331,7 @@ void report(const char* why) {
     const auto snd = portablekit::audio::AudioSink::instance().telemetry();
     // Frame skipping: frames left undrawn so far, how far behind the walker the GL thread runs, and whether the guest runs ahead of it.
     const portablekit::gpu::FrameSkipStats fs = split_on ? split->frame_skip_stats() : portablekit::gpu::FrameSkipStats{};
-    char line[960];
+    char line[1300];
     snprintf(line, sizeof(line),
              "[stat] %s t=%.0fs flips=%llu(+%llu) presented=%llu(+%llu) frame=%.1fms ge=%s%.0f%% | ms/frame guest=%.1f hle=%s gewalk=%.1f (vertex=%.1f) glsubmit=%.1f present=%.1f "
              "decode=%.1f audio=%.1f io=%.1f idle=%.1f (gesync=%.1f flipwait=%.1f) | splitwait=%.1f walkidle=%.1f glidle=%.1f | draws/f=%u gl_draws/f=%u | switches/s=%.0f calls/f lean=%.0f interp=%.0f hle=%.0f | audio q=%u underruns=%llu(+%llu) snd fill=%llu silent=%llu lost=%llu rst=%llu over=%llu lead=%lld ppm=%d | skip=%llu catchup=%d lag=%.1fms",
@@ -336,6 +346,34 @@ void report(const char* why) {
              (unsigned long long)snd.fill, (unsigned long long)snd.silent, (unsigned long long)snd.dropped, (unsigned long long)snd.restarts,
              (unsigned long long)plat::audio_stats().overruns, (long long)snd.lead, (int)plat::audio_stats().rate_ppm,
              (unsigned long long)fs.skipped_frames, fs.catchup ? 1 : 0, fs.lag_us / 1000.0);
+    {
+        // The disc read cache, this second: blocks found (hit), read by the game thread (miss), found being read by the worker (wait), read ahead
+        // by the worker (pf); "io=" above is the time the game thread spent in disc reads. Present pacing: presents this second that came
+        // 1, 2, 3 or 4+ vblanks after the one before (pace=1/2/3/4+), and the swap interval in use (lock=2 is present_vblank_lock).
+        const size_t used = strlen(line);
+        if (now.io_on)
+            snprintf(line + used, sizeof(line) - used, " | ioc=hit %llu miss %llu wait %llu pf %llu err %llu", (unsigned long long)(now.io.hits - g_last.io.hits),
+                     (unsigned long long)(now.io.misses - g_last.io.misses), (unsigned long long)(now.io.waits - g_last.io.waits),
+                     (unsigned long long)(now.io.prefetched - g_last.io.prefetched), (unsigned long long)(now.io.errors - g_last.io.errors));
+        const size_t more = strlen(line);
+        snprintf(line + more, sizeof(line) - more, " | pace=%llu/%llu/%llu/%llu lock=%d", (unsigned long long)(now.pace.v1 - g_last.pace.v1),
+                 (unsigned long long)(now.pace.v2 - g_last.pace.v2), (unsigned long long)(now.pace.v3 - g_last.pace.v3),
+                 (unsigned long long)(now.pace.v4 - g_last.pace.v4), now.pace.interval);
+    }
+#if !defined(INFECTED_NO_GL)
+    // Anti-aliasing Auto: whether FXAA is on now, and how often it has gone off and come back since the start (log lines: "[aa] auto: ...").
+    if (gpu::Renderer* r = media_renderer()) {
+        const portablekit::gpu::GlRenderer::AutoAaInfo aa = static_cast<portablekit::gpu::GlRenderer*>(portablekit::gpu::innermost(r))->auto_aa_info();
+        const size_t used = strlen(line);
+        if (aa.state >= 0) snprintf(line + used, sizeof(line) - used, " | aa=auto:%s(off %u, on %u)", aa.state ? "on" : "off", aa.offs, aa.ons);
+        // The last rung of Auto: the 3D picture at the smaller scale now (ss=85) or at full size (ss=100); absent when the rung is not in use.
+        if (aa.scaled >= 0) {
+            const size_t more = strlen(line);
+            snprintf(line + more, sizeof(line) - more, " | ss=%s(down %u, up %u, %llu frames)", aa.scaled ? "scaled" : "full", aa.scale_downs, aa.scale_ups,
+                     (unsigned long long)aa.scaled_frames);
+        }
+    }
+#endif
     // with the HLE timer on, replace the on/off marker by the number
     if (cfg_bool("stats_hle", false)) {
         char* p = strstr(line, "hle=on");
@@ -347,7 +385,36 @@ void report(const char* why) {
             snprintf(line, sizeof(line), "%shle=%s%s", head.c_str(), num, rest.c_str());
         }
     }
+#if !defined(INFECTED_NO_GL)
+    // vitaGL's own counters (patches 0005-0007), totals since the start: one more line a second.
+    {
+        portablekit::gpu::glp::VitaglStats v;
+        if (portablekit::gpu::glp::vitagl_stats(v, false)) {
+            plat::logf("[vgl] scenes display=%u fbo=%u begin_ms=%.1f (max %.1f) retries=%u failed=%u | mask quads begin=%u scissor=%u skipped=%u | depth made=%u loads=%u trimmed=%u | "
+                       "shaders cache=%u compiled=%u failed=%u | alloc_fail=%u gc_pauses=%u (%.1f ms, max %.1f)",
+                       v.scene_begins_display, v.scene_begins_fbo, v.scene_begin_us / 1000.0, v.scene_begin_us_max / 1000.0, v.scene_begin_retries, v.scene_begin_failures,
+                       v.mask_quads_begin, v.mask_quads_scissor, v.mask_quads_skipped, v.depth_buffers_made, v.depth_loads, v.depth_loads_trimmed,
+                       v.shader_cache_hits, v.shader_compiles, v.shader_compile_failures, v.alloc_failures, v.gc_pauses, v.gc_pause_us / 1000.0, v.gc_pause_us_max / 1000.0);
+        }
+    }
+#endif
     plat::logf("%s", line);
+    {
+        // The stability counters of this build, one line a second: audio underruns (faded, and the cushion that grew after them),
+        // the audio port reopened after sleep, the log queue, the stdio lock, disc reopens, power ticks, suspends and core 3.
+        const plat::AudioStats as = plat::audio_is_open() ? plat::audio_stats() : plat::AudioStats();
+        const plat::LogStats ls = plat::log_stats();
+        const app::StdioLockStats sl = app::stdio_lock_stats();
+        const plat::PowerStats ps = plat::power_stats();
+        const plat::Core3Stats c3 = plat::core3_stats();
+        plat::logf("[stab] audio underruns=%llu(%llu frames) cushion=%llu fades=%u pump_late=%u port_reopens=%u(fail %u) | log %s queued=%llu dropped=%llu maxq=%u | "
+                   "stdio locked=%llu opens=%llu wait<=%uus openhold<=%uus | iso reopens=%llu(fail %llu) | power ticks=%llu suspends=%u resumes=%u clock_after=%dMHz | core3 tries=%d late=%u moved=%u",
+                   (unsigned long long)snd.underruns, (unsigned long long)snd.underrun_frames, (unsigned long long)snd.cushion, as.fades, as.late_periods,
+                   as.port_reopens, as.port_reopen_failures, ls.async ? "async" : "sync", (unsigned long long)ls.queued, (unsigned long long)ls.dropped,
+                   ls.max_depth, (unsigned long long)sl.locked_calls, (unsigned long long)sl.open_calls, sl.max_wait_us, sl.max_hold_open_us,
+                   (unsigned long long)portablekit::IsoImage::reopen_total(), (unsigned long long)portablekit::IsoImage::reopen_failed_total(),
+                   (unsigned long long)plat::power_tick_count(), ps.suspends, ps.resumes, ps.mhz_after_resume, c3.probe_tries, c3.late_periods, c3.threads_moved);
+    }
     plat::log_flush();   // one flush per status line: a crash or a power-off loses at most the last second
 
     // hle_top=N: the N most called HLE imports of the last second, each with the return address of its most frequent call site.

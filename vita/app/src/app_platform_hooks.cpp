@@ -9,6 +9,8 @@
 #include "audio/audio_sink.hpp"
 #include "gpu/ge_worker.hpp"
 #include "input/pad_provider.hpp"
+#include "kernel/iso_image.hpp"
+#include "kernel/iso_read_cache.hpp"
 #include "kernel/kernel.hpp"
 #include "kernel/kernel_platform.hpp"
 #include "movie/avc_decoder.hpp"
@@ -46,6 +48,18 @@ void* gw_thread_start(void (*fn)(void*), void* arg, const char* name, int core, 
     return plat::thread_start(d);
 }
 void gw_thread_join(void* t) { plat::thread_join(static_cast<plat::Thread*>(t)); }
+// The disc read-ahead worker (kernel/iso_read_cache.hpp): on the helper core (core 3 when the application may use it, else core 2) and
+// less urgent than the walker that may share core 2.
+void* io_thread_start(void (*fn)(void*), void* arg, const char* name, int core, int priority, size_t stack_bytes) {
+    plat::ThreadDesc d;
+    d.name = name;
+    d.fn = fn;
+    d.arg = arg;
+    d.stack_bytes = stack_bytes;
+    d.core = core;
+    d.priority = priority;
+    return plat::thread_start(d);
+}
 void gw_pin_current(int core) { (void)plat::thread_set_core(nullptr, core); }
 
 // The way out of the game: START+SELECT+L+R held for 0.7 s, or the PS button when the system lets the application see it. The pad
@@ -105,6 +119,11 @@ size_t audio_pull(int16_t* out, size_t frames) {
 // tenths of a second: a pause, a silent screen), for the pump's clock follower. It is the margin of the producer nearest to being
 // found behind the device and restarted.
 int64_t audio_fill() { return portablekit::audio::AudioSink::instance().telemetry().lead; }
+// The lead the clock follower settles at: the sink's cushion (its restart margin), which grows after real underruns.
+int64_t audio_target() { return (int64_t)portablekit::audio::AudioSink::instance().telemetry().cushion; }
+// sceKernelPowerTick of the game (movies, attract loops): the console's own timers get the tick, at most twice a second.
+void kp_power_tick(uint32_t) { plat::power_tick(500); }
+void on_resume() { portablekit::IsoImage::notify_resumed(); }
 void audio_close_dev() { plat::audio_close(); }
 void audio_gain(float g) { plat::audio_set_volume(g); }
 
@@ -116,6 +135,7 @@ void install_platform_hooks() {
     kp.monotonic_us = &kp_monotonic_us;
     kp.wait_event = &kp_wait;
     kp.signal_event = &kp_signal;
+    kp.power_tick = &kp_power_tick;   // plat::power_tick does nothing when config.txt power_tick=0
     portablekit::set_kernel_platform(kp);
 
     portablekit::gpu::GeWorkerPlatform gw;
@@ -140,16 +160,25 @@ void install_platform_hooks() {
     dp.core = plat::helper_core();   // core 3 when the system lets the application use it, else core 2 beside the walker
     portablekit::movie::set_decode_thread_platform(dp);
 
+    portablekit::IoThreadPlatform io;
+    io.thread_start = &io_thread_start;
+    io.thread_join = &gw_thread_join;
+    io.core = plat::helper_core();
+    io.priority = 8;
+    portablekit::set_io_thread_platform(io);
+    plat::logf("io: the disc read-ahead worker will run on core %d at low priority (config.txt io_cache=0 reads the disc as before)", io.core);
+
     portablekit::set_pad_provider(&pad_read);
 
     portablekit::audio::AudioOutput out;
     // config.txt audio_follow=0: the pump keeps the device's own rate (no clock follower), to compare by ear and by the stat line.
-    out.pulls = plat::audio_set_source(&audio_pull, app::cfg_bool("audio_follow", true) ? &audio_fill : nullptr);   // false on the desktop null sink, which keeps the push model
+    out.pulls = plat::audio_set_source(&audio_pull, app::cfg_bool("audio_follow", true) ? &audio_fill : nullptr, &audio_target);   // false on the desktop null sink, which keeps the push model
     out.open = &audio_open_44k;
     out.write = &audio_push;
     out.close = &audio_close_dev;
     out.set_gain = &audio_gain;
     portablekit::audio::set_audio_output(out);
+    plat::resume_handler_add(&on_resume);   // after a suspend the disc image is opened again before its next read
     app::hd_movie_install();   // the hardware source of the HD replacement movies (nothing is loaded until one is opened)
     plat::logf("hooks: kernel clock/idle, pad provider and audio output (%s) bound to the platform layer", out.pulls ? "pulled by the device" : "pushed");
 }
