@@ -162,6 +162,10 @@ void install_platform_hooks() {
     portablekit::movie::set_decode_thread_platform(dp);
 
     portablekit::IoThreadPlatform io;
+    io.event_create = &gw_event_create;
+    io.event_destroy = &gw_event_destroy;
+    io.event_wait = &gw_event_wait;
+    io.event_signal = &gw_event_signal;
     io.thread_start = &io_thread_start;
     io.thread_join = &gw_thread_join;
     io.core = plat::helper_core();

@@ -1,0 +1,170 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 14:46:31 -0500
+Subject: [PATCH] io: add platform event hooks to IoThreadPlatform to avoid
+ Vita pthread_cond crash
+
+On PS Vita, threads created with sceKernelCreateThread lack pthread-embedded thread
+data (vitasdk_get_pthread_data()->[0] == NULL), so calling std::condition_variable::wait
+inside iso-readahead crashed immediately in pte_osSemaphoreCancellablePend. Add
+event_create/destroy/wait/signal hooks to IoThreadPlatform matching GeWorkerPlatform
+and DecodeThreadPlatform, falling back to std::condition_variable when unset.
+---
+ host/kernel/iso_read_cache.cpp | 57 ++++++++++++++++++++++++++++------
+ host/kernel/iso_read_cache.hpp |  8 +++++
+ 2 files changed, 56 insertions(+), 9 deletions(-)
+
+diff --git a/host/kernel/iso_read_cache.cpp b/host/kernel/iso_read_cache.cpp
+index b9624e8..6fd3e62 100644
+--- a/host/kernel/iso_read_cache.cpp
++++ b/host/kernel/iso_read_cache.cpp
+@@ -45,6 +45,11 @@ IsoReadCache::IsoReadCache(std::unique_ptr<BlockSource> source, std::uint64_t si
+         platform_.thread_start = &default_start;
+         platform_.thread_join = &default_join;
+     }
++    if (platform_.event_create != nullptr && platform_.event_destroy != nullptr &&
++        platform_.event_wait != nullptr && platform_.event_signal != nullptr) {
++        work_event_ = platform_.event_create();
++        changed_event_ = platform_.event_create();
++    }
+     thread_ = platform_.thread_start(&IsoReadCache::worker_main, this, "iso-readahead", platform_.core, platform_.priority, 128u * 1024u);
+ }
+ 
+@@ -53,9 +58,21 @@ IsoReadCache::~IsoReadCache() {
+         std::lock_guard<std::mutex> lock(mutex_);
+         stop_ = true;
+     }
+-    work_.notify_all();
+-    changed_.notify_all();
++    signal_work();
++    signal_changed();
+     if (thread_ != nullptr) platform_.thread_join(thread_);
++    if (work_event_ != nullptr) platform_.event_destroy(work_event_);
++    if (changed_event_ != nullptr) platform_.event_destroy(changed_event_);
++}
++
++void IsoReadCache::signal_work() noexcept {
++    if (work_event_ != nullptr) platform_.event_signal(work_event_);
++    else work_.notify_one();
++}
++
++void IsoReadCache::signal_changed() noexcept {
++    if (changed_event_ != nullptr) platform_.event_signal(changed_event_);
++    else changed_.notify_all();
+ }
+ 
+ void IsoReadCache::worker_main(void *self) { static_cast<IsoReadCache *>(self)->worker_loop(); }
+@@ -133,7 +150,13 @@ std::shared_ptr<const IsoReadCache::Block> IsoReadCache::acquire(std::uint64_t i
+                 counted_wait = true;
+             }
+             const std::uint64_t t0 = now_us();
+-            changed_.wait(lock);
++            if (changed_event_ != nullptr) {
++                lock.unlock();
++                platform_.event_wait(changed_event_, 5000u);
++                lock.lock();
++            } else {
++                changed_.wait(lock);
++            }
+             stats_.wait_us += now_us() - t0;
+             if (stop_ && table_.find(index) == table_.end()) break;
+             continue;
+@@ -157,7 +180,7 @@ std::shared_ptr<const IsoReadCache::Block> IsoReadCache::acquire(std::uint64_t i
+                 publish_locked(index, it->second, block);
+             }
+         }
+-        changed_.notify_all();
++        signal_changed();
+         return failed ? nullptr : block;
+     }
+     return nullptr;
+@@ -193,7 +216,7 @@ void IsoReadCache::queue_range_locked(std::uint64_t first, std::uint64_t last) {
+         queue_.push_back(b);
+         added = true;
+     }
+-    if (added) work_.notify_one();
++    if (added) signal_work();
+ }
+ 
+ void IsoReadCache::note_stream(std::uint64_t offset, std::uint64_t length) {
+@@ -293,19 +316,35 @@ std::size_t IsoReadCache::cached_blocks() const {
+ 
+ void IsoReadCache::drain() {
+     std::unique_lock<std::mutex> lock(mutex_);
+-    while (!stop_ && (!queue_.empty() || busy_ != 0u)) changed_.wait_for(lock, std::chrono::milliseconds(5));
++    while (!stop_ && (!queue_.empty() || busy_ != 0u)) {
++        if (changed_event_ != nullptr) {
++            lock.unlock();
++            platform_.event_wait(changed_event_, 5000u);
++            lock.lock();
++        } else {
++            changed_.wait_for(lock, std::chrono::milliseconds(5));
++        }
++    }
+ }
+ 
+ void IsoReadCache::worker_loop() {
+     std::unique_lock<std::mutex> lock(mutex_);
+     for (;;) {
+-        work_.wait(lock, [this] { return stop_ || !queue_.empty(); });
++        while (!stop_ && queue_.empty()) {
++            if (work_event_ != nullptr) {
++                lock.unlock();
++                platform_.event_wait(work_event_, 100000u);
++                lock.lock();
++            } else {
++                work_.wait(lock);
++            }
++        }
+         if (stop_) return;
+         const std::uint64_t index = queue_.front();
+         queue_.pop_front();
+         auto it = table_.find(index);
+         if (it == table_.end() || it->second.state != State::Queued) {
+-            changed_.notify_all();
++            signal_changed();
+             continue;
+         }
+         it->second.state = State::Loading;
+@@ -325,7 +364,7 @@ void IsoReadCache::worker_loop() {
+                 ++stats_.prefetched;
+             }
+         }
+-        changed_.notify_all();
++        signal_changed();
+     }
+ }
+ 
+diff --git a/host/kernel/iso_read_cache.hpp b/host/kernel/iso_read_cache.hpp
+index 75db6ba..3dec07e 100644
+--- a/host/kernel/iso_read_cache.hpp
++++ b/host/kernel/iso_read_cache.hpp
+@@ -30,6 +30,10 @@ public:
+ // Starts and stops the read-ahead thread. The default is std::thread; the Vita build installs one that can name the core and the
+ // priority (set_io_thread_platform), so that the worker runs on the system's core 3 when the application may use it.
+ struct IoThreadPlatform {
++    void *(*event_create)() = nullptr;
++    void (*event_destroy)(void *event) = nullptr;
++    void (*event_wait)(void *event, std::uint64_t timeout_us) = nullptr;
++    void (*event_signal)(void *event) = nullptr;
+     void *(*thread_start)(void (*fn)(void *), void *arg, const char *name, int core, int priority, std::size_t stack_bytes) = nullptr;
+     void (*thread_join)(void *thread) = nullptr;
+     int core = -1;      // where the worker should run: -1 any, otherwise the platform's core number
+@@ -109,6 +113,8 @@ private:
+     void publish_locked(std::uint64_t block_index, Entry &entry, std::shared_ptr<const Block> block);
+     static void worker_main(void *self);
+     void worker_loop();
++    void signal_work() noexcept;
++    void signal_changed() noexcept;
+ 
+     // The one mutex every read of the source goes through (ifstream is not thread safe, and the stdio layer under it is not either on
+     // the Vita). Lock order, for the Vita port's stdio lock (--wrap of fopen/fclose and the stdio writers, a recursive lock): this
+@@ -135,6 +141,8 @@ private:
+     const std::uint64_t size_bytes_;
+     std::size_t capacity_blocks_{};
+     void *thread_{nullptr};
++    void *work_event_{nullptr};
++    void *changed_event_{nullptr};
+     IoThreadPlatform platform_;
+ };
+ 

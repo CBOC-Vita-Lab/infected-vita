@@ -769,7 +769,8 @@ int clock_measure_mhz() {
     for (int run = 0; run < 3; ++run) {
         uint32_t n = 2000000;
         const uint64_t t0 = now_us();
-        asm volatile("1: subs %0, %0, #1\n\tbne 1b" : "+r"(n) : : "cc");
+        // Align the 2x16-bit Thumb loop to a 4-byte fetch boundary so Cortex-A9 fetches and folds it in 1 cycle/iter.
+        asm volatile(".balign 4\n1: subs %0, %0, #1\n\tbne 1b" : "+r"(n) : : "cc");
         const uint64_t dt = now_us() - t0;
         if (dt == 0) continue;
         const int mhz = (int)((2000000ull + dt / 2) / dt);
