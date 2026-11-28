@@ -123,6 +123,17 @@ void init() {
         }
         plat::file_write_all(plat::Root::Data, "aa_auto.done", "1\n", 2);
     }
+    // 60 fps is the new default; upgrade untouched 30 fps settings.txt files once so existing consoles get 60 fps too.
+    if (!plat::file_exists(plat::Root::Data, "frame_cap_60.done")) {
+        port::Settings& s = port::settings();
+        if (!s.overridden(port::Key::PerfFrameCap) && s.index(port::Key::PerfFrameCap) == 1u) {
+            s.set(port::Key::PerfFrameCap, "60");
+            const bool saved = s.save();
+            plat::logf("settings: perf.frame_cap 30 in settings.txt was the old default; it is now 60 fps (%s)",
+                       saved ? "saved" : "NOT saved");
+        }
+        plat::file_write_all(plat::Root::Data, "frame_cap_60.done", "1\n", 2);
+    }
     log_non_default();
 }
 

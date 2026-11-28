@@ -83,17 +83,21 @@ plat::GlParams gl_params_from_config() {
     plat::GlParams p;
     p.width = 960;
     p.height = 544;
-    p.msaa = app::settings::msaa_samples();     // gl_msaa= in config.txt, else gfx.antialiasing (restart needed)
+    p.msaa = app::settings::msaa_samples();     // gl_msaa= in config.txt, else gfx.antialiasing
+    p.selective_msaa = app::cfg_bool("gl_selective_msaa", true);
     p.vsync = app::settings::vsync();           // gl_vsync= in config.txt, else perf.frame_cap (off = not synchronised)
     p.display_buffers = (int)app::cfg_int("gl_buffers", 3);
-    p.ram_pool_mib = (int)app::cfg_int("gl_ram_pool_mib", 24);
+    p.ram_pool_mib = (int)app::cfg_int("gl_ram_pool_mib", 40);
     p.cdram_pool_mib = (int)app::cfg_int("gl_cdram_pool_mib", -1);
     p.circular_pool_mib = (int)app::cfg_int("gl_circular_pool_mib", 16);
     p.vdm_ring_kib = (int)app::cfg_int("gl_vdm_kib", 0);
     p.vertex_ring_kib = (int)app::cfg_int("gl_vertex_kib", 0);
     p.fragment_ring_kib = (int)app::cfg_int("gl_fragment_kib", 0);
     p.usse_ring_kib = (int)app::cfg_int("gl_usse_kib", 0);
-    p.shark_opt_level = (int)app::cfg_int("gl_shark_opt", 2);
+    p.shark_opt_level = (int)app::cfg_int("gl_shark_opt", 3);
+    p.shark_fastmath = app::cfg_bool("gl_shark_fastmath", true);
+    p.shark_fastprecision = app::cfg_bool("gl_shark_fastprecision", true);
+    p.shark_fastint = app::cfg_bool("gl_shark_fastint", true);
     p.rt_scenes_display = (int)app::cfg_int("gl_rt_scenes", 4);                  // 0 = vitaGL's default (1)
     p.rt_scenes_fbo = (int)app::cfg_int("gl_rt_scenes_fbo", p.rt_scenes_display);
     p.shader_cache_dir = "shader_cache";
@@ -265,6 +269,13 @@ int main(int, char**) {
         if (elf.required_ram_size(load_base) > ram_bytes) throw psprecomp::Error("the executable needs more guest memory than the profile declares");
 
         psprecomp::Runtime runtime(ram_bytes);
+        struct RuntimeGuard {
+            ~RuntimeGuard() {
+                app::status::set_runtime(nullptr);
+                app::status::shutdown();
+                app::shutdown_platform_hooks();
+            }
+        } runtime_guard;
         for (const EmbeddedNid& entry : kEmbeddedNids) runtime.nids().add(entry.library, entry.nid, entry.name);
         (void)elf.load_and_relocate(runtime.memory(), load_base);
         psprecomp::register_generated_functions(runtime);   // no AOT corpus on the Vita: the lean library registers through g_lean_entry
@@ -334,13 +345,17 @@ int main(int, char**) {
         app::status::report("final");
         plat::logf("%s", app::memory_line().c_str());
         if (mode == "cpu") app::bench_cpu_report(reason.c_str());
-        if (!is_normal_stop(reason)) app::fatal("The game stopped", reason, true, g_cpu.pc);
+        if (!is_normal_stop(reason)) {
+            app::status::set_runtime(nullptr);
+            app::status::shutdown();
+            app::fatal("The game stopped", reason, true, g_cpu.pc);
+        }
     } catch (const std::exception& e) {
+        app::status::set_runtime(nullptr);
+        app::status::shutdown();
         app::fatal("Infected stopped", std::string("exception: ") + e.what(), true, g_cpu.pc);
     }
 
-    app::status::shutdown();
-    app::shutdown_platform_hooks();
     plat::logf("clean exit");
     plat::shutdown();
     plat::exit_process(0);

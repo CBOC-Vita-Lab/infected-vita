@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build one vitaGL variant into $VITA_SYSROOT/lib/libvitaGL<suffix>.a
-#   usage: build-vitagl.sh release|debug|fast|store
+#   usage: build-vitagl.sh release|debug|fast|store|profile
 # Source tree: third_party/vitaGL (vitaGL at e119b3e plus vita/scripts/patches/vitagl-*.patch; fetch-third-party.sh makes it). Each variant is built in its own copy.
 # NOTE: GCC 15 defaults to -std=gnu23; vitaGL (C) needs -std=gnu17 (e.g. K&R-style () prototypes). Passed through CC.
 set -euo pipefail
@@ -8,7 +8,7 @@ source "$(dirname "$0")/env.sh"
 variant=${1:-release}
 
 # --- flag sets (documented in VITAGL_NOTES.md section "Build flags") ---------------------------------------------
-COMMON="NO_SPLASHSCREEN=1 HAVE_SHADER_CACHE=1 HAVE_VERTEX_LAYOUT_CACHE=1 NO_TEX_COMBINER=1"
+COMMON="NO_SPLASHSCREEN=1 HAVE_SHADER_CACHE=1 HAVE_VERTEX_LAYOUT_CACHE=1 NO_TEX_COMBINER=1 HAVE_ACCURATE_MSAA=1"
 # The two vitaGL speed options the port's own GL calls were checked against (VITAGL_NOTES.md section 1, "Speed options"): in
 # every shipping-style variant (release, store, profile). INDICES_SPEEDHACK: the vertex streams keep their 16-bit index source
 # (the port draws 16-bit indices only, never instanced). SAMPLERS_SPEEDHACK: no null check per texture unit (every program has

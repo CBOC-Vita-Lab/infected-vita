@@ -1,6 +1,7 @@
 // platform/vita/gl_vita.cpp - GL context via vitaGL (see /VITAGL_NOTES.md for the reasoning behind every setting).
 #include "../platform.h"
 
+#include <atomic>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -160,28 +161,39 @@ bool gl_init(const GlParams& p) {
              display_scenes > 0 ? display_scenes : 1, fbo_scenes > 0 ? fbo_scenes : 1,
              display_scenes > 0 || fbo_scenes > 0 ? "" : " (vitaGL's default)");
     }
-    vglSetupRuntimeShaderCompiler((shark_opt)p.shark_opt_level, 0, 0, 0);
+    vglSetupRuntimeShaderCompiler((shark_opt)p.shark_opt_level, p.shark_fastmath ? 1 : 0, p.shark_fastprecision ? 1 : 0,
+                                  p.shark_fastint ? 1 : 0);
     if (p.display_buffers < 3) vglUseTripleBuffering(GL_FALSE);
     if (g_overlay) vglSetDisplayCallback(display_cb);
 
-    // 3. memory thresholds. vglInitWithCustomThreshold(legacy, w, h, ram_thr, cdram_thr, phycont_thr, cdlg_thr, msaa):
-    //    pool = free_at_init - threshold (0 when threshold >= free). We translate "pool size wanted" into thresholds.
+    // 3. memory thresholds. vglInitWithCustomThreshold calls init_gxm() FIRST (loading libshacccg + GC stack, ~6-8 MiB of
+    //    size_user) and THEN computes ram_pool = free_after_init_gxm - ram_thr. Compensate by 8 MiB so ram_pool_mib is
+    //    honoured, while keeping at least 76 MiB of user RAM free for the 66 MiB guest arena and thread stacks.
     SceKernelFreeMemorySizeInfo fm;
     memset(&fm, 0, sizeof(fm));
     fm.size = sizeof(fm);
     sceKernelGetFreeMemorySize(&fm);
     const int64_t MiB = 1024 * 1024;
-    int ram_thr = fm.size_user > p.ram_pool_mib * MiB ? (int)(fm.size_user - p.ram_pool_mib * MiB) : fm.size_user;
+    const int64_t kInitGxmRamOverhead = 8 * MiB;
+    const int64_t kMinUserReserve = 76 * MiB;
+    int64_t want_ram_thr = (int64_t)fm.size_user - ((int64_t)p.ram_pool_mib * MiB + kInitGxmRamOverhead);
+    if (want_ram_thr < kMinUserReserve) want_ram_thr = fm.size_user > kMinUserReserve ? kMinUserReserve : (int64_t)fm.size_user;
+    if (want_ram_thr < 0) want_ram_thr = 0;
+    int ram_thr = (int)want_ram_thr;
     int cdram_thr = p.cdram_pool_mib >= 0 ? (fm.size_cdram > p.cdram_pool_mib * MiB ? (int)(fm.size_cdram - p.cdram_pool_mib * MiB) : fm.size_cdram)
                                           : (int)(p.cdram_keep_mib * MiB);
     int phy_thr = fm.size_phycont > p.phycont_pool_mib * MiB ? (int)(fm.size_phycont - p.phycont_pool_mib * MiB) : fm.size_phycont;
     int cdlg_thr = p.cdlg_pool_mib > 0 ? (int)(0x8C6000 - p.cdlg_pool_mib * MiB) : 0x8C6000;   // 0x8C6000 = SCE_KERNEL_MAX_MAIN_CDIALOG_MEM_SIZE (vitaGL-internal)
     if (cdlg_thr < 0) cdlg_thr = 0;
 
-    SceGxmMultisampleMode ms = p.msaa >= 4 ? SCE_GXM_MULTISAMPLE_4X : (p.msaa >= 2 ? SCE_GXM_MULTISAMPLE_2X : SCE_GXM_MULTISAMPLE_NONE);
-    logf("GL: init %dx%d msaa=%d vsync=%d bufs=%d | free before: user=%d KiB cdram=%d KiB phycont=%d KiB | thresholds ram=%d cdram=%d phy=%d cdlg=%d",
-         p.width, p.height, p.msaa, (int)p.vsync, p.display_buffers, (int)(fm.size_user / 1024), (int)(fm.size_cdram / 1024),
-         (int)(fm.size_phycont / 1024), ram_thr, cdram_thr, phy_thr, cdlg_thr);
+    // With HAVE_ACCURATE_MSAA=1 (selective_msaa=true), keep Display FBO 0 at 1x MSAA (zero wasted display-surface MSAA fill or
+    // 2x depth buffer on the final blit/HUD) and let GlRenderer enable 2x/4x MSAA selectively on the 3D scene FBO only.
+    const int display_msaa = p.selective_msaa ? 0 : p.msaa;
+    SceGxmMultisampleMode ms = display_msaa >= 4 ? SCE_GXM_MULTISAMPLE_4X : (display_msaa >= 2 ? SCE_GXM_MULTISAMPLE_2X : SCE_GXM_MULTISAMPLE_NONE);
+    logf("GL: init %dx%d msaa=%d (display=%d selective=%d) shark=%d(%d/%d/%d) vsync=%d bufs=%d | free before: user=%d KiB cdram=%d KiB phycont=%d KiB | thresholds ram=%d cdram=%d phy=%d cdlg=%d",
+         p.width, p.height, p.msaa, display_msaa, (int)p.selective_msaa, p.shark_opt_level, (int)p.shark_fastmath,
+         (int)p.shark_fastprecision, (int)p.shark_fastint, (int)p.vsync, p.display_buffers, (int)(fm.size_user / 1024),
+         (int)(fm.size_cdram / 1024), (int)(fm.size_phycont / 1024), ram_thr, cdram_thr, phy_thr, cdlg_thr);
     uint64_t t0 = now_us();
     GLboolean fallback = vglInitWithCustomThreshold(p.legacy_pool_bytes, p.width, p.height, ram_thr, cdram_thr, phy_thr, cdlg_thr, ms);
     uint64_t dt = now_us() - t0;
@@ -207,13 +219,22 @@ bool gl_init(const GlParams& p) {
 
 bool gl_is_ready() { return g_gl_ready; }
 namespace {
-uint64_t g_bins[5] = {};
-int g_present_interval = 1;
+std::atomic<uint64_t> g_bins[5] = {};
+std::atomic<int> g_present_interval{1};
+std::atomic<int> g_wanted_interval{-1};   // set from any thread, applied on the GL thread in gl_swap()
 uint32_t g_last_vcount = 0;
 bool g_have_vcount = false;
 // The 10 second histogram of the log.
 uint64_t g_pace_window[5] = {};
 uint64_t g_pace_window_start_us = 0;
+
+void apply_pending_interval() {
+    const int want = g_wanted_interval.exchange(-1, std::memory_order_acq_rel);
+    if (want < 0) return;
+    g_present_interval.store(want, std::memory_order_relaxed);
+    if (want <= 1) vglWaitVblankStart(want ? GL_TRUE : GL_FALSE);
+    else eglSwapInterval((EGLDisplay)0, want);
+}
 
 void pace_note() {
     const uint32_t vc = (uint32_t)sceDisplayGetVcount();
@@ -221,7 +242,7 @@ void pace_note() {
     if (g_have_vcount) {
         const uint32_t d = vc - g_last_vcount;
         const int bin = d >= 4 ? 4 : (int)d;
-        g_bins[bin]++;
+        g_bins[bin].fetch_add(1, std::memory_order_relaxed);
         g_pace_window[bin]++;
     } else {
         g_pace_window_start_us = t;
@@ -234,7 +255,7 @@ void pace_note() {
         logf("[pace] %.1fs: %llu presents, vblanks between presents: 1:%llu 2:%llu 3:%llu 4+:%llu (same vblank:%llu) mean %.2f, swap interval %d",
              (t - g_pace_window_start_us) / 1e6, (unsigned long long)n, (unsigned long long)g_pace_window[1], (unsigned long long)g_pace_window[2],
              (unsigned long long)g_pace_window[3], (unsigned long long)g_pace_window[4], (unsigned long long)g_pace_window[0],
-             n ? vblanks / (double)n : 0.0, g_present_interval);
+             n ? vblanks / (double)n : 0.0, g_present_interval.load(std::memory_order_relaxed));
         for (uint64_t& w : g_pace_window) w = 0;
         g_pace_window_start_us = t;
     }
@@ -242,27 +263,28 @@ void pace_note() {
 }  // namespace
 
 void gl_swap() {
+    apply_pending_interval();
     if (g_comp_draw) composite_overlay();
     vglSwapBuffers(GL_FALSE);
     pace_note();   // after the swap returned: with the display queue full that is when a buffer came free, i.e. the display's beat
 }
-void gl_set_vsync(bool on) {
-    g_present_interval = on ? 1 : 0;
-    vglWaitVblankStart(on ? GL_TRUE : GL_FALSE);
-}
+void gl_set_vsync(bool on) { gl_set_present_interval(on ? 1 : 0); }
 void gl_pace_stats(PaceStats* out) {
     if (!out) return;
-    out->v0 = g_bins[0]; out->v1 = g_bins[1]; out->v2 = g_bins[2]; out->v3 = g_bins[3]; out->v4 = g_bins[4];
-    out->interval = g_present_interval;
+    out->v0 = g_bins[0].load(std::memory_order_relaxed);
+    out->v1 = g_bins[1].load(std::memory_order_relaxed);
+    out->v2 = g_bins[2].load(std::memory_order_relaxed);
+    out->v3 = g_bins[3].load(std::memory_order_relaxed);
+    out->v4 = g_bins[4].load(std::memory_order_relaxed);
+    out->interval = g_present_interval.load(std::memory_order_relaxed);
 }
 // vitaGL keeps one swap interval for the display queue thread (vsync_interval, sceDisplayWaitVblankStartMulti(interval) after each
-// frame is put on screen); vglWaitVblankStart(true) sets 1, eglSwapInterval sets any number (the display argument is not used).
+// frame is put on screen); defer the vitaGL call to gl_swap() so calling from Core 0 never races with Core 1.
 void gl_set_present_interval(int vblanks) {
     if (vblanks < 0) vblanks = 0;
     if (vblanks > 2) vblanks = 2;
-    g_present_interval = vblanks;
-    if (vblanks <= 1) vglWaitVblankStart(vblanks ? GL_TRUE : GL_FALSE);
-    else eglSwapInterval((EGLDisplay)0, vblanks);
+    g_present_interval.store(vblanks, std::memory_order_relaxed);
+    g_wanted_interval.store(vblanks, std::memory_order_release);
 }
 void gl_shutdown() {
     // vitaGL (e119b3e) has no vglEnd(); resources are reclaimed when the process exits.

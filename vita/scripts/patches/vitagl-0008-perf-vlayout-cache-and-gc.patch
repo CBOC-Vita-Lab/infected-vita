@@ -1,0 +1,157 @@
+# Infected port: 64-entry 2-way vertex layout cache + race-free GC cycle wait.
+#
+# 1. Expands VERTEX_LAYOUT_CACHE_ENTRIES from 4 (linear) to 64 (32x2-way hashed on
+#    prog, cur_vao, type) so 49+ specialized programs x 4 VAOs stop thrashing.
+# 2. Fixes patch 0005 vgl_wait_for_gc_cycle semaphore-count aliasing race with
+#    monotonic atomic vgl_gc_cycles_requested / vgl_gc_cycles_done counters.
+
+diff --git a/source/custom_shaders.c b/source/custom_shaders.c
+index fbd27a1..a041552 100644
+--- a/source/custom_shaders.c
++++ b/source/custom_shaders.c
+@@ -481,14 +481,23 @@ static inline __attribute__((always_inline)) void rs_set_vertex_stream(uint32_t
+ 	sceGxmSetVertexStream(gxm_context, index, ptr);
+ }
+ 
+-#define VERTEX_LAYOUT_CACHE_ENTRIES 4
++#define VERTEX_LAYOUT_CACHE_SETS 32
++#define VERTEX_LAYOUT_CACHE_WAYS 2
++#define VERTEX_LAYOUT_CACHE_ENTRIES (VERTEX_LAYOUT_CACHE_SETS * VERTEX_LAYOUT_CACHE_WAYS)
+ static uint32_t vertex_program_layout_current_ver = 0;
+-static vertex_layout_cache_entry vertex_layout_cache[VERTEX_LAYOUT_CACHE_ENTRIES] = {};
+-static uint8_t vertex_layout_cache_id = 0;
++static vertex_layout_cache_entry vertex_layout_cache[VERTEX_LAYOUT_CACHE_SETS][VERTEX_LAYOUT_CACHE_WAYS] = {};
++static uint8_t vertex_layout_cache_way[VERTEX_LAYOUT_CACHE_SETS] = {};
++
++static inline __attribute__((always_inline)) uint32_t vertex_layout_cache_set(const program *p, const vao *v, uint8_t type) {
++	uintptr_t h = ((uintptr_t)p >> 6) ^ ((uintptr_t)v >> 5) ^ ((uintptr_t)type << 3);
++	h ^= h >> 5;
++	return (uint32_t)(h & (VERTEX_LAYOUT_CACHE_SETS - 1));
++}
+ 
+ static inline __attribute__((always_inline)) vertex_layout_cache_entry *vertex_layout_lookup(program *p, uint8_t type, uint8_t variant) {
+-	for (uint32_t i = 0; i < VERTEX_LAYOUT_CACHE_ENTRIES; i++) {
+-		vertex_layout_cache_entry *entry = &vertex_layout_cache[i];
++	vertex_layout_cache_entry *set = vertex_layout_cache[vertex_layout_cache_set(p, cur_vao, type)];
++	for (uint32_t w = 0; w < VERTEX_LAYOUT_CACHE_WAYS; w++) {
++		vertex_layout_cache_entry *entry = &set[w];
+ 		if (entry->prog == p && entry->vao == cur_vao && entry->type == type && entry->prog_version == p->vertex_layout_version && entry->vao_version == cur_vao->vertex_layout_version && entry->variant == variant) {
+ 			return entry;
+ 		}
+@@ -497,8 +506,9 @@ static inline __attribute__((always_inline)) vertex_layout_cache_entry *vertex_l
+ }
+ 
+ static inline __attribute__((always_inline)) vertex_layout_cache_entry *vertex_layout_lookup_simple(program *p, uint8_t type) {
+-	for (uint32_t i = 0; i < VERTEX_LAYOUT_CACHE_ENTRIES; i++) {
+-		vertex_layout_cache_entry *entry = &vertex_layout_cache[i];
++	vertex_layout_cache_entry *set = vertex_layout_cache[vertex_layout_cache_set(p, cur_vao, type)];
++	for (uint32_t w = 0; w < VERTEX_LAYOUT_CACHE_WAYS; w++) {
++		vertex_layout_cache_entry *entry = &set[w];
+ 		if (entry->prog == p && entry->vao == cur_vao && entry->type == type && entry->prog_version == p->vertex_layout_version && entry->vao_version == cur_vao->vertex_layout_version) {
+ 			return entry;
+ 		}
+@@ -508,8 +518,21 @@ static inline __attribute__((always_inline)) vertex_layout_cache_entry *vertex_l
+ 
+ static inline __attribute__((always_inline)) void vertex_layout_cache_insert(program *p, uint8_t type, uint8_t variant,
+ 	GLboolean is_packed, GLboolean is_full_vbo, const SceGxmVertexAttribute *attributes, const SceGxmVertexStream *streams) {
+-	vertex_layout_cache_entry *entry = &vertex_layout_cache[vertex_layout_cache_id];
+-	vertex_layout_cache_id = (vertex_layout_cache_id + 1) & (VERTEX_LAYOUT_CACHE_ENTRIES - 1);
++	uint32_t s = vertex_layout_cache_set(p, cur_vao, type);
++	vertex_layout_cache_entry *set = vertex_layout_cache[s];
++	vertex_layout_cache_entry *entry = NULL;
++	for (uint32_t w = 0; w < VERTEX_LAYOUT_CACHE_WAYS; w++) {
++		if (!set[w].prog || (set[w].prog == p && set[w].vao == cur_vao && set[w].type == type && set[w].variant == variant)) {
++			entry = &set[w];
++			vertex_layout_cache_way[s] = (uint8_t)(w ^ 1u);
++			break;
++		}
++	}
++	if (!entry) {
++		uint8_t w = vertex_layout_cache_way[s];
++		vertex_layout_cache_way[s] = (uint8_t)(w ^ 1u);
++		entry = &set[w];
++	}
+ 	entry->prog = p;
+ 	entry->vao = cur_vao;
+ 	entry->prog_version = p->vertex_layout_version;
+@@ -878,7 +901,7 @@ static inline __attribute__((always_inline)) void compile_shader(shader *s, GLbo
+ void reset_custom_shaders(void) {
+ #if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+ 	sceClibMemset(&vertex_layout_cache, 0, sizeof(vertex_layout_cache));
+-	vertex_layout_cache_id = 0;
++	sceClibMemset(&vertex_layout_cache_way, 0, sizeof(vertex_layout_cache_way));
+ #endif
+ 
+ 	// Init custom shaders
+diff --git a/source/utils/gpu_utils.c b/source/utils/gpu_utils.c
+index 21787e4..44ee1e4 100644
+--- a/source/utils/gpu_utils.c
++++ b/source/utils/gpu_utils.c
+@@ -169,10 +169,13 @@ void vglSetGcPauseMs(uint32_t ms) {
+ 	vgl_gc_pause_ms = ms;
+ }
+ 
+-// Waits for the cycle the caller just asked the collector for (gc_mutex[0] signalled; `idle_count` is what the pull semaphore
+-// counted before the caller took its slot: the collector gives the slot back when the cycle is done). With no limit set it sleeps
+-// the second vitaGL always slept; with one it looks every millisecond and leaves as soon as the slot is back or the limit is up.
+-static void vgl_wait_for_gc_cycle(int idle_count) {
++extern volatile uint32_t vgl_gc_cycles_requested;
++extern volatile uint32_t vgl_gc_cycles_done;
++
++// Waits for the specific GC cycle the caller just requested (`target_cycle` = vgl_gc_cycles_requested right before signalling
++// gc_mutex[0]). Monotonic cycle comparison avoids the semaphore-count aliasing race if an earlier cycle finishes between
++// sampling the semaphore and signalling the new request.
++static void vgl_wait_for_gc_cycle(uint32_t target_cycle) {
+ 	uint64_t start = sceKernelGetSystemTimeWide();
+ 	if (vgl_gc_pause_ms == 0) {
+ 		sceKernelDelayThread(1000000);
+@@ -180,9 +183,7 @@ static void vgl_wait_for_gc_cycle(int idle_count) {
+ 		uint64_t limit = (uint64_t)vgl_gc_pause_ms * 1000;
+ 		for (;;) {
+ 			sceKernelDelayThread(1000);
+-			SceKernelSemaInfo info;
+-			info.size = sizeof(info);
+-			if (sceKernelGetSemaInfo(gc_mutex[1], &info) == 0 && info.currentCount >= idle_count)
++			if ((int32_t)(__atomic_load_n(&vgl_gc_cycles_done, __ATOMIC_ACQUIRE) - target_cycle) >= 0)
+ 				break;
+ 			if (sceKernelGetSystemTimeWide() - start >= limit)
+ 				break;
+@@ -195,12 +196,6 @@ static void vgl_wait_for_gc_cycle(int idle_count) {
+ 		vgl_stats_cur.gc_pause_us_max = waited;
+ }
+ 
+-static int vgl_gc_idle_count(void) {
+-	SceKernelSemaInfo info;
+-	info.size = sizeof(info);
+-	return sceKernelGetSemaInfo(gc_mutex[1], &info) == 0 ? info.currentCount : 0;
+-}
+-
+ void *gpu_alloc_mapped_aligned_unsafe_for_cpu(size_t alignment, size_t size) {
+ 	// Performing a garbage collection cycle prior to attempting to allocate the memory again
+ 	unsafe_allocator_counter++;
+@@ -210,10 +205,10 @@ void *gpu_alloc_mapped_aligned_unsafe_for_cpu(size_t alignment, size_t size) {
+ #if defined(HAVE_SINGLE_THREADED_GC) && !defined(HAVE_PTHREAD)
+ 	garbage_collector(0, NULL);
+ #else
+-	int idle_count = vgl_gc_idle_count();
+ 	sceKernelWaitSema(gc_mutex[1], 1, NULL);
++	uint32_t target_cycle = __atomic_add_fetch(&vgl_gc_cycles_requested, 1u, __ATOMIC_RELEASE);
+ 	sceKernelSignalSema(gc_mutex[0], 1);
+-	vgl_wait_for_gc_cycle(idle_count);
++	vgl_wait_for_gc_cycle(target_cycle);
+ #endif
+ 
+ 	// Allocating requested memblock
+@@ -237,10 +232,10 @@ void *gpu_alloc_mapped_aligned_unsafe_for_gpu(size_t alignment, size_t size) {
+ #if defined(HAVE_SINGLE_THREADED_GC) && !defined(HAVE_PTHREAD)
+ 	garbage_collector(0, NULL);
+ #else
+-	int idle_count = vgl_gc_idle_count();
+ 	sceKernelWaitSema(gc_mutex[1], 1, NULL);
++	uint32_t target_cycle = __atomic_add_fetch(&vgl_gc_cycles_requested, 1u, __ATOMIC_RELEASE);
+ 	sceKernelSignalSema(gc_mutex[0], 1);
+-	vgl_wait_for_gc_cycle(idle_count);
++	vgl_wait_for_gc_cycle(target_cycle);
+ #endif
+ 
+ 	// Allocating requested memblock

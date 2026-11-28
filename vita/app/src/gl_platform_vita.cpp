@@ -25,7 +25,7 @@ bool create_context(std::string& error) {
     if (!plat::gl_is_ready()) {
         // Normally the application started vitaGL for its boot screen already; this is the fallback (bench modes).
         plat::GlParams p;
-        p.ram_pool_mib = (int)app::cfg_int("gl_ram_pool_mib", 24);
+        p.ram_pool_mib = (int)app::cfg_int("gl_ram_pool_mib", 40);
         p.circular_pool_mib = (int)app::cfg_int("gl_circular_pool_mib", 16);
         p.rt_scenes_display = (int)app::cfg_int("gl_rt_scenes", 4);
         p.rt_scenes_fbo = (int)app::cfg_int("gl_rt_scenes_fbo", p.rt_scenes_display);
@@ -48,6 +48,7 @@ bool create_context(std::string& error) {
     g_caps.window_width = 960;
     g_caps.window_height = 544;
     g_caps.window_flip_y = true;         // vitaGL's display has GL's bottom-left origin; the targets keep PSP rows (row 0 = top at t = 0)
+    g_caps.per_fbo_msaa = app::cfg_bool("gl_selective_msaa", true);  // vitaGL built with HAVE_ACCURATE_MSAA=1
     g_created = true;
     plat::logf("GL: %s | %s | %s", g_caps.vendor.c_str(), g_caps.renderer.c_str(), g_caps.version.c_str());
     return true;
