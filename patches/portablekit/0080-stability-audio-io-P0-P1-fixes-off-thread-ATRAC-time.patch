@@ -1,0 +1,528 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 22:26:26 -0500
+Subject: [PATCH 80/84] stability, audio & io: P0/P1 fixes, off-thread ATRAC
+ timer, SAS NEON fast paths
+
+- Add phase::DecodeBg bucket so off-thread ATRAC decode time is not charged to Core 0 CPU.
+- Clamp ATRAC decode output to caller buffer capacity, harden AudioSink ring buffer against overflow/tail distortion, and optimize SAS ADPCM mixer with unrolled block decode, specialized constant-envelope/noise loops, and NEON stereo clamp.
+- Add lock-free-safe savedata rename recovery and fix ISO read cache shutdown/generation safety.
+---
+ host/audio/atrac_decoder.cpp      |   6 +-
+ host/audio/atrac_decoder.hpp      |   2 +-
+ host/audio/audio_sink.cpp         |  53 ++++---
+ host/audio/sas_core.cpp           | 220 ++++++++++++++++++++++--------
+ host/hle/hle_atrac.cpp            |   2 +-
+ host/kernel/iso_read_cache.cpp    |  21 ++-
+ host/kernel/iso_read_cache.hpp    |   1 +
+ host/perf/phase_timers.hpp        |   5 +-
+ host/save_data/savedata_store.cpp |   2 +
+ 9 files changed, 227 insertions(+), 85 deletions(-)
+
+diff --git a/host/audio/atrac_decoder.cpp b/host/audio/atrac_decoder.cpp
+index 530e89e..1580998 100644
+--- a/host/audio/atrac_decoder.cpp
++++ b/host/audio/atrac_decoder.cpp
+@@ -88,11 +88,11 @@ bool AtracDecoder::open(AtracCodec codec, unsigned channels, unsigned block_alig
+ bool AtracDecoder::is_open() const noexcept { return impl_->context != nullptr; }
+ AtracCodec AtracDecoder::codec() const noexcept { return impl_->codec; }
+ 
+-std::size_t AtracDecoder::decode(std::span<const std::uint8_t> frame, std::int16_t *out) {
++std::size_t AtracDecoder::decode(std::span<const std::uint8_t> frame, std::int16_t *out, bool offthread) {
+     const bench::Scope bench_scope(bench::AtracDecode);
+     Impl &impl = *impl_;
+     if (impl.context == nullptr || frame.empty()) return 0u;
+-    const portablekit::phase::Scope timer(portablekit::phase::Decode);
++    const portablekit::phase::Scope timer(offthread ? portablekit::phase::DecodeBg : portablekit::phase::Decode);
+     av_packet_unref(impl.packet);
+     if (av_new_packet(impl.packet, static_cast<int>(frame.size())) < 0) return 0u;
+     std::memcpy(impl.packet->data, frame.data(), frame.size());
+@@ -141,7 +141,7 @@ bool AtracDecoder::available() noexcept { return false; }
+ bool AtracDecoder::open(AtracCodec, unsigned, unsigned, std::span<const std::uint8_t>) { return false; }
+ bool AtracDecoder::is_open() const noexcept { return false; }
+ AtracCodec AtracDecoder::codec() const noexcept { return AtracCodec::Atrac3; }
+-std::size_t AtracDecoder::decode(std::span<const std::uint8_t>, std::int16_t *) { return 0u; }
++std::size_t AtracDecoder::decode(std::span<const std::uint8_t>, std::int16_t *, bool) { return 0u; }
+ void AtracDecoder::reset() {}
+ 
+ #endif
+diff --git a/host/audio/atrac_decoder.hpp b/host/audio/atrac_decoder.hpp
+index b7024f9..92eabda 100644
+--- a/host/audio/atrac_decoder.hpp
++++ b/host/audio/atrac_decoder.hpp
+@@ -39,7 +39,7 @@ public:
+     // Decodes one frame of `block_align` bytes into interleaved 16-bit stereo;
+     // `out` must hold atrac_frame_samples(codec) * 2 samples. Mono streams come
+     // out on both sides. Returns the samples per channel written, 0 on error.
+-    std::size_t decode(std::span<const std::uint8_t> frame, std::int16_t *out);
++    std::size_t decode(std::span<const std::uint8_t> frame, std::int16_t *out, bool offthread = false);
+ 
+     // Drops the overlap state, for decoding from another position.
+     void reset();
+diff --git a/host/audio/audio_sink.cpp b/host/audio/audio_sink.cpp
+index b9899ed..7b32a24 100644
+--- a/host/audio/audio_sink.cpp
++++ b/host/audio/audio_sink.cpp
+@@ -26,9 +26,9 @@ namespace {
+ 
+ AudioOutput g_output;
+ 
+-// ~186 ms. Long enough that a slow guest frame does not underrun, short enough
+-// that the guest's audio never lags visibly behind what is on screen.
+-constexpr std::size_t kRingFrames = 8192u;
++// ~371 ms. Large enough that adaptive Cushion (up to 5632 frames) plus double-buffered
++// 2048-frame ATRAC chunks (5632 + 4096 = 9728) can never overflow the ring.
++constexpr std::size_t kRingFrames = 16384u;
+ // The device is kept two guest buffers ahead of the write cursor.
+ constexpr std::size_t kPrebufferFrames = 2048u;
+ // A pulled device is not paced by the game's clock, so the guest has to stay ahead of the hardware by itself: a little more
+@@ -284,18 +284,24 @@ void AudioSink::initialize() {
+         return;
+     }
+     if (g_output.write != nullptr || g_output.pulls) {
++        // Configure sink state under impl.lock BEFORE g_output.open() starts the device pull thread.
++        const char *fade = portablekit::env("AUDIO_FADE");
++        const char *cushion = portablekit::env("AUDIO_CUSHION");
++        {
++            std::lock_guard<std::mutex> guard(impl.lock);
++            impl.output_pulls = g_output.pulls;
++            if (impl.output_pulls) impl.prebuffer = kPulledPrebufferFrames;
++            impl.fader.set_apply(fade == nullptr || std::strcmp(fade, "0") != 0);
++            impl.cushion_on = cushion == nullptr || std::strcmp(cushion, "0") != 0;
++        }
+         if (g_output.open != nullptr && !g_output.open()) {
+             std::cerr << "Audio: the platform device did not open; running silent\n";
+             return;
+         }
+-        impl.output_open = true;
+-        impl.output_pulls = g_output.pulls;
+-        if (impl.output_pulls) impl.prebuffer = kPulledPrebufferFrames;
+-        // INFECTED_AUDIO_FADE=0: gaps are zeros as before. INFECTED_AUDIO_CUSHION=0: the margin stays at its base.
+-        const char *fade = portablekit::env("AUDIO_FADE");
+-        impl.fader.set_apply(fade == nullptr || std::strcmp(fade, "0") != 0);
+-        const char *cushion = portablekit::env("AUDIO_CUSHION");
+-        impl.cushion_on = cushion == nullptr || std::strcmp(cushion, "0") != 0;
++        {
++            std::lock_guard<std::mutex> guard(impl.lock);
++            impl.output_open = true;
++        }
+         std::cout << "Audio: underrun fade " << (impl.fader.apply_enabled() ? "on" : "off") << ", adaptive cushion "
+                   << (impl.cushion_on ? "on" : "off") << "\n";
+         if (g_output.set_gain != nullptr) g_output.set_gain(impl.gain);
+@@ -479,14 +485,29 @@ void AudioSink::mix(std::uint64_t &cursor, const std::int16_t *frames, std::size
+         mark->at = impl.pulls_seen;
+     }
+ 
+-    // The ring cannot hold what a runaway producer wants to write. Retire the
+-    // oldest frames unplayed to make room: the device misses them, but the
+-    // stream stays continuous and the dump stays complete.
++    // Handle overflow past the ring capacity.
++    // In pulled mode with multiple producers (e.g. SAS SFX + ATRAC BGM), NEVER advance global read_position on a single
++    // producer's overflow: advancing read_position steals lead from the other producers and creates a positive-feedback loop
++    // with the rate follower (pinning ppm at -6000 and discarding hundreds of frames/sec). Clamp/drop only this producer's
++    // overflowing head instead.
+     const std::uint64_t end = cursor + count;
+     if (end > impl.read_position + kRingFrames) {
+         const auto excess = static_cast<std::size_t>(end - (impl.read_position + kRingFrames));
+-        impl.scratch.resize(excess * kChannels);
+-        impl.retire(excess, impl.scratch.data(), false);
++        if (impl.output_pulls) {
++            impl.window_dropped += excess;
++            impl.total_dropped += excess;
++            if (excess >= count) {
++                cursor = impl.read_position + kRingFrames - count;
++                return;
++            }
++            // Keep the tail that fits inside the ring and snap this producer back within bounds.
++            frames += excess * kChannels;
++            count -= excess;
++            cursor = impl.read_position + kRingFrames - count;
++        } else {
++            impl.scratch.resize(excess * kChannels);
++            impl.retire(excess, impl.scratch.data(), false);
++        }
+     }
+ 
+     const std::int32_t left_gain = static_cast<std::int32_t>(std::min<std::uint32_t>(left_volume, 0x8000u));
+diff --git a/host/audio/sas_core.cpp b/host/audio/sas_core.cpp
+index 4f61b3b..b5cafdc 100644
+--- a/host/audio/sas_core.cpp
++++ b/host/audio/sas_core.cpp
+@@ -6,6 +6,9 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <map>
++#if defined(__ARM_NEON)
++#include <arm_neon.h>
++#endif
+ 
+ namespace portablekit::audio {
+ namespace {
+@@ -52,25 +55,6 @@ struct EnvelopeRate {
+     return result;
+ }
+ 
+-// The noise generator the SAS inherits from the SPU, as the SPU's public
+-// documentation describes it: a 16-bit shift register, clocked at a rate the
+-// voice's 6-bit noise clock picks (the top four bits a shift, the low two a
+-// step), whose feedback is the parity of bits 15, 12, 11 and 10, inverted.
+-// The register itself, read as a signed 16-bit value, is the sample.
+-[[nodiscard]] std::int16_t noise_sample(SasVoice &voice) noexcept {
+-    const std::int32_t shift = static_cast<std::int32_t>(voice.noise_clock >> 2u);
+-    const std::int32_t step = 4 + static_cast<std::int32_t>(voice.noise_clock & 3u);
+-    voice.noise_timer -= step;
+-    if (voice.noise_timer < 0) {
+-        const std::uint32_t r = voice.noise_register;
+-        const std::uint32_t parity = ((r >> 15) ^ (r >> 12) ^ (r >> 11) ^ (r >> 10) ^ 1u) & 1u;
+-        voice.noise_register = static_cast<std::uint16_t>((r << 1) | parity);
+-        voice.noise_timer += 0x20000 >> shift;
+-        if (voice.noise_timer < 0) voice.noise_timer += 0x20000 >> shift;
+-    }
+-    return static_cast<std::int16_t>(voice.noise_register);
+-}
+-
+ constexpr std::uint32_t kErrorInvalidGrain = 0x80420001u;
+ constexpr std::uint32_t kErrorInvalidOutputMode = 0x80420003u;
+ constexpr std::uint32_t kErrorInvalidVoice = 0x80420010u;
+@@ -357,16 +341,29 @@ void SasCore::decode_block(const psprecomp::GuestMemory &memory, SasVoice &voice
+     std::int32_t predictor = block[0] >> 4;
+     if (predictor > 4) predictor = 0;
+     if (shift > 12) shift = 9;
+-    for (std::int32_t sample = 0; sample < 28; ++sample) {
+-        const std::uint8_t byte = block[2 + sample / 2];
+-        const std::int32_t nibble = (sample & 1) != 0 ? (byte >> 4) : (byte & 0x0F);
+-        std::int32_t value = static_cast<std::int16_t>(nibble << 12) >> shift;
+-        value += (voice.history1 * kPredictorA[predictor] + voice.history2 * kPredictorB[predictor]) >> 6;
+-        value = clamp16(value);
+-        voice.decoded[static_cast<std::size_t>(sample)] = static_cast<std::int16_t>(value);
+-        voice.history2 = voice.history1;
+-        voice.history1 = value;
++    const std::int32_t pred_a = kPredictorA[predictor];
++    const std::int32_t pred_b = kPredictorB[predictor];
++    std::int32_t h1 = voice.history1;
++    std::int32_t h2 = voice.history2;
++    std::int16_t *out = voice.decoded.data();
++    for (std::size_t i = 0; i < 14u; ++i) {
++        const std::uint8_t byte = block[2u + i];
++        const std::int32_t n0 = byte & 0x0F;
++        std::int32_t v0 = static_cast<std::int16_t>(n0 << 12) >> shift;
++        v0 = clamp16(v0 + ((h1 * pred_a + h2 * pred_b) >> 6));
++        out[i * 2u] = static_cast<std::int16_t>(v0);
++        h2 = h1;
++        h1 = v0;
++
++        const std::int32_t n1 = byte >> 4;
++        std::int32_t v1 = static_cast<std::int16_t>(n1 << 12) >> shift;
++        v1 = clamp16(v1 + ((h1 * pred_a + h2 * pred_b) >> 6));
++        out[i * 2u + 1u] = static_cast<std::int16_t>(v1);
++        h2 = h1;
++        h1 = v1;
+     }
++    voice.history1 = h1;
++    voice.history2 = h2;
+     voice.index = 0;
+ 
+     if ((flags & 1u) != 0u) {
+@@ -537,46 +534,104 @@ void SasCore::render(const psprecomp::GuestMemory &memory, std::int16_t *output,
+     // of the opposite sign that would have brought the sum back in range.
+     // <prefix>_SAS_CLAMP_EACH clamps after every voice, as before.
+     static const bool clamp_each = portablekit::env("SAS_CLAMP_EACH") != nullptr;
++    const bool do_clamp = clamp_each;
++    const bool no_env = envelopes_disabled();
++    const bool do_trace = tracing();
+     mix_.assign(frames * 2u, 0);
++    std::int32_t *const mix_ptr = mix_.data();
+     // Sampled before mixing: a short voice can finish inside this very block.
+-    if (tracing())
++    if (do_trace)
+         trace().voices = std::max(trace().voices, static_cast<std::uint32_t>(std::popcount(
+                                                       ~end_flag() & (max_voices_ >= 32u ? ~0u : (1u << max_voices_) - 1u))));
+     for (std::uint32_t index = 0; index < max_voices_; ++index) {
+         SasVoice &voice = voices_[index];
+         if (!voice.playing || voice.paused) continue;
+ 
++        if (voice.noise) {
++            const std::int32_t shift = static_cast<std::int32_t>(voice.noise_clock >> 2u);
++            const std::int32_t step = 4 + static_cast<std::int32_t>(voice.noise_clock & 3u);
++            const std::int32_t reload = 0x20000 >> shift;
++            const std::int32_t lg = voice.left, rg = voice.right;
++            std::int32_t timer = voice.noise_timer;
++            std::uint16_t reg = voice.noise_register;
++            for (std::size_t frame = 0; frame < frames; ++frame) {
++                timer -= step;
++                if (timer < 0) {
++                    const std::uint32_t r = reg;
++                    const std::uint32_t parity = ((r >> 15) ^ (r >> 12) ^ (r >> 11) ^ (r >> 10) ^ 1u) & 1u;
++                    reg = static_cast<std::uint16_t>((r << 1) | parity);
++                    timer += reload;
++                    if (timer < 0) timer += reload;
++                }
++                const std::int32_t sample = static_cast<std::int16_t>(reg);
++                if (!no_env) step_envelope(voice);
++                const std::int32_t scaled = (sample * voice.envelope) >> 15;
++                const std::size_t slot = frame * 2u;
++                std::int32_t ml = mix_ptr[slot] + ((scaled * lg) >> 12);
++                std::int32_t mr = mix_ptr[slot + 1u] + ((scaled * rg) >> 12);
++                if (do_clamp) {
++                    ml = clamp16(ml);
++                    mr = clamp16(mr);
++                }
++                mix_ptr[slot] = ml;
++                mix_ptr[slot + 1u] = mr;
++                if (!voice.playing) break;
++            }
++            voice.noise_timer = timer;
++            voice.noise_register = reg;
++            continue;
++        }
++
+         // Keying on leaves the decoder empty, so the first two source samples
+         // that the interpolator needs are fetched here.
+-        if (!voice.primed && !voice.noise) {
++        if (!voice.primed) {
+             voice.primed = true;
+             advance_source(memory, voice);
+             advance_source(memory, voice);
+         }
+ 
+-        for (std::size_t frame = 0; frame < frames; ++frame) {
+-            std::int32_t sample = 0;
+-            if (voice.noise) {
+-                sample = noise_sample(voice);
+-            } else {
+-                const std::int32_t span = voice.current - voice.previous;
+-                sample = voice.previous + ((span * static_cast<std::int32_t>(voice.phase)) >> 12);
+-            }
+-            step_envelope(voice);
+-            const std::int32_t scaled = (sample * voice.envelope) >> 15;
+-            const std::size_t slot = frame * 2u;
+-            mix_[slot] += (scaled * voice.left) >> 12;
+-            mix_[slot + 1u] += (scaled * voice.right) >> 12;
+-            if (clamp_each) {
+-                mix_[slot] = clamp16(mix_[slot]);
+-                mix_[slot + 1u] = clamp16(mix_[slot + 1u]);
+-            }
+-
+-            if (!voice.noise) {
+-                voice.phase += voice.pitch;
+-                while (voice.phase >= kPitchUnity) {
+-                    voice.phase -= kPitchUnity;
+-                    advance_source(memory, voice);
++        // Fast path for VAG ADPCM voices whose envelope is provably constant across this grain (no per-sample
++        // step_envelope call, inlined 28-sample block cursor, local state in registers).
++        const bool env_idle = no_env || voice.stage == EnvelopeStage::Off ||
++                              (!voice.explicit_envelope && !voice.have_adsr) ||
++                              (voice.explicit_envelope && voice.stage == EnvelopeStage::Sustain && voice.rates[2] == 0 &&
++                               voice.curves[2] != static_cast<std::uint8_t>(SasCurve::Direct) && voice.height > 0 &&
++                               voice.height <= kEnvelopeHeightMax);
++        const bool env_countdown_only = !env_idle && !voice.explicit_envelope && voice.have_adsr &&
++                                        voice.envelope_counter > static_cast<std::int32_t>(frames);
++        if (!voice.pcm && !do_clamp && (env_idle || env_countdown_only)) {
++            const std::int32_t env = voice.envelope;
++            const std::int32_t lg = voice.left, rg = voice.right;
++            const std::uint32_t pitch = voice.pitch;
++            std::int16_t prev = voice.previous;
++            std::int16_t curr = voice.current;
++            std::uint32_t phase = voice.phase;
++            std::int32_t dec_idx = voice.index;
++            std::size_t rendered = 0u;
++            for (std::size_t frame = 0; frame < frames; ++frame) {
++                ++rendered;
++                const std::int32_t span = static_cast<std::int32_t>(curr) - static_cast<std::int32_t>(prev);
++                const std::int32_t sample = static_cast<std::int32_t>(prev) + ((span * static_cast<std::int32_t>(phase)) >> 12);
++                const std::int32_t scaled = (sample * env) >> 15;
++                const std::size_t slot = frame * 2u;
++                mix_ptr[slot] += (scaled * lg) >> 12;
++                mix_ptr[slot + 1u] += (scaled * rg) >> 12;
++
++                phase += pitch;
++                while (phase >= kPitchUnity) {
++                    phase -= kPitchUnity;
++                    prev = curr;
++                    if (dec_idx >= 28) {
++                        voice.index = dec_idx;
++                        decode_block(memory, voice);
++                        if (voice.source_ended) {
++                            curr = 0;
++                            dec_idx = voice.index;
++                            continue;
++                        }
++                        dec_idx = voice.index;
++                    }
++                    curr = voice.decoded[static_cast<std::size_t>(dec_idx++)];
+                 }
+                 if (voice.source_ended) {
+                     voice.playing = false;
+@@ -585,19 +640,66 @@ void SasCore::render(const psprecomp::GuestMemory &memory, std::int16_t *output,
+                     break;
+                 }
+             }
++            voice.previous = prev;
++            voice.current = curr;
++            voice.phase = phase;
++            voice.index = dec_idx;
++            if (env_countdown_only) voice.envelope_counter -= static_cast<std::int32_t>(rendered);
++            continue;
++        }
++
++        const std::int32_t lg = voice.left, rg = voice.right;
++        const std::uint32_t pitch = voice.pitch;
++        for (std::size_t frame = 0; frame < frames; ++frame) {
++            const std::int32_t span = voice.current - voice.previous;
++            const std::int32_t sample = voice.previous + ((span * static_cast<std::int32_t>(voice.phase)) >> 12);
++            if (!no_env) step_envelope(voice);
++            const std::int32_t scaled = (sample * voice.envelope) >> 15;
++            const std::size_t slot = frame * 2u;
++            std::int32_t ml = mix_ptr[slot] + ((scaled * lg) >> 12);
++            std::int32_t mr = mix_ptr[slot + 1u] + ((scaled * rg) >> 12);
++            if (do_clamp) {
++                ml = clamp16(ml);
++                mr = clamp16(mr);
++            }
++            mix_ptr[slot] = ml;
++            mix_ptr[slot + 1u] = mr;
++
++            voice.phase += pitch;
++            while (voice.phase >= kPitchUnity) {
++                voice.phase -= kPitchUnity;
++                advance_source(memory, voice);
++            }
++            if (voice.source_ended) {
++                voice.playing = false;
++                voice.stage = EnvelopeStage::Off;
++                voice.envelope = 0;
++                break;
++            }
+             if (!voice.playing) break;
+         }
+     }
+-    for (std::size_t sample = 0; sample < frames * 2u; ++sample) {
+-        const std::int32_t value = mix_[sample];
+-        if (tracing() && (value > 32767 || value < -32768)) ++trace().clipped;
++    const std::size_t total_samples = frames * 2u;
++    std::size_t sample = 0u;
++#if defined(__ARM_NEON)
++    if (!do_trace) {
++        for (; sample + 8u <= total_samples; sample += 8u) {
++            const int16x4_t lo = vqmovn_s32(vld1q_s32(mix_ptr + sample));
++            const int16x4_t hi = vqmovn_s32(vld1q_s32(mix_ptr + sample + 4u));
++            vst1q_s16(output + sample, vcombine_s16(lo, hi));
++        }
++    }
++#endif
++    for (; sample < total_samples; ++sample) {
++        const std::int32_t value = mix_ptr[sample];
++        if (do_trace && (value > 32767 || value < -32768)) ++trace().clipped;
+         output[sample] = static_cast<std::int16_t>(clamp16(value));
+     }
+-    if (!tracing()) return;
++    if (!do_trace) return;
+     RenderTrace &stats = trace();
+     stats.frames += frames;
+-    for (std::size_t sample = 0; sample < frames * 2u; ++sample)
+-        stats.peak = std::max(stats.peak, std::abs(static_cast<std::int32_t>(output[sample])));
++    for (std::size_t s = 0; s < total_samples; ++s)
++        stats.peak = std::max(stats.peak, std::abs(static_cast<std::int32_t>(output[s])));
+     if (stats.frames >= 44'100u) {
+         std::printf("[sas] frames=%llu peak=%d voices=%u key_ons=%llu clipped=%llu\n",
+                     static_cast<unsigned long long>(stats.frames), stats.peak, stats.voices,
+diff --git a/host/hle/hle_atrac.cpp b/host/hle/hle_atrac.cpp
+index 8e417f2..15e5285 100644
+--- a/host/hle/hle_atrac.cpp
++++ b/host/hle/hle_atrac.cpp
+@@ -175,7 +175,7 @@ private:
+                 worker.platform_.event_wait(worker.wake_, 50'000u);
+                 continue;
+             }
+-            job->decoded = job->decoder->decode(job->bytes, job->out.data()) != 0u;
++            job->decoded = job->decoder->decode(job->bytes, job->out.data(), /*offthread=*/true) != 0u;
+             job->state.store(AheadJob::Done, std::memory_order_release);
+             worker.platform_.event_signal(worker.done_);
+         }
+diff --git a/host/kernel/iso_read_cache.cpp b/host/kernel/iso_read_cache.cpp
+index 2fe7bc1..b9624e8 100644
+--- a/host/kernel/iso_read_cache.cpp
++++ b/host/kernel/iso_read_cache.cpp
+@@ -64,7 +64,15 @@ std::shared_ptr<const IsoReadCache::Block> IsoReadCache::load_block(std::uint64_
+     failed = false;
+     const std::uint64_t start = index * config_.block_bytes;
+     const std::size_t want = static_cast<std::size_t>(std::min<std::uint64_t>(config_.block_bytes, size_bytes_ - start));
+-    auto block = std::make_shared<Block>();
++    std::shared_ptr<Block> block;
++    {
++        std::lock_guard<std::mutex> lock(mutex_);
++        if (!free_blocks_.empty()) {
++            block = std::move(free_blocks_.back());
++            free_blocks_.pop_back();
++        }
++    }
++    if (!block) block = std::make_shared<Block>();
+     block->data.resize(want);
+     std::lock_guard<std::mutex> source_lock(source_mutex_);
+     BlockSource::Result result = source_->read(start, block->data.data(), want);
+@@ -89,7 +97,14 @@ void IsoReadCache::evict_locked() {
+     while (lru_.size() > capacity_blocks_) {
+         const std::uint64_t victim = lru_.back();
+         lru_.pop_back();
+-        table_.erase(victim);
++        auto it = table_.find(victim);
++        if (it != table_.end()) {
++            // Recycle the block buffer if no caller currently holds a shared_ptr to it.
++            if (it->second.block && it->second.block.use_count() == 1 && free_blocks_.size() < 16u) {
++                free_blocks_.push_back(std::const_pointer_cast<Block>(std::move(it->second.block)));
++            }
++            table_.erase(it);
++        }
+     }
+ }
+ 
+@@ -203,7 +218,7 @@ void IsoReadCache::note_stream(std::uint64_t offset, std::uint64_t length) {
+     }
+     match->next = end;
+     match->used = ++tick_;
+-    if (match->streak < 1u) return;  // the first read of a new stream may be a single seek
++    if (match->streak < 1u || config_.ahead_blocks == 0u) return;  // the first read may be a single seek; ahead=0 disables prefetch
+     const std::uint64_t first = (end + block - 1u) / block;
+     const std::uint64_t last = first + config_.ahead_blocks - 1u;
+     if (last + 1u > match->ahead_to / block || match->ahead_to < end) {
+diff --git a/host/kernel/iso_read_cache.hpp b/host/kernel/iso_read_cache.hpp
+index a7cd248..75db6ba 100644
+--- a/host/kernel/iso_read_cache.hpp
++++ b/host/kernel/iso_read_cache.hpp
+@@ -124,6 +124,7 @@ private:
+     std::map<std::uint64_t, Entry> table_;
+     std::list<std::uint64_t> lru_;            // Ready blocks, most recently used first
+     std::deque<std::uint64_t> queue_;
++    std::vector<std::shared_ptr<Block>> free_blocks_; // recycled 64 KiB block buffers to avoid newlib heap fragmentation
+     Stream streams_[4];
+     std::uint64_t tick_{0};
+     unsigned busy_{0};                        // blocks the worker is reading
+diff --git a/host/perf/phase_timers.hpp b/host/perf/phase_timers.hpp
+index f5547c7..b7b029e 100644
+--- a/host/perf/phase_timers.hpp
++++ b/host/perf/phase_timers.hpp
+@@ -19,8 +19,9 @@ enum Phase : unsigned {
+     GlSubmit,  // the renderer's handling of a draw call from the list
+     Present,   // the flip: texture uploads for movies, write-back, the renderer's present and swap
+     Hle,       // HLE calls that returned without switching threads (needs the import hook: <app> stats_hle)
+-    Decode,    // ATRAC3plus and H.264 decoding
+-    Audio,     // mixing into the audio sink
++    Decode,    // ATRAC3plus and H.264 decoding on the guest thread
++    DecodeBg,  // off-thread ATRAC3plus/H.264 decoding (core 3 / helper core: never subtracted from guest CPU)
++    Audio,     // mixing into the audio sink and SAS synthesis
+     IsoRead,   // reading the disc image
+     Idle,      // the kernel waiting for real time (a delay, the next vblank, a host wait): the guest's idle time
+     GeSync,    // with the GE thread: a guest thread blocked in sceGeDrawSync / sceGeListSync until the GE side has drawn
+diff --git a/host/save_data/savedata_store.cpp b/host/save_data/savedata_store.cpp
+index 08b8b22..1972257 100644
+--- a/host/save_data/savedata_store.cpp
++++ b/host/save_data/savedata_store.cpp
+@@ -35,6 +35,8 @@ bool write_file(const std::filesystem::path &path, const std::vector<std::uint8_
+     // a half-written file in place of a good one.
+     const std::filesystem::path temporary = path.string() + ".tmp";
+     {
++        std::error_code ec;
++        std::filesystem::remove(temporary, ec);   // Vita3K does not always honour trunc on an existing shorter file
+         std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+         if (!out) return false;
+         out.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));

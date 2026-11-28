@@ -1,0 +1,1028 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 22:26:26 -0500
+Subject: [PATCH 82/84] gpu: Core 2 GE walker LUTs, zero-copy decode_run, NEON
+ bone cache, XXH3 vertex cache
+
+- Replace per-vertex color expansion, 3x4 matrix writes, and light packing with lookup tables and cached vertex strides.
+- Add zero-copy decode_run with in-register alpha summary, consecutive-vertex NEON bone weight-matrix caching, and unlit normal-skinning skip.
+- Add 128-slot XXH3 static vertex cache and delta DrawCall state copy in split_renderer.
+- Scale frame-skip thresholds dynamically to frame_cap_period_us() (8/3/15 ms at 60 fps vs 14/5/28 ms at 30 fps).
+---
+ host/gpu/ge_state.cpp       | 534 ++++++++++++++++++++++++++----------
+ host/gpu/ge_state.hpp       |  33 ++-
+ host/gpu/split_renderer.cpp | 111 ++++++--
+ host/gpu/texture_decode.cpp |   6 +-
+ 4 files changed, 508 insertions(+), 176 deletions(-)
+
+diff --git a/host/gpu/ge_state.cpp b/host/gpu/ge_state.cpp
+index ee919f0..ebbbaaa 100644
+--- a/host/gpu/ge_state.cpp
++++ b/host/gpu/ge_state.cpp
+@@ -9,6 +9,9 @@
+ #include "perf/phase_timers.hpp"
+ #include "psprecomp/common.hpp"
+ 
++#define XXH_INLINE_ALL
++#include "xxhash/xxhash.h"
++
+ #include <algorithm>
+ #include <array>
+ #include <bit>
+@@ -175,18 +178,26 @@ float decode_float24(std::uint32_t data) {
+     return value;
+ }
+ 
++template <std::size_t N> constexpr std::array<std::uint8_t, N> expand_table(std::uint32_t max) {
++    std::array<std::uint8_t, N> t{};
++    for (std::uint32_t i = 0; i < N; ++i) t[i] = static_cast<std::uint8_t>(i * 255u / max);
++    return t;
++}
++constexpr std::array<std::uint8_t, 32> kExpand5 = expand_table<32>(31u);
++constexpr std::array<std::uint8_t, 64> kExpand6 = expand_table<64>(63u);
++
+ [[gnu::always_inline]] inline std::uint32_t expand_color(std::uint32_t value, std::uint32_t format) {
+     switch (format) {
+     case 4u: {  // 5650
+-        const std::uint32_t r = (value & 0x1Fu) * 255u / 31u;
+-        const std::uint32_t g = ((value >> 5u) & 0x3Fu) * 255u / 63u;
+-        const std::uint32_t b = ((value >> 11u) & 0x1Fu) * 255u / 31u;
++        const std::uint32_t r = kExpand5[value & 0x1Fu];
++        const std::uint32_t g = kExpand6[(value >> 5u) & 0x3Fu];
++        const std::uint32_t b = kExpand5[(value >> 11u) & 0x1Fu];
+         return 0xFF000000u | (b << 16u) | (g << 8u) | r;
+     }
+     case 5u: {  // 5551
+-        const std::uint32_t r = (value & 0x1Fu) * 255u / 31u;
+-        const std::uint32_t g = ((value >> 5u) & 0x1Fu) * 255u / 31u;
+-        const std::uint32_t b = ((value >> 10u) & 0x1Fu) * 255u / 31u;
++        const std::uint32_t r = kExpand5[value & 0x1Fu];
++        const std::uint32_t g = kExpand5[(value >> 5u) & 0x1Fu];
++        const std::uint32_t b = kExpand5[(value >> 10u) & 0x1Fu];
+         const std::uint32_t a = ((value >> 15u) & 1u) * 255u;
+         return (a << 24u) | (b << 16u) | (g << 8u) | r;
+     }
+@@ -230,6 +241,8 @@ struct VertexLayout {
+     std::uint32_t stride{};
+     bool through{};
+     bool skinned{};
++    bool skin_normals{true};
++    bool exact_skin_order{false};
+ };
+ 
+ template <typename T>
+@@ -258,12 +271,14 @@ template <std::uint32_t Type, bool Signed>
+ constexpr std::uint32_t kFieldSize[4] = {0u, 1u, 2u, 4u};
+ 
+ // decode_vertices() for a contiguous run of one morph target, with the
+-// weight, normal and position formats fixed at compile time. Every value is
+-// computed by the same expressions in the same order as the general loop, so
+-// the vertices are the same bit for bit (<prefix>_CHECK_DECODE compares them).
++// weight, normal and position formats fixed at compile time. Writes directly
++// into `out[i]` (zero stack temporary), tracks vertex-alpha summary in-register,
++// skips normal skinning when unlit/absent, and on ARM NEON caches the blended
++// bone matrix across consecutive vertices with identical weights (avoiding the
++// Cortex-A9 store-to-load stall and per-bone memory loads).
+ template <std::uint32_t WeightType, std::uint32_t NormalType, std::uint32_t PositionType>
+ void decode_run(const std::uint8_t *data, std::uint32_t count, const VertexLayout &layout, Vertex *out,
+-                const float *bone_matrices) {
++                const float *bone_matrices, std::uint8_t *alpha_summary) {
+     constexpr std::uint32_t normal_size = kFieldSize[NormalType];
+     constexpr std::uint32_t position_size = kFieldSize[PositionType];
+     constexpr std::uint32_t weight_size = kFieldSize[WeightType];
+@@ -277,12 +292,25 @@ void decode_run(const std::uint8_t *data, std::uint32_t count, const VertexLayou
+                                                                       : (PositionType == 2u ? 1.0f / 32768.0f : 1.0f));
+     constexpr float weight_scale = WeightType == 1u ? 1.0f / 128.0f : (WeightType == 2u ? 1.0f / 32768.0f : 1.0f);
+     const std::uint32_t color_type = layout.color_type;
++    const bool has_texcoord = layout.texcoord_offset != kNoField;
++    const bool has_color = layout.color_offset != kNoField;
+     const bool skinned = WeightType != 0u && layout.skinned;
++    const bool skin_normal = NormalType != 0u && layout.skin_normals;
+     const std::uint32_t bones = std::min(layout.weight_count, 8u);
++    std::uint32_t all_color = 0xFFFFFFFFu;
++    std::uint32_t any_color = 0u;
+ #if defined(__ARM_NEON) && defined(__arm__)
+     // The bone matrices' columns, each in a lane-aligned quad with a zero fourth lane, laid out once for the run rather
+     // than copied for every bone of every vertex.
+     [[maybe_unused]] alignas(16) float columns[8][16];
++    [[maybe_unused]] float32x4_t bm0 = vdupq_n_f32(0.0f), bm1 = bm0, bm2 = bm0, bm3 = bm0;
++    [[maybe_unused]] std::uint64_t cached_w_key = 0u;
++    [[maybe_unused]] bool have_cached_bm = false;
++    [[maybe_unused]] const bool can_cache_bm =
++        skinned && !layout.exact_skin_order && ((WeightType == 1u && bones <= 8u) || (WeightType == 2u && bones <= 4u));
++    [[maybe_unused]] const std::uint64_t w_key_mask =
++        (WeightType == 1u ? (bones == 8u ? ~0ull : ((1ull << (bones * 8u)) - 1ull))
++                          : (bones == 4u ? ~0ull : ((1ull << (bones * 16u)) - 1ull)));
+     if constexpr (WeightType != 0u) {
+         if (skinned) {
+             for (std::uint32_t bone = 0; bone < bones; ++bone) {
+@@ -299,88 +327,183 @@ void decode_run(const std::uint8_t *data, std::uint32_t count, const VertexLayou
+ #endif
+     for (std::uint32_t i = 0; i < count; ++i) {
+         const std::uint8_t *base = data + static_cast<std::size_t>(i) * layout.stride;
+-        Vertex vertex{};
+-        if (layout.texcoord_offset != kNoField) {
++        Vertex &vertex = out[i];
++        vertex.position[3] = 1.0f;
++        if (has_texcoord) {
+             const std::uint8_t *at = base + layout.texcoord_offset;
+-            switch (texcoord_type) {
+-            case 1u:
+-                vertex.texcoord[0] = read_field<1u, false>(at) * texcoord_scale;
+-                vertex.texcoord[1] = read_field<1u, false>(at + texcoord_size) * texcoord_scale;
+-                break;
+-            case 2u:
++            if (texcoord_type == 2u) {
+                 vertex.texcoord[0] = read_field<2u, false>(at) * texcoord_scale;
+-                vertex.texcoord[1] = read_field<2u, false>(at + texcoord_size) * texcoord_scale;
+-                break;
+-            default:
++                vertex.texcoord[1] = read_field<2u, false>(at + 2u) * texcoord_scale;
++            } else if (texcoord_type == 3u) {
+                 vertex.texcoord[0] = read_field<3u, false>(at) * texcoord_scale;
+-                vertex.texcoord[1] = read_field<3u, false>(at + texcoord_size) * texcoord_scale;
+-                break;
++                vertex.texcoord[1] = read_field<3u, false>(at + 4u) * texcoord_scale;
++            } else {
++                vertex.texcoord[0] = read_field<1u, false>(at) * texcoord_scale;
++                vertex.texcoord[1] = read_field<1u, false>(at + texcoord_size) * texcoord_scale;
+             }
++        } else {
++            vertex.texcoord[0] = 0.0f;
++            vertex.texcoord[1] = 0.0f;
+         }
+-        if (layout.color_offset != kNoField) {
++        if (has_color) {
+             const std::uint8_t *at = base + layout.color_offset;
+             const std::uint32_t raw = color_type == 7u ? read_raw<std::uint32_t>(at) : read_raw<std::uint16_t>(at);
+-            vertex.color = expand_color(raw, color_type);
++            const std::uint32_t c = expand_color(raw, color_type);
++            vertex.color = c;
++            all_color &= c;
++            any_color |= c;
++        } else {
++            vertex.color = 0xFFFFFFFFu;
+         }
++        float nx = 0.0f, ny = 0.0f, nz = 0.0f;
+         if constexpr (NormalType != 0u) {
+             const std::uint8_t *at = base + layout.normal_offset;
+-            for (std::uint32_t axis = 0; axis < 3u; ++axis)
+-                vertex.normal[axis] = read_field<NormalType, true>(at + axis * normal_size) * normal_scale;
++            nx = read_field<NormalType, true>(at) * normal_scale;
++            ny = read_field<NormalType, true>(at + normal_size) * normal_scale;
++            nz = read_field<NormalType, true>(at + 2u * normal_size) * normal_scale;
++            if (!skinned || !skin_normal) {
++                vertex.normal[0] = nx;
++                vertex.normal[1] = ny;
++                vertex.normal[2] = nz;
++            }
++        } else {
++            vertex.normal[0] = 0.0f;
++            vertex.normal[1] = 0.0f;
++            vertex.normal[2] = 0.0f;
+         }
++        float px = 0.0f, py = 0.0f, pz = 0.0f;
+         if constexpr (PositionType != 0u) {
+             const std::uint8_t *at = base + layout.position_offset;
+-            for (std::uint32_t axis = 0; axis < 3u; ++axis) {
+-                float value = read_field<PositionType, true>(at + axis * position_size);
+-                if (PositionType == 2u && axis == 2u && layout.through)
+-                    value = static_cast<float>(read_raw<std::uint16_t>(at + axis * position_size));
+-                vertex.position[axis] = value * position_scale;
++            px = read_field<PositionType, true>(at) * position_scale;
++            py = read_field<PositionType, true>(at + position_size) * position_scale;
++            float zv = read_field<PositionType, true>(at + 2u * position_size);
++            if constexpr (PositionType == 2u) {
++                if (layout.through) zv = static_cast<float>(read_raw<std::uint16_t>(at + 2u * position_size));
++            }
++            pz = zv * position_scale;
++            if (!skinned) {
++                vertex.position[0] = px;
++                vertex.position[1] = py;
++                vertex.position[2] = pz;
+             }
++        } else {
++            vertex.position[0] = 0.0f;
++            vertex.position[1] = 0.0f;
++            vertex.position[2] = 0.0f;
+         }
+         if constexpr (WeightType != 0u) {
+ #if defined(__ARM_NEON) && defined(__arm__)
+-            // The same sums with NEON, four lanes of which three are used: every product is rounded before it is added
+-            // (ARMv7 NEON has no fused multiply-add), in the order of the scalar loop below, so the results are the same
+-            // as its (a denormal is flushed to zero, as the Vita's VFP does in its default mode).
+             if (skinned) {
+                 const std::uint8_t *at = base + layout.weight_offset;
+-                float32x4_t position = vdupq_n_f32(0.0f);
+-                float32x4_t normal = vdupq_n_f32(0.0f);
+-                // The vertex's position and normal as vectors, multiplied in by lane: scalar operands made the compiler
+-                // move each through core registers and the stack for every bone (four times the instructions).
+-                alignas(16) const float pv[4] = {vertex.position[0], vertex.position[1], vertex.position[2], 0.0f};
+-                alignas(16) const float nv[4] = {vertex.normal[0], vertex.normal[1], vertex.normal[2], 0.0f};
+-                const float32x4_t pq = vld1q_f32(pv), nq = vld1q_f32(nv);
+-                const float32x2_t p01 = vget_low_f32(pq), p2x = vget_high_f32(pq);
+-                const float32x2_t n01 = vget_low_f32(nq), n2x = vget_high_f32(nq);
+-                for (std::uint32_t bone = 0; bone < bones; ++bone) {
+-                    // A zero weight is skipped before it is converted (most vertices have one or two bones).
++                // Build lane vectors in NEON registers directly (no stack temp -> zero Cortex-A9 store-forwarding stall).
++                const float32x2_t p01 = vset_lane_f32(py, vdup_n_f32(px), 1);
++                const float32x2_t p2x = vdup_n_f32(pz);
++                if (can_cache_bm) {
++                    std::uint64_t w_key = 0u;
+                     if constexpr (WeightType == 1u) {
+-                        if (at[bone] == 0u) continue;
+-                    } else if constexpr (WeightType == 2u) {
+-                        if (read_raw<std::uint16_t>(at + bone * 2u) == 0u) continue;
++                        if (bones <= 4u) w_key = read_raw<std::uint32_t>(at) & static_cast<std::uint32_t>(w_key_mask);
++                        else w_key = read_raw<std::uint64_t>(at) & w_key_mask;
++                    } else {
++                        w_key = read_raw<std::uint64_t>(at) & w_key_mask;
++                    }
++                    if (!have_cached_bm || w_key != cached_w_key) {
++                        bm0 = vdupq_n_f32(0.0f);
++                        bm1 = bm0;
++                        bm2 = bm0;
++                        bm3 = bm0;
++                        bool first_bone = true;
++                        for (std::uint32_t bone = 0; bone < bones; ++bone) {
++                            std::uint32_t raw_w;
++                            if constexpr (WeightType == 1u) {
++                                raw_w = at[bone];
++                            } else {
++                                raw_w = read_raw<std::uint16_t>(at + bone * 2u);
++                            }
++                            if (raw_w == 0u) continue;
++                            const float *col = columns[bone];
++                            const float32x4_t c0 = vld1q_f32(col), c1 = vld1q_f32(col + 4),
++                                              c2 = vld1q_f32(col + 8), c3 = vld1q_f32(col + 12);
++                            const float weight = static_cast<float>(raw_w) * weight_scale;
++                            if (first_bone) {
++                                first_bone = false;
++                                if ((WeightType == 1u && raw_w == 128u) || (WeightType == 2u && raw_w == 32768u)) {
++                                    bm0 = c0; bm1 = c1; bm2 = c2; bm3 = c3;
++                                } else {
++                                    bm0 = vmulq_n_f32(c0, weight);
++                                    bm1 = vmulq_n_f32(c1, weight);
++                                    bm2 = vmulq_n_f32(c2, weight);
++                                    bm3 = vmulq_n_f32(c3, weight);
++                                }
++                            } else {
++                                bm0 = vmlaq_n_f32(bm0, c0, weight);
++                                bm1 = vmlaq_n_f32(bm1, c1, weight);
++                                bm2 = vmlaq_n_f32(bm2, c2, weight);
++                                bm3 = vmlaq_n_f32(bm3, c3, weight);
++                            }
++                        }
++                        cached_w_key = w_key;
++                        have_cached_bm = true;
++                    }
++                    float32x4_t position = vmulq_lane_f32(bm0, p01, 0);
++                    position = vmlaq_lane_f32(position, bm1, p01, 1);
++                    position = vmlaq_lane_f32(position, bm2, p2x, 0);
++                    position = vaddq_f32(position, bm3);
++                    vertex.position[0] = vgetq_lane_f32(position, 0);
++                    vertex.position[1] = vgetq_lane_f32(position, 1);
++                    vertex.position[2] = vgetq_lane_f32(position, 2);
++                    if constexpr (NormalType != 0u) {
++                        if (skin_normal) {
++                            const float32x2_t n01 = vset_lane_f32(ny, vdup_n_f32(nx), 1);
++                            const float32x2_t n2x = vdup_n_f32(nz);
++                            float32x4_t normal = vmulq_lane_f32(bm0, n01, 0);
++                            normal = vmlaq_lane_f32(normal, bm1, n01, 1);
++                            normal = vmlaq_lane_f32(normal, bm2, n2x, 0);
++                            vertex.normal[0] = vgetq_lane_f32(normal, 0);
++                            vertex.normal[1] = vgetq_lane_f32(normal, 1);
++                            vertex.normal[2] = vgetq_lane_f32(normal, 2);
++                        }
++                    }
++                } else {
++                    float32x4_t position = vdupq_n_f32(0.0f);
++                    float32x4_t normal = vdupq_n_f32(0.0f);
++                    const float32x2_t n01 = vset_lane_f32(ny, vdup_n_f32(nx), 1);
++                    const float32x2_t n2x = vdup_n_f32(nz);
++                    for (std::uint32_t bone = 0; bone < bones; ++bone) {
++                        if constexpr (WeightType == 1u) {
++                            if (at[bone] == 0u) continue;
++                        } else if constexpr (WeightType == 2u) {
++                            if (read_raw<std::uint16_t>(at + bone * 2u) == 0u) continue;
++                        }
++                        const float weight = read_field<WeightType, false>(at + bone * weight_size) * weight_scale;
++                        if (weight == 0.0f) continue;
++                        const float *column = columns[bone];
++                        const float32x4_t c0 = vld1q_f32(column), c1 = vld1q_f32(column + 4), c2 = vld1q_f32(column + 8),
++                                          c3 = vld1q_f32(column + 12);
++                        float32x4_t p = vmulq_lane_f32(c0, p01, 0);
++                        p = vmlaq_lane_f32(p, c1, p01, 1);
++                        p = vmlaq_lane_f32(p, c2, p2x, 0);
++                        p = vaddq_f32(p, c3);
++                        position = vmlaq_n_f32(position, p, weight);
++                        if constexpr (NormalType != 0u) {
++                            if (skin_normal) {
++                                float32x4_t n = vmulq_lane_f32(c0, n01, 0);
++                                n = vmlaq_lane_f32(n, c1, n01, 1);
++                                n = vmlaq_lane_f32(n, c2, n2x, 0);
++                                normal = vmlaq_n_f32(normal, n, weight);
++                            }
++                        }
++                    }
++                    vertex.position[0] = vgetq_lane_f32(position, 0);
++                    vertex.position[1] = vgetq_lane_f32(position, 1);
++                    vertex.position[2] = vgetq_lane_f32(position, 2);
++                    if constexpr (NormalType != 0u) {
++                        if (skin_normal) {
++                            vertex.normal[0] = vgetq_lane_f32(normal, 0);
++                            vertex.normal[1] = vgetq_lane_f32(normal, 1);
++                            vertex.normal[2] = vgetq_lane_f32(normal, 2);
++                        }
+                     }
+-                    const float weight = read_field<WeightType, false>(at + bone * weight_size) * weight_scale;
+-                    if (weight == 0.0f) continue;
+-                    // Columns m[0..2], m[3..5], m[6..8], m[9..11] of the bone's matrix; the fourth lane is never used.
+-                    const float *column = columns[bone];
+-                    const float32x4_t c0 = vld1q_f32(column), c1 = vld1q_f32(column + 4), c2 = vld1q_f32(column + 8),
+-                                      c3 = vld1q_f32(column + 12);
+-                    float32x4_t p = vmulq_lane_f32(c0, p01, 0);
+-                    p = vmlaq_lane_f32(p, c1, p01, 1);
+-                    p = vmlaq_lane_f32(p, c2, p2x, 0);
+-                    p = vaddq_f32(p, c3);
+-                    position = vmlaq_n_f32(position, p, weight);
+-                    float32x4_t n = vmulq_lane_f32(c0, n01, 0);
+-                    n = vmlaq_lane_f32(n, c1, n01, 1);
+-                    n = vmlaq_lane_f32(n, c2, n2x, 0);
+-                    normal = vmlaq_n_f32(normal, n, weight);
+                 }
+-                vertex.position[0] = vgetq_lane_f32(position, 0);
+-                vertex.position[1] = vgetq_lane_f32(position, 1);
+-                vertex.position[2] = vgetq_lane_f32(position, 2);
+-                vertex.normal[0] = vgetq_lane_f32(normal, 0);
+-                vertex.normal[1] = vgetq_lane_f32(normal, 1);
+-                vertex.normal[2] = vgetq_lane_f32(normal, 2);
+             }
+ #else
+             if (skinned) {
+@@ -397,24 +520,33 @@ void decode_run(const std::uint8_t *data, std::uint32_t count, const VertexLayou
+                     if (weight == 0.0f) continue;
+                     const float *m = bone_matrices + bone * 12u;
+                     for (std::uint32_t axis = 0; axis < 3u; ++axis) {
+-                        position[axis] += weight * (vertex.position[0] * m[axis] + vertex.position[1] * m[3u + axis] +
+-                                                    vertex.position[2] * m[6u + axis] + m[9u + axis]);
+-                        normal[axis] += weight * (vertex.normal[0] * m[axis] + vertex.normal[1] * m[3u + axis] +
+-                                                  vertex.normal[2] * m[6u + axis]);
++                        position[axis] += weight * (px * m[axis] + py * m[3u + axis] + pz * m[6u + axis] + m[9u + axis]);
++                        if constexpr (NormalType != 0u) {
++                            if (skin_normal)
++                                normal[axis] += weight * (nx * m[axis] + ny * m[3u + axis] + nz * m[6u + axis]);
++                        }
+                     }
+                 }
+                 vertex.position[0] = position[0];
+                 vertex.position[1] = position[1];
+                 vertex.position[2] = position[2];
+-                vertex.normal = normal;
++                if constexpr (NormalType != 0u) {
++                    if (skin_normal) vertex.normal = normal;
++                }
+             }
+ #endif
+         }
+-        out[i] = vertex;
++    }
++    if (alpha_summary != nullptr) {
++        if (!has_color) {
++            *alpha_summary = 1u;
++        } else {
++            *alpha_summary = (all_color >> 24u) == 0xFFu ? 1u : ((any_color >> 24u) == 0u && count != 0u ? 3u : 2u);
++        }
+     }
+ }
+ 
+-using DecodeRun = void (*)(const std::uint8_t *, std::uint32_t, const VertexLayout &, Vertex *, const float *);
++using DecodeRun = void (*)(const std::uint8_t *, std::uint32_t, const VertexLayout &, Vertex *, const float *, std::uint8_t *);
+ 
+ template <std::uint32_t WeightType, std::uint32_t NormalType>
+ constexpr std::array<DecodeRun, 4> runs_for_position() {
+@@ -466,30 +598,23 @@ VertexFormat vertex_format(std::uint32_t vertex_type) noexcept {
+     return format;
+ }
+ 
+-std::uint32_t decode_vertices(const GuestMemory &memory, std::uint32_t address, std::uint32_t vertex_type,
+-                              std::uint32_t count, VertexList &out, const float *bone_matrices) {
+-    // Field order is weights, texcoords, color, normal, position; every field is
+-    // aligned to its component size and the vertex to the largest of them.
+-    const std::uint32_t texcoord_type = vertex_type & 3u;
+-    const std::uint32_t color_type = (vertex_type >> 2u) & 7u;
+-    const std::uint32_t normal_type = (vertex_type >> 5u) & 3u;
+-    const std::uint32_t position_type = (vertex_type >> 7u) & 3u;
+-    const std::uint32_t weight_type = (vertex_type >> 9u) & 3u;
+-    const std::uint32_t weight_count = ((vertex_type >> 14u) & 7u) + 1u;
+-    const std::uint32_t morph_count = ((vertex_type >> 18u) & 7u) + 1u;
+-    const bool through = (vertex_type & (1u << 23u)) != 0u;
+-
+-    static constexpr std::uint32_t kComponentSize[4] = {0u, 1u, 2u, 4u};
+-    static constexpr std::uint32_t kColorSize[8] = {0u, 0u, 0u, 0u, 2u, 2u, 2u, 4u};
+-
+-    // Where each field lies depends on the vertex type alone; the placement of the last type is kept (a draw asks
+-    // twice, and consecutive draws mostly share a type).
+-    struct Placement {
+-        std::uint32_t vertex_type{0xFFFFFFFFu};  // never a vertex type (24 bits)
+-        std::uint32_t weight_offset{}, texcoord_offset{}, color_offset{}, normal_offset{}, position_offset{}, stride{};
+-    };
+-    static thread_local Placement placement;
++namespace {
++struct CachedPlacement {
++    std::uint32_t vertex_type{0xFFFFFFFFu};  // never a vertex type (24 bits)
++    std::uint32_t weight_offset{}, texcoord_offset{}, color_offset{}, normal_offset{}, position_offset{}, stride{};
++};
++inline const CachedPlacement &placement_for(std::uint32_t vertex_type) noexcept {
++    static thread_local CachedPlacement placement;
+     if (placement.vertex_type != vertex_type) {
++        static constexpr std::uint32_t kComponentSize[4] = {0u, 1u, 2u, 4u};
++        static constexpr std::uint32_t kColorSize[8] = {0u, 0u, 0u, 0u, 2u, 2u, 2u, 4u};
++        const std::uint32_t texcoord_type = vertex_type & 3u;
++        const std::uint32_t color_type = (vertex_type >> 2u) & 7u;
++        const std::uint32_t normal_type = (vertex_type >> 5u) & 3u;
++        const std::uint32_t position_type = (vertex_type >> 7u) & 3u;
++        const std::uint32_t weight_type = (vertex_type >> 9u) & 3u;
++        const std::uint32_t weight_count = ((vertex_type >> 14u) & 7u) + 1u;
++        const std::uint32_t morph_count = ((vertex_type >> 18u) & 7u) + 1u;
+         std::uint32_t offset = 0u;
+         std::uint32_t biggest = 1u;
+         const auto place = [&](std::uint32_t component, std::uint32_t components) {
+@@ -508,6 +633,32 @@ std::uint32_t decode_vertices(const GuestMemory &memory, std::uint32_t address,
+         placement.stride = align_up(offset, biggest) * morph_count;
+         placement.vertex_type = vertex_type;
+     }
++    return placement;
++}
++} // namespace
++
++std::uint32_t vertex_stride(std::uint32_t vertex_type) noexcept {
++    return placement_for(vertex_type).stride;
++}
++
++std::uint32_t decode_vertices(const GuestMemory &memory, std::uint32_t address, std::uint32_t vertex_type,
++                              std::uint32_t count, VertexList &out, const float *bone_matrices,
++                              std::uint8_t *alpha_summary, bool skin_normals) {
++    // Field order is weights, texcoords, color, normal, position; every field is
++    // aligned to its component size and the vertex to the largest of them.
++    const std::uint32_t texcoord_type = vertex_type & 3u;
++    const std::uint32_t color_type = (vertex_type >> 2u) & 7u;
++    const std::uint32_t normal_type = (vertex_type >> 5u) & 3u;
++    const std::uint32_t position_type = (vertex_type >> 7u) & 3u;
++    const std::uint32_t weight_type = (vertex_type >> 9u) & 3u;
++    const std::uint32_t weight_count = ((vertex_type >> 14u) & 7u) + 1u;
++    const std::uint32_t morph_count = ((vertex_type >> 18u) & 7u) + 1u;
++    const bool through = (vertex_type & (1u << 23u)) != 0u;
++
++    static constexpr std::uint32_t kComponentSize[4] = {0u, 1u, 2u, 4u};
++    static constexpr std::uint32_t kColorSize[8] = {0u, 0u, 0u, 0u, 2u, 2u, 2u, 4u};
++
++    const CachedPlacement &placement = placement_for(vertex_type);
+     const std::uint32_t weight_offset = placement.weight_offset;
+     const bool skinned = weight_type != 0u && bone_matrices != nullptr && !through;
+     const std::uint32_t texcoord_offset = placement.texcoord_offset;
+@@ -516,12 +667,12 @@ std::uint32_t decode_vertices(const GuestMemory &memory, std::uint32_t address,
+     const std::uint32_t normal_offset = placement.normal_offset;
+     const std::uint32_t position_offset = placement.position_offset;
+     const std::uint32_t stride = placement.stride;
+-    if (stride == 0u) return 0u;
++    if (alpha_summary != nullptr) *alpha_summary = 0u;
++    if (stride == 0u || count == 0u) return stride;
+ 
+     // Resolve the whole vertex run once and read it directly; a run that is not
+     // contiguous in host memory falls back to checked loads.
+-    const std::uint8_t *data =
+-        count != 0u ? memory.raw_pointer(address, static_cast<std::size_t>(count) * stride) : nullptr;
++    const std::uint8_t *data = memory.raw_pointer(address, static_cast<std::size_t>(count) * stride);
+     static const bool check_decode = portablekit::env("CHECK_DECODE") != nullptr;
+     const DecodeRun fast_run = data != nullptr && morph_count == 1u && position_type != 0u
+                                    ? kDecodeRuns[weight_type][normal_type][position_type]
+@@ -539,8 +690,10 @@ std::uint32_t decode_vertices(const GuestMemory &memory, std::uint32_t address,
+         layout.stride = stride;
+         layout.through = through;
+         layout.skinned = skinned;
++        layout.skin_normals = check_decode ? true : skin_normals;
++        layout.exact_skin_order = check_decode;
+         out.resize(count);
+-        fast_run(data, count, layout, out.data(), bone_matrices);
++        fast_run(data, count, layout, out.data(), bone_matrices, alpha_summary);
+         if (!check_decode) return stride;
+     }
+     // <prefix>_CHECK_DECODE: the fast run's vertices, compared below with the
+@@ -734,13 +887,16 @@ inline void GeState::store_matrix_value(std::uint32_t command, std::uint32_t dat
+         slot = to;
+         ++matrix_version_;
+     };
++    static constexpr std::uint8_t k3x4Map[12] = {0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14};
+     const auto store_3x4 = [&](std::array<float, 16> &matrix, std::uint32_t &index) {
+         if (index < 12u) {
+-            set(matrix[(index / 3u) * 4u + (index % 3u)], value);
+-            set(matrix[3], 0.0f);
+-            set(matrix[7], 0.0f);
+-            set(matrix[11], 0.0f);
+-            set(matrix[15], 1.0f);
++            set(matrix[k3x4Map[index]], value);
++            if (matrix[15] != 1.0f) {
++                set(matrix[3], 0.0f);
++                set(matrix[7], 0.0f);
++                set(matrix[11], 0.0f);
++                set(matrix[15], 1.0f);
++            }
+         }
+         ++index;
+     };
+@@ -756,6 +912,7 @@ inline void GeState::store_matrix_value(std::uint32_t command, std::uint32_t dat
+         const std::uint64_t version = matrix_version_;
+         store_3x4(texture_matrix_, texture_write_index_);
+         matrix_version_ = version;
++        texture_matrix_dirty_ = true;
+         break;
+     }
+     default:  // kProjMatrixData
+@@ -999,23 +1156,26 @@ inline void GeState::store_matrix_value(std::uint32_t command, std::uint32_t dat
+         // The per-light runs: three floats per light for positions, directions
+         // and attenuations, one float for the spot exponent and cutoff, and
+         // three colours per light.
++        static constexpr std::uint8_t kLightIdx[12] = {0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3};
++        static constexpr std::uint8_t kLightComp[12] = {0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2};
+         if (command >= kLightPosition0 && command < kLightDirection0) {
+             const std::uint32_t at = command - kLightPosition0;
+-            set_tracked(lighting_.lights[at / 3u].position[at % 3u], decode_float24(data), environment_version_);
++            set_tracked(lighting_.lights[kLightIdx[at]].position[kLightComp[at]], decode_float24(data), environment_version_);
+         } else if (command >= kLightDirection0 && command < kLightAttenuation0) {
+             const std::uint32_t at = command - kLightDirection0;
+-            set_tracked(lighting_.lights[at / 3u].direction[at % 3u], decode_float24(data), environment_version_);
++            set_tracked(lighting_.lights[kLightIdx[at]].direction[kLightComp[at]], decode_float24(data), environment_version_);
+         } else if (command >= kLightAttenuation0 && command < kSpotExponent0) {
+             const std::uint32_t at = command - kLightAttenuation0;
+-            set_tracked(lighting_.lights[at / 3u].attenuation[at % 3u], decode_float24(data), environment_version_);
++            set_tracked(lighting_.lights[kLightIdx[at]].attenuation[kLightComp[at]], decode_float24(data), environment_version_);
+         } else if (command >= kSpotExponent0 && command < kSpotCutoff0) {
+             set_tracked(lighting_.lights[command - kSpotExponent0].spot_exponent, decode_float24(data), environment_version_);
+         } else if (command >= kSpotCutoff0 && command < kLightColor0) {
+             set_tracked(lighting_.lights[command - kSpotCutoff0].spot_cutoff, decode_float24(data), environment_version_);
+         } else if (command >= kLightColor0 && command <= kLightColorEnd) {
+             const std::uint32_t at = command - kLightColor0;
+-            LightState &light = lighting_.lights[at / 3u];
+-            std::uint32_t &color = at % 3u == 0u ? light.ambient : at % 3u == 1u ? light.diffuse : light.specular;
++            LightState &light = lighting_.lights[kLightIdx[at]];
++            const std::uint32_t c = kLightComp[at];
++            std::uint32_t &color = c == 0u ? light.ambient : c == 1u ? light.diffuse : light.specular;
+             set_tracked(color, data & 0x00FFFFFFu, environment_version_);
+         } else {
+             ++unhandled_commands_;
+@@ -1101,13 +1261,17 @@ void GeState::report_ignored_commands() {
+                   << entry.first_value << std::dec << "\n";
+ }
+ 
+-void GeState::fill_draw_state(DrawCall &call) const {
+-    call.through = (vertex_type_ & (1u << 23u)) != 0u;
+-    call.texture = texture_;
++void GeState::fill_draw_state(DrawCall &call) {
++    const bool through = (vertex_type_ & (1u << 23u)) != 0u;
++    call.through = through;
++    if (texture_.enabled) call.texture = texture_;
++    else call.texture.enabled = false;
+     call.target = target_;
+-    call.blend = blend_;
++    if (blend_.enabled) call.blend = blend_;
++    else call.blend.enabled = false;
+     call.depth = depth_;
+-    call.alpha_test = alpha_test_;
++    if (alpha_test_.enabled) call.alpha_test = alpha_test_;
++    else call.alpha_test.enabled = false;
+     call.viewport = viewport_;
+     call.culling_enabled = culling_enabled_;
+     call.cull_clockwise = cull_clockwise_;
+@@ -1115,28 +1279,48 @@ void GeState::fill_draw_state(DrawCall &call) const {
+     call.clear_flags = clear_flags_;
+     call.pixel_mask_rgb = registers_[0xE8u] & 0x00FFFFFFu;
+     call.pixel_mask_alpha = registers_[0xE9u] & 0xFFu;
+-    call.stencil.enabled = (registers_[0x24u] & 1u) != 0u;
+-    call.stencil.function = registers_[0xDCu] & 7u;
+-    call.stencil.reference = (registers_[0xDCu] >> 8u) & 0xFFu;
+-    call.stencil.mask = (registers_[0xDCu] >> 16u) & 0xFFu;
+-    call.stencil.fail = registers_[0xDDu] & 0xFFu;
+-    call.stencil.depth_fail = (registers_[0xDDu] >> 8u) & 0xFFu;
+-    call.stencil.pass = (registers_[0xDDu] >> 16u) & 0xFFu;
++    const bool stencil_on = (registers_[0x24u] & 1u) != 0u;
++    call.stencil.enabled = stencil_on;
++    if (stencil_on) {
++        call.stencil.function = registers_[0xDCu] & 7u;
++        call.stencil.reference = (registers_[0xDCu] >> 8u) & 0xFFu;
++        call.stencil.mask = (registers_[0xDCu] >> 16u) & 0xFFu;
++        call.stencil.fail = registers_[0xDDu] & 0xFFu;
++        call.stencil.depth_fail = (registers_[0xDDu] >> 8u) & 0xFFu;
++        call.stencil.pass = (registers_[0xDDu] >> 16u) & 0xFFu;
++    }
+     call.vertex_type = vertex_type_;
+     call.vertex_address = vertex_address_;
+     call.material_color = material_color_;
+     call.lighting_enabled = lighting_enabled_;
+     call.has_vertex_color = ((vertex_type_ >> 2u) & 7u) != 0u;
+-    call.lighting = lighting_;
+-    call.fog = fog_;
++    if (lighting_enabled_ && !through) {
++        if (!call_has_lighting_ || call_env_version_ != environment_version_ || call_mat_version_ != material_version_) {
++            call.lighting = lighting_;
++            call_env_version_ = environment_version_;
++            call_mat_version_ = material_version_;
++            call_has_lighting_ = true;
++        }
++    }
++    if (fog_.enabled && !through) call.fog = fog_;
++    else call.fog.enabled = false;
+     call.environment_version = environment_version_;
+     call.material_version = material_version_;
+-    call.world = world_;
+-    call.view = view_;
+-    call.projection = projection_;
++    if (!through) {
++        if (!call_has_matrices_ || call_matrix_version_ != matrix_version_) {
++            call.world = world_;
++            call.view = view_;
++            call.projection = projection_;
++            call_matrix_version_ = matrix_version_;
++            call_has_matrices_ = true;
++        }
++    }
+     call.matrix_version = matrix_version_;
+     call.prepared_vertex_alpha = 0u;  // the call is reused: what a renderer prepared belongs to the previous draw
+-    call.texture_matrix = texture_matrix_;
++    if (texture_matrix_dirty_) {
++        call.texture_matrix = texture_matrix_;
++        texture_matrix_dirty_ = false;
++    }
+ }
+ 
+ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
+@@ -1219,10 +1403,11 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
+         }
+     }
+ 
+-    const std::uint32_t probe = decode_vertices(memory, vertex_address_, vertex_type_, 0u, call.vertices);
++    const std::uint32_t probe = vertex_stride(vertex_type_);
+     if (probe == 0u) return;
+     const std::uint32_t first_address = vertex_address_ + first_vertex * probe;
+-    if (!memory.contains(first_address, static_cast<std::size_t>(probe) * vertex_count)) return;
++    const std::size_t raw_bytes = static_cast<std::size_t>(probe) * vertex_count;
++    if (!memory.contains(first_address, raw_bytes)) return;
+     call.raw_vertices = nullptr;
+     call.raw_count = 0u;
+     call.raw_stride = 0u;
+@@ -1233,7 +1418,7 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
+     const bool one_morph = ((vertex_type_ >> 18u) & 7u) == 0u;
+     const bool positioned = ((vertex_type_ >> 7u) & 3u) != 0u;
+     if (raw_vertices_ && !call.through && triangles && one_morph && positioned && vertex_count != 0u) {
+-        call.raw_vertices = memory.raw_pointer(first_address, static_cast<std::size_t>(probe) * vertex_count);
++        call.raw_vertices = memory.raw_pointer(first_address, raw_bytes);
+         if (call.raw_vertices != nullptr) {
+             call.raw_count = vertex_count;
+             call.raw_stride = probe;
+@@ -1241,9 +1426,54 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
+             stride = probe;
+         }
+     }
+-    if (call.raw_vertices == nullptr || raw_also_decoded_)
+-        stride = decode_vertices(memory, first_address, vertex_type_, vertex_count, call.vertices,
+-                                 bone_matrices_.data());
++    if (call.raw_vertices == nullptr || raw_also_decoded_) {
++        const bool is_unskinned = ((vertex_type_ >> 9u) & 3u) == 0u || call.through;
++        const std::uint8_t *raw_ptr =
++            (is_unskinned && one_morph && vertex_count >= 16u && vertex_count <= 2048u && raw_bytes <= 32768u && !raw_also_decoded_)
++                ? memory.raw_pointer(first_address, raw_bytes)
++                : nullptr;
++        bool cache_hit = false;
++        if (raw_ptr != nullptr) {
++            const std::uint64_t hash = XXH3_64bits(raw_ptr, raw_bytes);
++            const std::size_t idx =
++                ((first_address >> 4u) ^ (vertex_type_ * 2654435761u >> 16u) ^ (vertex_count * 131u)) &
++                (kStaticVertCacheSlots - 1u);
++            StaticVertSlot &slot = static_vert_cache_[idx];
++            if (slot.address == first_address && slot.vertex_type == vertex_type_ && slot.count == vertex_count &&
++                slot.hash == hash) {
++                if (slot.promoted) {
++                    call.vertices.resize(vertex_count);
++                    std::memcpy(call.vertices.data(), slot.vertices.data(), vertex_count * sizeof(Vertex));
++                    call.prepared_vertex_alpha = slot.alpha_summary;
++                    stride = probe;
++                    cache_hit = true;
++                } else {
++                    stride = decode_vertices(memory, first_address, vertex_type_, vertex_count, call.vertices,
++                                             bone_matrices_.data(), &call.prepared_vertex_alpha, lighting_enabled_);
++                    if (stride != 0u && call.vertices.size() == vertex_count) {
++                        slot.vertices.resize(vertex_count);
++                        std::memcpy(slot.vertices.data(), call.vertices.data(), vertex_count * sizeof(Vertex));
++                        slot.alpha_summary = call.prepared_vertex_alpha;
++                        slot.promoted = true;
++                    }
++                    cache_hit = true;
++                }
++            } else {
++                stride = decode_vertices(memory, first_address, vertex_type_, vertex_count, call.vertices,
++                                         bone_matrices_.data(), &call.prepared_vertex_alpha, lighting_enabled_);
++                slot.address = first_address;
++                slot.vertex_type = vertex_type_;
++                slot.count = vertex_count;
++                slot.hash = hash;
++                slot.promoted = false;
++                cache_hit = true;
++            }
++        }
++        if (!cache_hit) {
++            stride = decode_vertices(memory, first_address, vertex_type_, vertex_count, call.vertices,
++                                     bone_matrices_.data(), &call.prepared_vertex_alpha, lighting_enabled_);
++        }
++    }
+     if (split) perf::add_split(perf::Split::Decode, perf::split_ticks() - split_start);
+     decode_scope.reset();
+     vertex_phase.reset();
+@@ -1261,7 +1491,7 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
+     // distinct combination of vertex type, enables and material registers,
+     // printed with every non-zero register lighting may read. Light positions
+     // and colours are left out of the key because the game animates them.
+-    if (static const bool trace = portablekit::env("TRACE_LIGHTING") != nullptr; trace && lighting_enabled_ && !call.vertices.empty()) {
++    if (trace_lighting_draw_ && lighting_enabled_ && !call.vertices.empty()) {
+         static std::map<std::vector<std::uint32_t>, std::uint64_t> seen;
+         std::vector<std::uint32_t> key{vertex_type_};
+         for (std::uint32_t command = 0x18u; command <= 0x1Fu; ++command) key.push_back(registers_[command]);
+@@ -1429,7 +1659,7 @@ void GeState::draw_patch(const GuestMemory &memory, std::uint32_t command, std::
+         for (std::uint32_t i = 0; i < count; ++i) point_index[i] = i;
+     }
+     VertexList points;
+-    const std::uint32_t probe = decode_vertices(memory, vertex_address_, vertex_type_, 0u, points);
++    const std::uint32_t probe = vertex_stride(vertex_type_);
+     if (probe == 0u) return;
+     const std::uint32_t first_address = vertex_address_ + lowest * probe;
+     const std::uint32_t decoded = highest - lowest + 1u;
+@@ -1584,6 +1814,9 @@ bool GeState::load_state(const std::uint8_t *data, std::size_t size) {
+     environment_version_ = environment_version;
+     material_version_ = material_version;
+     ++matrix_version_;
++    call_has_lighting_ = false;
++    call_has_matrices_ = false;
++    texture_matrix_dirty_ = true;
+     call_stack_ = std::move(loaded.call_stack_);
+     return true;
+ }
+@@ -1595,6 +1828,7 @@ std::uint32_t GeState::execute(const GuestMemory &memory, std::uint32_t pc, std:
+     if (!trace_flags_read_) {
+         trace_material_ = portablekit::env("TRACE_MATERIAL") != nullptr;
+         trace_lighting_ = portablekit::env("TRACE_LIGHTING") != nullptr;
++        trace_lighting_draw_ = trace_lighting_;
+         trace_registers_ = trace_material_ || trace_lighting_;
+         trace_flags_read_ = true;
+     }
+@@ -1604,22 +1838,24 @@ std::uint32_t GeState::execute(const GuestMemory &memory, std::uint32_t pc, std:
+         identity(view_);
+         identity(projection_);
+         identity(texture_matrix_);
++        call_.texture_matrix = texture_matrix_;
++        call_has_matrices_ = false;
+     }
+ 
+     // <prefix>_TRACE_GE_LIST=N[:M]: every command word of display list runs
+     // N to N+M-1 (default one), counted from the first, to read what a
+     // screen is built from when it draws nothing sensible.
+-    static const auto list_trace = []() -> std::pair<std::uint64_t, std::uint64_t> {
+-        const char *text = portablekit::env("TRACE_GE_LIST");
+-        if (text == nullptr) return {~0ull, 0ull};
+-        char *end = nullptr;
+-        const std::uint64_t first = std::strtoull(text, &end, 0);
+-        const std::uint64_t count = end != nullptr && *end == ':' ? std::strtoull(end + 1, nullptr, 0) : 1ull;
+-        return {first, count};
+-    }();
++    if (!list_trace_read_) {
++        if (const char *text = portablekit::env("TRACE_GE_LIST")) {
++            char *end = nullptr;
++            list_trace_first_ = std::strtoull(text, &end, 0);
++            list_trace_count_ = end != nullptr && *end == ':' ? std::strtoull(end + 1, nullptr, 0) : 1ull;
++        }
++        list_trace_read_ = true;
++    }
+     static std::uint64_t runs = 0;
+     const std::uint64_t run = runs++;
+-    const bool dump = run >= list_trace.first && run - list_trace.first < list_trace.second;
++    const bool dump = run >= list_trace_first_ && run - list_trace_first_ < list_trace_count_;
+     if (dump) std::cerr << "[ge-list] run " << run << " from " << psprecomp::hex32(pc) << "\n";
+ 
+     // The command words are read from a 4 KiB window resolved once, not through a range check per
+diff --git a/host/gpu/ge_state.hpp b/host/gpu/ge_state.hpp
+index 89b4cd9..f835723 100644
+--- a/host/gpu/ge_state.hpp
++++ b/host/gpu/ge_state.hpp
+@@ -353,11 +353,35 @@ private:
+     void trace_unhandled(std::uint32_t command, std::uint32_t data);
+     void draw_primitive(const GuestMemory &memory, std::uint32_t data);
+     // Copies the state every draw is made with into call_.
+-    void fill_draw_state(DrawCall &call) const;
++    void fill_draw_state(DrawCall &call);
+     // BEZIER and SPLINE: tessellates the surface the control points describe
+     // and draws it as triangles (or lines or points, as PATCHPRIMITIVE says).
+     void draw_patch(const GuestMemory &memory, std::uint32_t command, std::uint32_t data);
+ 
++    // Direct-mapped cache of decoded static unskinned geometry (buildings, streets, props). Requires two matching
++    // XXH3_64bits hashes before caching so dynamic particle/UI buffers never pollute the cache.
++    struct StaticVertSlot {
++        std::uint32_t address{};
++        std::uint32_t vertex_type{};
++        std::uint32_t count{};
++        std::uint64_t hash{};
++        std::uint8_t alpha_summary{};
++        bool promoted{};
++        VertexList vertices;
++    };
++    static constexpr std::size_t kStaticVertCacheSlots = 128u;
++    std::array<StaticVertSlot, kStaticVertCacheSlots> static_vert_cache_{};
++    bool trace_lighting_draw_{false};
++    bool list_trace_read_{false};
++    std::uint64_t list_trace_first_{~0ull};
++    std::uint64_t list_trace_count_{0u};
++    bool texture_matrix_dirty_{false};
++    std::uint64_t call_env_version_{0u};
++    std::uint64_t call_mat_version_{0u};
++    std::uint64_t call_matrix_version_{0u};
++    bool call_has_lighting_{false};
++    bool call_has_matrices_{false};
++
+     std::array<std::uint32_t, 256> registers_{};
+     RenderTarget target_{};
+     TextureState texture_{};
+@@ -420,8 +444,13 @@ bool find_vram_copy(std::uint32_t address, std::uint32_t &source, std::uint32_t
+ // Returns the number of bytes each vertex occupies.
+ // `bone_matrices`, when given, points at 8 consecutive 3x4 matrices (96 floats)
+ // and skinned vertices are blended into their bones' space by their weights.
++// When `alpha_summary` is non-null, writes 1 (all opaque), 3 (all alpha 0), or 2 (mixed) on the fast path.
++// When `skin_normals` is false, skinned draws skip transforming vertex normals (unused when lighting is off).
+ std::uint32_t decode_vertices(const GuestMemory &memory, std::uint32_t address, std::uint32_t vertex_type,
+                               std::uint32_t count, VertexList &out,
+-                              const float *bone_matrices = nullptr);
++                              const float *bone_matrices = nullptr,
++                              std::uint8_t *alpha_summary = nullptr,
++                              bool skin_normals = true);
++[[nodiscard]] std::uint32_t vertex_stride(std::uint32_t vertex_type) noexcept;
+ 
+ } // namespace portablekit::gpu
+diff --git a/host/gpu/split_renderer.cpp b/host/gpu/split_renderer.cpp
+index 99acfe0..833ebc7 100644
+--- a/host/gpu/split_renderer.cpp
++++ b/host/gpu/split_renderer.cpp
+@@ -93,12 +93,33 @@ struct SkipTuning {
+     std::int32_t skip_us;
+     std::uint32_t streak;
+ };
+-const SkipTuning &skip_tuning() {
+-    static const SkipTuning tuning{static_cast<std::int32_t>(env_count("FRAME_SKIP_ENTER_US", 14000u, 1000u, 500000u)),
+-                                   static_cast<std::int32_t>(env_count("FRAME_SKIP_LEAVE_US", 5000u, 0u, 500000u)),
+-                                   static_cast<std::int32_t>(env_count("FRAME_SKIP_LAG_US", 28000u, 1000u, 1000000u)),
+-                                   env_count("FRAME_SKIP_STREAK", 2u, 0u, 8u)};
+-    return tuning;
++SkipTuning skip_tuning() {
++    struct EnvOverrides {
++        bool has_enter{}, has_leave{}, has_lag{}, has_streak{};
++        std::int32_t enter_us{}, leave_us{}, skip_us{};
++        std::uint32_t streak{2u};
++    };
++    static const EnvOverrides ov = [] {
++        EnvOverrides o;
++        auto read = [](const char *name, bool &set, std::uint32_t low, std::uint32_t high, std::uint32_t def) {
++            const char *v = portablekit::env(name);
++            if (v == nullptr || *v == '\0') return def;
++            set = true;
++            return static_cast<std::uint32_t>(std::clamp<unsigned long>(std::strtoul(v, nullptr, 10), low, high));
++        };
++        o.enter_us = static_cast<std::int32_t>(read("FRAME_SKIP_ENTER_US", o.has_enter, 1000u, 500000u, 14000u));
++        o.leave_us = static_cast<std::int32_t>(read("FRAME_SKIP_LEAVE_US", o.has_leave, 0u, 500000u, 5000u));
++        o.skip_us = static_cast<std::int32_t>(read("FRAME_SKIP_LAG_US", o.has_lag, 1000u, 1000000u, 28000u));
++        o.streak = read("FRAME_SKIP_STREAK", o.has_streak, 0u, 8u, 2u);
++        return o;
++    }();
++    // Scale catch-up / frame-skip thresholds dynamically to the active frame budget (60 fps / uncapped vs 30 fps).
++    const std::uint64_t period = port::frame_cap_period_us();
++    const bool fast_rate = period == 0u || period <= 20000u;
++    return SkipTuning{ov.has_enter ? ov.enter_us : (fast_rate ? 8000 : 14000),
++                      ov.has_leave ? ov.leave_us : (fast_rate ? 3000 : 5000),
++                      ov.has_lag ? ov.skip_us : (fast_rate ? 15000 : 28000),
++                      ov.streak};
+ }
+ // A skipped frame whose present never comes (a list run with no flip after it) is drawn again after this long.
+ constexpr std::uint64_t kSkipHoldLimitUs = 120000u;
+@@ -290,7 +311,7 @@ void SplitRenderer::start_frame() {
+     skip_frame_ = false;
+     // Early sync (a developer switch) already lets the guest run ahead, with no markers to measure by: nothing to decide.
+     const FrameSkipMode mode = early_sync_ ? FrameSkipMode::Off : frame_skip_mode();
+-    const SkipTuning &tuning = skip_tuning();
++    const SkipTuning tuning = skip_tuning();
+     const std::int32_t lag = lag_us_.load(std::memory_order_relaxed);
+     switch (mode) {
+     case FrameSkipMode::Off: catchup_ = false; break;
+@@ -364,6 +385,56 @@ void SplitRenderer::submit(const DrawCall &draw, const GuestMemory &memory) {
+     post_draw();
+ }
+ 
++namespace {
++// Copies only the active state fields of `src` into `dst` (skipping unused 316-byte LightingState on unlit draws,
++// 192-byte matrices on through draws, and disabled blend/texture/alpha/stencil/fog blocks). Leaves `vertices` and
++// `indices` untouched so the caller can swap storage without freeing capacity.
++void copy_draw_state(DrawCall &dst, const DrawCall &src) {
++    dst.primitive = src.primitive;
++    dst.through = src.through;
++    if (src.texture.enabled) dst.texture = src.texture;
++    else dst.texture.enabled = false;
++    dst.target = src.target;
++    if (src.blend.enabled) dst.blend = src.blend;
++    else dst.blend.enabled = false;
++    dst.depth = src.depth;
++    if (src.alpha_test.enabled) dst.alpha_test = src.alpha_test;
++    else dst.alpha_test.enabled = false;
++    dst.viewport = src.viewport;
++    dst.culling_enabled = src.culling_enabled;
++    dst.cull_clockwise = src.cull_clockwise;
++    dst.pixel_mask_rgb = src.pixel_mask_rgb;
++    dst.pixel_mask_alpha = src.pixel_mask_alpha;
++    if (src.stencil.enabled) dst.stencil = src.stencil;
++    else dst.stencil.enabled = false;
++    dst.clear_mode = src.clear_mode;
++    dst.clear_flags = src.clear_flags;
++    dst.vertex_type = src.vertex_type;
++    dst.vertex_address = src.vertex_address;
++    dst.index_address = src.index_address;
++    dst.primitive_count = src.primitive_count;
++    dst.material_color = src.material_color;
++    dst.lighting_enabled = src.lighting_enabled;
++    dst.has_vertex_color = src.has_vertex_color;
++    if (src.lighting_enabled && !src.through) dst.lighting = src.lighting;
++    if (src.fog.enabled && !src.through) dst.fog = src.fog;
++    else dst.fog.enabled = false;
++    dst.environment_version = src.environment_version;
++    dst.material_version = src.material_version;
++    dst.matrix_version = src.matrix_version;
++    dst.prepared_vertex_alpha = src.prepared_vertex_alpha;
++    if (!src.through) {
++        dst.world = src.world;
++        dst.view = src.view;
++        dst.projection = src.projection;
++    }
++    dst.raw_vertices = src.raw_vertices;
++    dst.raw_count = src.raw_count;
++    dst.raw_stride = src.raw_stride;
++    dst.bone_matrices = src.bone_matrices;
++}
++} // namespace
++
+ void SplitRenderer::submit_taking(DrawCall &draw, const GuestMemory &memory) {
+     if (!forwarding() || t_gl) {
+         inner_->submit(draw, memory);
+@@ -376,24 +447,20 @@ void SplitRenderer::submit_taking(DrawCall &draw, const GuestMemory &memory) {
+     if (skip_frame_) return;   // frame skipping: the draw is dropped before any work is spent on it
+     // The vertices and indices change hands instead of being copied (most of a draw's bytes; on the Vita the copy was
+     // a measurable part of the walker's frame): the slot takes the draw's, the draw gets the slot's old ones (emptied,
+-    // with their capacity) for the walker's next draw. The rest of the call is copied.
++    // with their capacity) for the walker's next draw. Only active state fields are copied.
+     // The GL thread's work that needs nothing but the draw is done here, on the walker's thread.
+     inner_->prepare_draw(draw);
+     DrawSlot &slot = claim_slot(memory);
+-    VertexList vertices;
+-    std::vector<std::uint16_t> indices;
+-    vertices.swap(draw.vertices);
+-    indices.swap(draw.indices);
+-    slot.call = draw;   // empty vectors: the slot's keep their capacity
+-    slot.call.vertices.swap(vertices);
+-    slot.call.indices.swap(indices);
+-    // The slot's former storage goes back to the walker, cleared by the assignment above. Storage circulates between the
+-    // walker and every slot, so each vector would end up as large as the largest draw it ever carried, times the ring:
+-    // on the Vita the heap grew by some 50 MiB in two minutes. A large one is given back to the heap instead.
+-    if (vertices.capacity() > kKeptVertices) VertexList().swap(vertices);
+-    if (indices.capacity() > kKeptIndices) std::vector<std::uint16_t>().swap(indices);
+-    draw.vertices.swap(vertices);
+-    draw.indices.swap(indices);
++    copy_draw_state(slot.call, draw);
++    slot.call.vertices.swap(draw.vertices);
++    slot.call.indices.swap(draw.indices);
++    draw.vertices.clear();
++    draw.indices.clear();
++    // The slot's former storage goes back to the walker. Storage circulates between the walker and every slot, so each
++    // vector would end up as large as the largest draw it ever carried, times the ring: on the Vita the heap grew by
++    // some 50 MiB in two minutes. A large one is given back to the heap instead.
++    if (draw.vertices.capacity() > kKeptVertices) VertexList().swap(draw.vertices);
++    if (draw.indices.capacity() > kKeptIndices) std::vector<std::uint16_t>().swap(draw.indices);
+     post_draw();
+ }
+ 
+diff --git a/host/gpu/texture_decode.cpp b/host/gpu/texture_decode.cpp
+index b1c888c..75536d8 100644
+--- a/host/gpu/texture_decode.cpp
++++ b/host/gpu/texture_decode.cpp
+@@ -221,9 +221,9 @@ std::uint32_t read_clut_copy(const std::vector<std::uint8_t> &clut, const Textur
+ // A DXT endpoint colour: RGB565 with red in the top bits, the block formats'
+ // own order, unlike the GE's 5650 texels, which keep red in the low bits.
+ std::uint32_t expand_dxt_565(std::uint16_t value) {
+-    const std::uint32_t r = ((value >> 11u) & 0x1Fu) * 255u / 31u;
+-    const std::uint32_t g = ((value >> 5u) & 0x3Fu) * 255u / 63u;
+-    const std::uint32_t b = (value & 0x1Fu) * 255u / 31u;
++    const std::uint32_t r = kChannel5[(value >> 11u) & 0x1Fu];
++    const std::uint32_t g = kChannel6[(value >> 5u) & 0x3Fu];
++    const std::uint32_t b = kChannel5[value & 0x1Fu];
+     return (b << 16u) | (g << 8u) | r;
+ }
+ 

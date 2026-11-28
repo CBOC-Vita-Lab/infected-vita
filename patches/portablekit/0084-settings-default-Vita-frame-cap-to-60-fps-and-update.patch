@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 22:26:27 -0500
+Subject: [PATCH 84/84] settings: default Vita frame cap to 60 fps and update
+ AA description
+
+- Set Vita default perf.frame_cap to 60 (desktop remains unchanged) and update port_settings_tests.
+- Update gfx.antialiasing description for selective 2x MSAA / FXAA Auto mode.
+---
+ host/settings/port_settings.cpp | 16 ++++++++--------
+ tests/port_settings_tests.cpp   |  6 +++---
+ 2 files changed, 11 insertions(+), 11 deletions(-)
+
+diff --git a/host/settings/port_settings.cpp b/host/settings/port_settings.cpp
+index 40ee923..c38ca1c 100644
+--- a/host/settings/port_settings.cpp
++++ b/host/settings/port_settings.cpp
+@@ -34,7 +34,7 @@ const KeyInfo kTable[kKeyCount] = {
+      "Less shimmer on distant ground and walls.", 2, 0,
+      {"on", "off"}, {"On", "Off"}, {L, N}, 0, false},
+     {Key::GfxAntialiasing, "gfx.antialiasing", Page::Graphics, "Anti-aliasing",
+-     "Auto: FXAA while it fits. MSAA needs restart.", 5, 1,
++     "Auto: 2x MSAA or FXAA while it fits.", 5, 1,
+      {"auto", "off", "fxaa", "msaa2", "msaa4"}, {"Auto", "Off", "FXAA", "MSAA 2x", "MSAA 4x"}, {L, N, M, M, H}, 0x18, false},
+     {Key::GfxPixelLighting, "gfx.pixel_lighting", Page::Graphics, "Pixel lighting",
+      "Lights characters per pixel, not per vertex.", 2, 0,
+@@ -433,11 +433,11 @@ bool Settings::load() {
+         std::string text;
+         bool found = ops_.read_all(path_.c_str(), text);
+         if (!found) {
+-            // An interrupted save on the Vita (the target removed, the rename not yet done) leaves the whole file
+-            // beside it.
+-            found = ops_.read_all((path_ + ".tmp").c_str(), text);
++            // An interrupted save on the Vita (the old file renamed to .bak before the new .tmp moved into place)
++            // leaves the last complete file in .bak: prefer .bak over a potentially half-written .tmp.
++            found = ops_.read_all((path_ + ".bak").c_str(), text);
+         }
+-        if (!found) found = ops_.read_all((path_ + ".bak").c_str(), text);
++        if (!found) found = ops_.read_all((path_ + ".tmp").c_str(), text);
+         if (!found) return false;
+         return load_text(text);
+     } catch (...) {
+@@ -569,11 +569,11 @@ bool Settings::adopt_auto_antialiasing() {
+ void apply_vita_defaults(Settings &settings) {
+     // Split: display lists and vertex decoding on core 2, the GL calls on core 1.
+     settings.set_platform_default(Key::PerfThreadedRenderer, "split");
+-    // 30 frames a second: the game's own rate, steady rather than 27-34.
+-    settings.set_platform_default(Key::PerfFrameCap, "30");
++    // 60 frames a second: full-rate play (30 remains in the menu to save battery).
++    settings.set_platform_default(Key::PerfFrameCap, "60");
+     // 500 MHz when the system allows it (the app falls back to 444 when it refuses).
+     settings.set_platform_default(Key::PerfCpuClock, "500");
+-    // FXAA when the renderer has room, off when it does not (gpu/auto_aa.hpp).
++    // Selective 2x hardware MSAA (or FXAA fallback) while the renderer has room (gpu/auto_aa.hpp).
+     settings.set_platform_default(Key::GfxAntialiasing, "auto");
+ }
+ 
+diff --git a/tests/port_settings_tests.cpp b/tests/port_settings_tests.cpp
+index a25e7e4..988ea0d 100644
+--- a/tests/port_settings_tests.cpp
++++ b/tests/port_settings_tests.cpp
+@@ -282,8 +282,8 @@ int main() {
+         apply_vita_defaults(v);
+         check(v.index(Key::GfxAntialiasing) == static_cast<std::uint8_t>(Antialiasing::Auto) && v.is_default(Key::GfxAntialiasing),
+               "the Vita's default is Auto");
+-        check(v.index(Key::PerfThreadedRenderer) == 2u && v.index(Key::PerfFrameCap) == 1u && v.index(Key::PerfCpuClock) == 1u,
+-              "the Vita's defaults: split renderer, 30 fps, 500 MHz");
++        check(v.index(Key::PerfThreadedRenderer) == 2u && v.index(Key::PerfFrameCap) == 0u && v.index(Key::PerfCpuClock) == 1u,
++              "the Vita's defaults: split renderer, 60 fps, 500 MHz");
+         set_auto_antialiasing_state(-1);
+         check(std::strcmp(v.label(Key::GfxAntialiasing), "Auto") == 0, "the value reads Auto before the renderer says anything");
+         set_auto_antialiasing_state(1);
+@@ -322,7 +322,7 @@ int main() {
+         };
+         const std::string base =
+             "gfx.hd_textures=auto\ngfx.texture_filter=smooth\ngfx.mipmaps=on\ngfx.antialiasing=off\ngfx.pixel_lighting=off\ngfx.effects_scale=1\n"
+-            "gfx.movie_filter=sharp\ngfx.hd_movies=off\nperf.frame_cap=30\nperf.frame_skip=auto\nperf.show_fps=off\nperf.resolution=960x544\n"
++            "gfx.movie_filter=sharp\ngfx.hd_movies=off\nperf.frame_cap=60\nperf.frame_skip=auto\nperf.show_fps=off\nperf.resolution=960x544\n"
+             "perf.threaded_renderer=split\nperf.cpu_clock=500\nperf.enemy_density=100\nperf.view_distance=100\ncontrols.layout=modern\n"
+             "controls.auto_fire=on\nfuture.key=1\n";
+         g_files.clear();

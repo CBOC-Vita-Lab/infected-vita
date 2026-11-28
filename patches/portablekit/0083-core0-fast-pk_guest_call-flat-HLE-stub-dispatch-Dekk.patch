@@ -1,0 +1,754 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 22:26:26 -0500
+Subject: [PATCH 83/84] core0: fast pk_guest_call, flat HLE stub dispatch,
+ Dekker kernel event guard
+
+- Bypass 8 MiB kinds table in pk_guest_call when lean_fast_ok holds and route pk_hle_call through flat direct-indexed call_hle_stub() with invalidation on registration changes.
+- Add seq_cst Dekker guard around kernel_signal_event/kernel_wait_event so worker threads skip sceKernelSetEventFlag syscalls while Core 0 is active.
+- Cache current_thread_, maintain flat thread_list_, deduplicate refresh_realtime(), guard empty vtimers loops, early-exit audio_output() peak scan, and reset frame pacing on live frame_cap toggles.
+---
+ host/hle/hle_media.cpp          |  73 +++++++++++++-------
+ host/kernel/kernel.cpp          | 118 ++++++++++++++++++--------------
+ host/kernel/kernel.hpp          |   4 +-
+ host/kernel/kernel_platform.cpp |  24 ++++++-
+ host/kernel/kernel_platform.hpp |   5 ++
+ include/psprecomp/runtime.hpp   |  10 +++
+ src/exec.cpp                    |  45 +++++++++++-
+ src/runtime.cpp                 |  76 ++++++++++++++++++++
+ 8 files changed, 271 insertions(+), 84 deletions(-)
+
+diff --git a/host/hle/hle_media.cpp b/host/hle/hle_media.cpp
+index 443b710..e59dfa1 100644
+--- a/host/hle/hle_media.cpp
++++ b/host/hle/hle_media.cpp
+@@ -130,8 +130,11 @@ struct AudioChannel {
+     std::uint32_t samples{};
+     std::uint32_t format{};
+     // Virtual time at which everything handed to this channel has finished
+-    // playing, and the host ring position its next frames are mixed at.
++    // playing, paced with an exact rational accumulator (pace_origin_us + pace_frames * 1e6 / 44100)
++    // so short-buffer channels (256-frame SAS) and long-buffer channels (2048-frame ATRAC) never drift apart.
+     std::uint64_t queued_until_us{};
++    std::uint64_t pace_origin_us{};
++    std::uint64_t pace_frames{};
+     std::uint64_t cursor{};
+ };
+ 
+@@ -1000,10 +1003,15 @@ void register_display_ctrl(HleRegistrar &hle) {
+         // 16683 us, 30: twice that, off: no hold). The game measures elapsed time, so a longer period lowers the picture's
+         // rate and not the game's speed.
+         const std::uint64_t limit_us = flip_limit_us();
++        static std::uint64_t last_flip_us = 0u;
++        static std::uint64_t last_limit_us = 0u;
++        if (limit_us != last_limit_us) {
++            last_flip_us = 0u;
++            last_limit_us = limit_us;
++        }
+         if (limit_us != 0u) {
+-            static std::uint64_t last_flip_us = 0u;
+             const std::uint64_t now = kernel().now_us();
+-            const std::uint64_t due = last_flip_us + limit_us;
++            const std::uint64_t due = last_flip_us != 0u ? last_flip_us + limit_us : now;
+             if (now < due && !rt.stopped()) {
+                 last_flip_us = due;
+                 kernel().delay_current(ctx, due - now, 0u);
+@@ -1304,22 +1312,31 @@ void audio_output(Runtime &rt, AllegrexContext &ctx) {
+         static std::vector<std::int16_t> staging;
+         staging.resize(frames * 2u);
+         if (const std::uint8_t *source = rt.memory().raw_pointer(buffer, words * 2u)) {
+-            for (std::uint32_t frame = 0; frame < frames; ++frame) {
+-                const std::size_t index = mono ? frame : frame * 2u;
+-                const auto sample = static_cast<std::int16_t>(source[index * 2u] | (source[index * 2u + 1u] << 8));
+-                staging[frame * 2u] = sample;
+-                staging[frame * 2u + 1u] = mono ? sample
+-                                                : static_cast<std::int16_t>(source[(index + 1u) * 2u] |
+-                                                                            (source[(index + 1u) * 2u + 1u] << 8));
++            if (!mono) {
++                std::memcpy(staging.data(), source, static_cast<std::size_t>(frames) * 4u);
++            } else {
++                const auto *src16 = reinterpret_cast<const std::int16_t *>(source);
++                for (std::uint32_t frame = 0; frame < frames; ++frame) {
++                    const std::int16_t sample = src16[frame];
++                    staging[frame * 2u] = sample;
++                    staging[frame * 2u + 1u] = sample;
++                }
+             }
+             // How loud the buffer is after the channel's volume, worked out
+             // as the sink mixes it (0x8000 is full volume): 0 means the sink
+             // would add nothing but zeros.
+             const std::int32_t gains[2] = {static_cast<std::int32_t>(std::min<std::uint32_t>(left, 0x8000u)),
+                                            static_cast<std::int32_t>(std::min<std::uint32_t>(right, 0x8000u))};
++            // Without TRACE_LOAD, fast_loading only needs peak > 0 (kAudiblePeak == 0): stop at the first audible sample.
++            const bool need_exact_peak = load_trace::enabled();
+             int peak = 0;
+-            for (std::size_t i = 0; i < frames * 2u; ++i)
+-                peak = std::max(peak, std::abs((static_cast<std::int32_t>(staging[i]) * gains[i & 1u]) >> 15));
++            for (std::size_t i = 0; i < frames * 2u; ++i) {
++                const int mag = std::abs((static_cast<std::int32_t>(staging[i]) * gains[i & 1u]) >> 15);
++                if (mag > peak) {
++                    peak = mag;
++                    if (!need_exact_peak) break;
++                }
++            }
+             load_trace::note_audio_peak(peak);
+             // While a load runs faster than real time its silence is dropped:
+             // played, it would pile up faster than the device plays it. The
+@@ -1333,9 +1350,14 @@ void audio_output(Runtime &rt, AllegrexContext &ctx) {
+     }
+ 
+     const std::uint64_t now = kernel().now_us();
+-    if (state.queued_until_us < now) state.queued_until_us = now;
++    if (state.queued_until_us < now) {
++        state.queued_until_us = now;
++        state.pace_origin_us = now;
++        state.pace_frames = 0u;
++    }
+     const std::uint64_t previous_end = state.queued_until_us;
+-    state.queued_until_us += static_cast<std::uint64_t>(frames) * 1'000'000u / kAudioSampleRate;
++    state.pace_frames += frames;
++    state.queued_until_us = state.pace_origin_us + state.pace_frames * 1'000'000ull / kAudioSampleRate;
+     if (previous_end > now)
+         kernel().delay_current(ctx, previous_end - now, frames);
+     else
+@@ -1346,6 +1368,7 @@ void audio_output(Runtime &rt, AllegrexContext &ctx) {
+ // buffer to a sceAudio channel itself, so nothing here reaches the sink.
+ void sas_render(Runtime &rt, std::uint32_t core, std::uint32_t output, bool mix,
+                 std::uint32_t left_volume, std::uint32_t right_volume) {
++    const phase::Scope audio_phase(phase::Audio);
+     audio::SasCore &sas = audio::sas_core(core);
+     const std::size_t frames = sas.grain();
+     static std::vector<std::int16_t> staging;
+@@ -1360,18 +1383,16 @@ void sas_render(Runtime &rt, std::uint32_t core, std::uint32_t output, bool mix,
+         log_once("sas-output", "[sas] output buffer is not a single mapped range; dropping the grain");
+         return;
+     }
+-    for (std::size_t frame = 0; frame < frames; ++frame) {
+-        for (std::size_t side = 0; side < 2u; ++side) {
+-            const std::size_t index = frame * 2u + side;
+-            std::int32_t value = staging[index];
+-            if (mix) {
+-                const std::uint32_t gain = side == 0u ? left_volume : right_volume;
+-                value = (value * static_cast<std::int32_t>(std::min(gain, 0x1000u))) >> 12;
+-                value += static_cast<std::int16_t>(destination[index * 2u] | (destination[index * 2u + 1u] << 8));
+-                value = std::clamp(value, -32768, 32767);
+-            }
+-            destination[index * 2u] = static_cast<std::uint8_t>(value);
+-            destination[index * 2u + 1u] = static_cast<std::uint8_t>(static_cast<std::uint32_t>(value) >> 8u);
++    if (!mix) {
++        std::memcpy(destination, staging.data(), frames * 4u);
++    } else {
++        auto *dst16 = reinterpret_cast<std::int16_t *>(destination);
++        const std::int32_t lg = static_cast<std::int32_t>(std::min(left_volume, 0x1000u));
++        const std::int32_t rg = static_cast<std::int32_t>(std::min(right_volume, 0x1000u));
++        for (std::size_t frame = 0; frame < frames; ++frame) {
++            const std::size_t i = frame * 2u;
++            dst16[i] = static_cast<std::int16_t>(std::clamp(((static_cast<std::int32_t>(staging[i]) * lg) >> 12) + dst16[i], -32768, 32767));
++            dst16[i + 1u] = static_cast<std::int16_t>(std::clamp(((static_cast<std::int32_t>(staging[i + 1u]) * rg) >> 12) + dst16[i + 1u], -32768, 32767));
+         }
+     }
+ }
+diff --git a/host/kernel/kernel.cpp b/host/kernel/kernel.cpp
+index 6d5f184..6dafbba 100644
+--- a/host/kernel/kernel.cpp
++++ b/host/kernel/kernel.cpp
+@@ -213,7 +213,9 @@ void Kernel::start_loader_thread(AllegrexContext &ctx, std::uint32_t entry, std:
+     thread->context.set_gpr(31, kThreadExitStub);
+     thread->context.pc = entry;
+     make_ready(*thread);
++    Thread *raw = thread.get();
+     threads_.emplace(thread->uid, std::move(thread));
++    thread_list_.push_back(raw);
+ }
+ 
+ std::int32_t Kernel::create_thread(const std::string &name, std::uint32_t entry, std::uint32_t priority,
+@@ -237,7 +239,9 @@ std::int32_t Kernel::create_thread(const std::string &name, std::uint32_t entry,
+     (void)prepare_thread_stack(*thread);
+     thread->status = ThreadStatus::Dormant;
+     const SceUID uid = thread->uid;
++    Thread *raw = thread.get();
+     threads_.emplace(uid, std::move(thread));
++    thread_list_.push_back(raw);
+     if (trace_enabled())
+         std::cerr << "[kernel] create thread uid=" << uid << " name=" << name
+                   << " entry=" << psprecomp::hex32(entry) << " prio=" << psprecomp::hex32(priority) << "\n";
+@@ -290,8 +294,7 @@ void Kernel::exit_current_thread(AllegrexContext &ctx, std::int32_t status, bool
+     thread->status = ThreadStatus::Dormant;
+     thread->wait = WaitState{};
+     const SceUID uid = thread->uid;
+-    for (auto &[other_uid, other] : threads_) {
+-        (void)other_uid;
++    for (Thread *other : thread_list_) {
+         if (other->status == ThreadStatus::Waiting && other->wait.type == WaitType::ThreadEnd &&
+             other->wait.object == uid)
+             wake(*other, static_cast<std::uint32_t>(status));
+@@ -301,6 +304,7 @@ void Kernel::exit_current_thread(AllegrexContext &ctx, std::int32_t status, bool
+     finished_ = thread;
+     finished_delete_ = delete_thread;
+     current_uid_ = 0;
++    current_thread_ = nullptr;
+     transfer(root_);
+     // Nothing switches back to an ended thread.
+     std::abort();
+@@ -336,6 +340,8 @@ std::int32_t Kernel::delete_thread(SceUID uid) {
+         finished_delete_ = true;
+         return 0;
+     }
++    if (current_thread_ == thread) current_thread_ = nullptr;
++    std::erase(thread_list_, thread);
+     threads_.erase(uid);
+     return 0;
+ }
+@@ -369,12 +375,11 @@ void Kernel::make_ready_front(Thread &thread) {
+ 
+ Thread *Kernel::best_ready_thread() noexcept {
+     Thread *best = nullptr;
+-    for (auto &[uid, thread] : threads_) {
+-        (void)uid;
++    for (Thread *thread : thread_list_) {
+         if (thread->status != ThreadStatus::Ready || thread->suspended) continue;
+         if (best == nullptr || thread->priority < best->priority ||
+             (thread->priority == best->priority && thread->ready_sequence < best->ready_sequence))
+-            best = thread.get();
++            best = thread;
+     }
+     return best;
+ }
+@@ -403,6 +408,7 @@ void Kernel::leave_thread(Thread &thread, ThreadStatus status) {
+     thread.context = g_cpu;
+     thread.context.pc = g_cpu.gpr[31];  // where the system call returns to, for the dumps
+     current_uid_ = 0;
++    current_thread_ = nullptr;
+     transfer(root_);
+ }
+ 
+@@ -437,6 +443,7 @@ void Kernel::run_thread(Thread &thread) {
+                      thread.name.c_str(), thread.uid, thread.priority, thread.context.pc);
+     thread.status = ThreadStatus::Running;
+     current_uid_ = thread.uid;
++    current_thread_ = &thread;
+     ++thread_dispatches_;
+     psprecomp::set_runtime_thread_identity(thread.uid, thread.name);
+     load_trace::run_as(thread.name);
+@@ -445,6 +452,7 @@ void Kernel::run_thread(Thread &thread) {
+         if (!thread.co.create(stack_bytes_, &Kernel::thread_entry, &thread)) {
+             runtime_->stop("cannot allocate a host stack for thread " + thread.name);
+             current_uid_ = 0;
++            current_thread_ = nullptr;
+             return;
+         }
+     }
+@@ -469,6 +477,8 @@ void Kernel::reap_finished() {
+             (void)free_block(thread->stack_block);
+             thread->stack_block = 0;
+         }
++        if (current_thread_ == thread) current_thread_ = nullptr;
++        std::erase(thread_list_, thread);
+         threads_.erase(uid);
+     }
+ }
+@@ -517,9 +527,9 @@ void Kernel::scheduler_loop() {
+         load_trace::run_as("idle");
+         psprecomp::set_runtime_thread_identity(kIdleIdentity, "idle");
+         for (;;) {
++            kernel_clear_event_pending();
+             park_if_requested();
+             if (runtime_->stopped()) return;
+-            if (clock_mode_ == ClockMode::Realtime) refresh_realtime();
+             process_timers();
+             drain_host_interrupts();
+             if (interrupts_enabled_ && !pending_interrupts_.empty()) {
+@@ -582,7 +592,6 @@ void Kernel::finish(AllegrexContext &ctx, std::uint32_t result) {
+     if (interrupt_active_ || current_uid_ == 0) return;
+     park_if_requested();
+     if (clock_mode_ == ClockMode::Realtime) {
+-        refresh_realtime();
+         process_timers();
+     } else {
+         charge_instruction_time();
+@@ -688,8 +697,10 @@ void Kernel::leave_pause() noexcept {
+ void Kernel::park() noexcept {
+     if (pause_depth_ != 0) return;  // already suspended by a scope on this thread
+     enter_pause();
+-    while (pause_requested_.load(std::memory_order_acquire) && !(runtime_ != nullptr && runtime_->stopped())) {
+-        if (kernel_platform().wait_event != nullptr) kernel_platform().wait_event(20'000u);
++    for (;;) {
++        kernel_clear_event_pending();
++        if (!pause_requested_.load(std::memory_order_acquire) || (runtime_ != nullptr && runtime_->stopped())) break;
++        if (kernel_platform().wait_event != nullptr) kernel_wait_event(20'000u);
+         else sleep_host(20'000u);
+     }
+     leave_pause();
+@@ -717,7 +728,7 @@ void Kernel::sleep_until_event(std::uint64_t target_us) {
+     refresh_realtime();
+     if (target_us > now_us_) {
+         const phase::Scope timer(phase::Idle);
+-        kernel_platform().wait_event(target_us - now_us_);
++        kernel_wait_event(target_us - now_us_);
+     }
+     perf::add_pacing_time(Clock::now() - start);
+     refresh_realtime();
+@@ -794,8 +805,8 @@ void Kernel::advance_clock(std::uint64_t target_us) {
+     // Unpaced, idle time costs nothing, so a thread waiting for the network
+     // would see its PSP timeout expire long before a reply could arrive. Let
+     // real time pass with the emulated time the wait covers.
+-    const bool host_wait = std::any_of(threads_.begin(), threads_.end(), [](const auto &entry) {
+-        return entry.second->status == ThreadStatus::Waiting && entry.second->wait.type == WaitType::Host;
++    const bool host_wait = std::any_of(thread_list_.begin(), thread_list_.end(), [](const Thread *thread) {
++        return thread->status == ThreadStatus::Waiting && thread->wait.type == WaitType::Host;
+     });
+     if (host_wait) sleep_host(std::min(step_us, kHostWaitPollUs));
+ }
+@@ -859,9 +870,9 @@ bool Kernel::pace_to_real_time() {
+ }
+ 
+ bool Kernel::zero_time_host_wait_pending() const {
+-    return std::any_of(threads_.begin(), threads_.end(), [](const auto &entry) {
+-        return entry.second->status == ThreadStatus::Waiting && entry.second->wait.type == WaitType::Host &&
+-               entry.second->wait.zero_time;
++    return std::any_of(thread_list_.begin(), thread_list_.end(), [](const Thread *thread) {
++        return thread->status == ThreadStatus::Waiting && thread->wait.type == WaitType::Host &&
++               thread->wait.zero_time;
+     });
+ }
+ 
+@@ -870,16 +881,17 @@ std::optional<std::uint64_t> Kernel::next_event_us() const {
+     const auto consider = [&](std::uint64_t value) {
+         if (!next || value < *next) next = value;
+     };
+-    for (const auto &[uid, thread] : threads_) {
+-        (void)uid;
++    for (const Thread *thread : thread_list_) {
+         if (thread->status != ThreadStatus::Waiting) continue;
+         if (thread->wait.deadline_us) consider(*thread->wait.deadline_us);
+         if (thread->wait.type == WaitType::Host) consider(now_us_ + kHostWaitPollUs);
+     }
+-    for (const auto &[uid, timer] : vtimers) {
+-        (void)uid;
+-        if (timer.active && timer.handler != 0u && timer.schedule_us >= vtimer_value(timer))
+-            consider(now_us_ + (timer.schedule_us - vtimer_value(timer)));
++    if (!vtimers.empty()) {
++        for (const auto &[uid, timer] : vtimers) {
++            (void)uid;
++            if (timer.active && timer.handler != 0u && timer.schedule_us >= vtimer_value(timer))
++                consider(now_us_ + (timer.schedule_us - vtimer_value(timer)));
++        }
+     }
+     return next;
+ }
+@@ -902,8 +914,7 @@ void Kernel::process_timers() {
+         if (current_uid_ == 0) ++idle_vblanks_;
+         on_vblank();
+     }
+-    for (auto &[uid, thread] : threads_) {
+-        (void)uid;
++    for (Thread *thread : thread_list_) {
+         if (thread->status != ThreadStatus::Waiting) continue;
+         if (thread->wait.type == WaitType::Host) {
+             const bool timed_out = thread->wait.deadline_us && *thread->wait.deadline_us <= now_us_;
+@@ -918,34 +929,36 @@ void Kernel::process_timers() {
+         }
+         if (thread->wait.deadline_us && *thread->wait.deadline_us <= now_us_) finish_wait_timeout(*thread);
+     }
+-    for (auto &[uid, timer] : vtimers) {
+-        if (!timer.active || timer.handler == 0u || vtimer_value(timer) < timer.schedule_us) continue;
+-        const SceUID timer_uid = uid;
+-        auto &memory = runtime_->memory();
+-        const std::uint64_t schedule = timer.schedule_us;
+-        const std::uint64_t current = vtimer_value(timer);
+-        memory.store32(kVTimerClockScratch, static_cast<std::uint32_t>(schedule));
+-        memory.store32(kVTimerClockScratch + 4u, static_cast<std::uint32_t>(schedule >> 32u));
+-        memory.store32(kVTimerClockScratch + 8u, static_cast<std::uint32_t>(current));
+-        memory.store32(kVTimerClockScratch + 12u, static_cast<std::uint32_t>(current >> 32u));
+-        InterruptCall call{};
+-        call.function = timer.handler;
+-        call.arguments = {static_cast<std::uint32_t>(timer_uid), kVTimerClockScratch, kVTimerClockScratch + 8u,
+-                          timer.common};
+-        // The handler returns the delay until the next call, measured from the
+-        // schedule it fired at; 0 stops it.
+-        call.on_return = [timer_uid, schedule](std::uint32_t next) {
+-            auto found = kernel().vtimers.find(timer_uid);
+-            if (found == kernel().vtimers.end()) return;
+-            if (next == 0u) {
+-                found->second.handler = 0u;
+-                return;
+-            }
+-            found->second.schedule_us = schedule + next;
+-        };
+-        // Disarm until the handler returns, so it cannot fire again meanwhile.
+-        timer.schedule_us = UINT64_MAX;
+-        queue_interrupt(std::move(call));
++    if (!vtimers.empty()) {
++        for (auto &[uid, timer] : vtimers) {
++            if (!timer.active || timer.handler == 0u || vtimer_value(timer) < timer.schedule_us) continue;
++            const SceUID timer_uid = uid;
++            auto &memory = runtime_->memory();
++            const std::uint64_t schedule = timer.schedule_us;
++            const std::uint64_t current = vtimer_value(timer);
++            memory.store32(kVTimerClockScratch, static_cast<std::uint32_t>(schedule));
++            memory.store32(kVTimerClockScratch + 4u, static_cast<std::uint32_t>(schedule >> 32u));
++            memory.store32(kVTimerClockScratch + 8u, static_cast<std::uint32_t>(current));
++            memory.store32(kVTimerClockScratch + 12u, static_cast<std::uint32_t>(current >> 32u));
++            InterruptCall call{};
++            call.function = timer.handler;
++            call.arguments = {static_cast<std::uint32_t>(timer_uid), kVTimerClockScratch, kVTimerClockScratch + 8u,
++                              timer.common};
++            // The handler returns the delay until the next call, measured from the
++            // schedule it fired at; 0 stops it.
++            call.on_return = [timer_uid, schedule](std::uint32_t next) {
++                auto found = kernel().vtimers.find(timer_uid);
++                if (found == kernel().vtimers.end()) return;
++                if (next == 0u) {
++                    found->second.handler = 0u;
++                    return;
++                }
++                found->second.schedule_us = schedule + next;
++            };
++            // Disarm until the handler returns, so it cannot fire again meanwhile.
++            timer.schedule_us = UINT64_MAX;
++            queue_interrupt(std::move(call));
++        }
+     }
+     in_timers_ = false;
+ }
+@@ -1424,8 +1437,7 @@ void Kernel::on_vblank() {
+     load_trace::tick(now_us_);
+     fast_loading::update();
+     ++vblank_count_;
+-    for (auto &[uid, thread] : threads_) {
+-        (void)uid;
++    for (Thread *thread : thread_list_) {
+         if (thread->status == ThreadStatus::Waiting && thread->wait.type == WaitType::VBlank) {
+             // A wait for several vblanks (sceDisplayWaitVblankStartMultiCB)
+             // counts them down in its object; every other wait has 0 or 1.
+diff --git a/host/kernel/kernel.hpp b/host/kernel/kernel.hpp
+index 4e5199c..835d2e5 100644
+--- a/host/kernel/kernel.hpp
++++ b/host/kernel/kernel.hpp
+@@ -369,7 +369,7 @@ public:
+     // Threads -------------------------------------------------------------
+     [[nodiscard]] SceUID allocate_uid() noexcept { return next_uid_++; }
+     [[nodiscard]] Thread *find_thread(SceUID uid) noexcept;
+-    [[nodiscard]] Thread *current_thread() noexcept { return find_thread(current_uid_); }
++    [[nodiscard]] Thread *current_thread() noexcept { return current_thread_; }
+     [[nodiscard]] SceUID current_uid() const noexcept { return current_uid_; }
+     // Creates the thread that runs module_start and makes it current.
+     void start_loader_thread(AllegrexContext &ctx, std::uint32_t entry, std::uint32_t stack_top);
+@@ -559,9 +559,11 @@ private:
+     std::uint64_t idle_vblanks_{};
+     SceUID next_uid_{0x100};
+     SceUID current_uid_{};
++    Thread *current_thread_{};
+     std::int64_t next_ready_sequence_{1};
+     std::int64_t front_ready_sequence_{0};
+     std::map<SceUID, std::unique_ptr<Thread>> threads_;
++    std::vector<Thread *> thread_list_;
+     mutable std::uint64_t now_us_{};
+     ClockMode clock_mode_{ClockMode::Virtual};
+     std::uint64_t realtime_base_us_{};   // the platform clock's reading at time zero
+diff --git a/host/kernel/kernel_platform.cpp b/host/kernel/kernel_platform.cpp
+index cc0deba..c68e879 100644
+--- a/host/kernel/kernel_platform.cpp
++++ b/host/kernel/kernel_platform.cpp
+@@ -1,5 +1,6 @@
+ #include "kernel/kernel_platform.hpp"
+ 
++#include <atomic>
+ #if !defined(PORTABLEKIT_PLATFORM_CUSTOM)
+ #include <chrono>
+ #include <condition_variable>
+@@ -10,6 +11,8 @@ namespace portablekit {
+ namespace {
+ 
+ KernelPlatform g_platform{};
++std::atomic<bool> g_kernel_sleeping{false};
++std::atomic<bool> g_kernel_pending{false};
+ 
+ #if !defined(PORTABLEKIT_PLATFORM_CUSTOM)
+ // The default: the only place in the runtime that needs a host mutex.
+@@ -54,10 +57,27 @@ const bool g_default_installed = [] {
+ 
+ } // namespace
+ 
+-void set_kernel_platform(const KernelPlatform &platform) noexcept { g_platform = platform; }
++void set_kernel_platform(const KernelPlatform &platform) noexcept {
++    g_platform = platform;
++    g_kernel_sleeping.store(false, std::memory_order_relaxed);
++    g_kernel_pending.store(false, std::memory_order_relaxed);
++}
+ const KernelPlatform &kernel_platform() noexcept { return g_platform; }
+ void kernel_signal_event() noexcept {
+-    if (g_platform.signal_event != nullptr) g_platform.signal_event();
++    g_kernel_pending.store(true, std::memory_order_relaxed);
++    std::atomic_thread_fence(std::memory_order_seq_cst);
++    if (g_kernel_sleeping.load(std::memory_order_relaxed) && g_platform.signal_event != nullptr)
++        g_platform.signal_event();
++}
++void kernel_clear_event_pending() noexcept {
++    g_kernel_pending.store(false, std::memory_order_seq_cst);
++}
++void kernel_wait_event(std::uint64_t timeout_us) noexcept {
++    if (g_platform.wait_event == nullptr) return;
++    g_kernel_sleeping.store(true, std::memory_order_seq_cst);
++    if (!g_kernel_pending.load(std::memory_order_seq_cst))
++        g_platform.wait_event(timeout_us);
++    g_kernel_sleeping.store(false, std::memory_order_relaxed);
+ }
+ 
+ } // namespace portablekit
+diff --git a/host/kernel/kernel_platform.hpp b/host/kernel/kernel_platform.hpp
+index 886ea30..68a75db 100644
+--- a/host/kernel/kernel_platform.hpp
++++ b/host/kernel/kernel_platform.hpp
+@@ -33,5 +33,10 @@ void set_kernel_platform(const KernelPlatform &platform) noexcept;
+ // For host threads that deliver something to the game (network data, audio): the
+ // idle kernel wakes at once instead of at its next timer.
+ void kernel_signal_event() noexcept;
++// Scheduler-thread counterparts implementing a race-free Dekker guard around the
++// platform event syscall: call kernel_clear_event_pending() before checking queues,
++// and kernel_wait_event() when going idle. Avoids signal_event syscalls while Core 0 is active.
++void kernel_clear_event_pending() noexcept;
++void kernel_wait_event(std::uint64_t timeout_us) noexcept;
+ 
+ } // namespace portablekit
+diff --git a/include/psprecomp/runtime.hpp b/include/psprecomp/runtime.hpp
+index 3276204..dfc5ffa 100644
+--- a/include/psprecomp/runtime.hpp
++++ b/include/psprecomp/runtime.hpp
+@@ -83,6 +83,8 @@ public:
+     // against cpu() with pc = address.
+     [[nodiscard]] bool is_native_function(std::uint32_t address) const noexcept;
+     void call_native(std::uint32_t address);
++    // Fast direct-indexed HLE import stub dispatch (used by pk_hle_call); falls back to call_native().
++    void call_hle_stub(std::uint32_t stub_pc);
+     [[nodiscard]] std::size_t function_count() const noexcept;
+ 
+     void set_game_root(std::filesystem::path root);
+@@ -222,6 +224,14 @@ private:
+                        TransparentStringHash, std::equal_to<>> hle_;
+     std::unordered_map<std::uint32_t, NativeFastPath> native_fast_paths_;
+     std::vector<const HleFunction *> import_bindings_;
++    struct ResolvedImportStub {
++        std::string library;
++        std::uint32_t nid{};
++        const HleFunction *bound{};
++    };
++    std::vector<ResolvedImportStub> resolved_stubs_;
++    std::uint32_t stub_fast_base_{};
++    std::vector<std::int32_t> stub_fast_idx_;
+     std::filesystem::path game_root_;
+     std::unordered_map<std::uint32_t, bool> native_addresses_;
+     bool stopped_{};
+diff --git a/src/exec.cpp b/src/exec.cpp
+index fcf1fb7..f9dfcab 100644
+--- a/src/exec.cpp
++++ b/src/exec.cpp
+@@ -35,6 +35,7 @@ struct State {
+     const LeanEntry *lean{};
+     std::uint32_t lean_count{};
+     std::uint32_t lean_base{kLeanDefaultBase};
++    bool lean_fast_ok{};
+     bool all_interpreted{};
+     bool lean_only{};
+     std::vector<std::pair<std::uint32_t, std::uint32_t>> forced;
+@@ -92,6 +93,7 @@ bool parse_number(const std::string &text, std::uint32_t &value) {
+ void exec_attach(Runtime &runtime) noexcept {
+     State &s = state();
+     s.runtime = &runtime;
++    s.lean_fast_ok = false;
+     // Clear the kind table for the new runtime and pick up a linked corpus.
+     if (s.kinds != nullptr) std::memset(s.kinds, 0, kWindowWords);
+ #pragma GCC diagnostic push
+@@ -145,19 +147,25 @@ void exec_configure(const ExecOptions &options) {
+ void exec_rebuild_kinds() {
+     State &s = state();
+     std::uint8_t *table = kinds_table(s);
+-    if (table == nullptr) return;
++    if (table == nullptr) {
++        s.lean_fast_ok = false;
++        return;
++    }
++    bool fast_ok = s.lean != nullptr && s.lean_count != 0u && !s.all_interpreted && s.forced.empty();
+     // The lean bit is rebuilt from the table; native bits stay as registered.
+     for (std::uint32_t i = 0; i < s.lean_count; ++i) {
+         const long index = kind_index(s.lean_base + i * 4u);
+         if (index < 0) continue;
+         table[index] = static_cast<std::uint8_t>(table[index] & ~kLeanBit);
+         if (s.lean == nullptr || s.lean[i] == nullptr || s.all_interpreted) continue;
++        if ((table[index] & kNativeBit) != 0u) fast_ok = false;
+         const std::uint32_t address = (s.lean_base + i * 4u) & 0x1FFFFFFFu;
+         bool forced = false;
+         for (const auto &[low, high] : s.forced)
+             if (address >= low && address <= high) { forced = true; break; }
+         if (!forced) table[index] = static_cast<std::uint8_t>(table[index] | kLeanBit);
+     }
++    s.lean_fast_ok = fast_ok;
+ }
+ 
+ TargetKind exec_classify(std::uint32_t pc) noexcept {
+@@ -182,12 +190,30 @@ void exec_mark_native(std::uint32_t pc) noexcept {
+     std::uint8_t *table = kinds_table(s);
+     const long index = kind_index(pc);
+     if (table != nullptr && index >= 0) table[index] = static_cast<std::uint8_t>(table[index] | kNativeBit);
++    if (s.lean_fast_ok && s.lean != nullptr) {
++        const std::uint32_t c = pc & 0x1FFFFFFFu;
++        const std::uint32_t delta = c - s.lean_base;
++        const std::uint32_t idx = delta >> 2u;
++        if ((delta & 3u) == 0u && idx < s.lean_count && s.lean[idx] != nullptr) s.lean_fast_ok = false;
++    }
+ }
+ 
+ void exec_clear_native(std::uint32_t pc) noexcept {
+     State &s = state();
+     const long index = kind_index(pc);
+     if (s.kinds != nullptr && index >= 0) s.kinds[index] = static_cast<std::uint8_t>(s.kinds[index] & ~kNativeBit);
++    if (!s.lean_fast_ok && s.lean != nullptr && s.lean_count != 0u && !s.all_interpreted && s.forced.empty() && s.kinds != nullptr) {
++        bool fast_ok = true;
++        for (std::uint32_t i = 0; i < s.lean_count; ++i) {
++            if (s.lean[i] == nullptr) continue;
++            const long ki = kind_index(s.lean_base + i * 4u);
++            if (ki >= 0 && (s.kinds[ki] & kNativeBit) != 0u) {
++                fast_ok = false;
++                break;
++            }
++        }
++        s.lean_fast_ok = fast_ok;
++    }
+ }
+ 
+ void exec_set_abort_hook(void (*hook)()) noexcept { state().abort_hook = hook; }
+@@ -236,6 +262,21 @@ using psprecomp::State;
+ extern "C" void pk_guest_call(std::uint32_t pc) {
+     using namespace psprecomp;
+     State &s = state();
++    // Fast path: when no native override collides with any lean entry and INTERP_ONLY is off,
++    // probe s.lean directly without touching the 8 MiB s.kinds classification array.
++    if (__builtin_expect(s.lean_fast_ok, 1)) {
++        const std::uint32_t c = pc & 0x1FFFFFFFu;
++        const std::uint32_t delta = c - s.lean_base;
++        const std::uint32_t idx = delta >> 2u;
++        if (__builtin_expect((delta & 3u) == 0u && idx < s.lean_count, 1)) {
++            if (const LeanEntry fn = s.lean[idx]; __builtin_expect(fn != nullptr, 1)) {
++                ++s.stats.lean_calls;
++                fn();
++                leave_if_stopped();
++                return;
++            }
++        }
++    }
+     Runtime &rt = *s.runtime;
+     switch (exec_classify(pc)) {
+     case TargetKind::Native:
+@@ -280,7 +321,7 @@ extern "C" void pk_hle_call(std::uint32_t stub_pc) {
+     ++s.stats.hle_calls;
+     exec_note_system_call();
+     try {
+-        rt.call_native(stub_pc);
++        rt.call_hle_stub(stub_pc);
+     } catch (const std::exception &e) {
+         rt.stop(std::string(e.what()) + " in the system call at " + hex32(stub_pc));
+     }
+diff --git a/src/runtime.cpp b/src/runtime.cpp
+index b053cc6..c35907e 100644
+--- a/src/runtime.cpp
++++ b/src/runtime.cpp
+@@ -549,6 +549,9 @@ std::string Runtime::hle_key(std::string_view library, std::uint32_t nid) {
+ 
+ void Runtime::register_hle(std::string library, std::uint32_t nid, HleFunction function) {
+     hle_[std::move(library)][nid] = std::move(function);
++    // Invalidate cached HLE pointers in case hle_ rehashed or an existing handler was replaced.
++    std::fill(import_bindings_.begin(), import_bindings_.end(), nullptr);
++    for (ResolvedImportStub &stub : resolved_stubs_) stub.bound = nullptr;
+ }
+ 
+ namespace {
+@@ -582,9 +585,78 @@ void call_import_stub(CorpusRuntime &corpus, AllegrexContext &ctx) {
+ 
+ } // namespace
+ 
++void Runtime::call_hle_stub(std::uint32_t stub_pc) {
++    if (__builtin_expect(!stub_fast_idx_.empty(), 1)) {
++        const std::uint32_t c = memory_.canonical(stub_pc);
++        const std::uint32_t delta = c - stub_fast_base_;
++        const std::size_t slot = static_cast<std::size_t>(delta >> 2u);
++        if (__builtin_expect((delta & 3u) == 0u && slot < stub_fast_idx_.size(), 1)) {
++            const std::int32_t idx = stub_fast_idx_[slot];
++            if (__builtin_expect(idx >= 0, 1)) {
++                ResolvedImportStub &stub = resolved_stubs_[static_cast<std::size_t>(idx)];
++                cpu_.pc = stub_pc;
++                const std::uint32_t return_address = cpu_.gpr[31];
++                if (__builtin_expect(stub.bound != nullptr && !hle_histogram_enabled_ &&
++                                     g_pre_import_hook == nullptr && g_post_import_hook == nullptr, 1)) {
++                    (*stub.bound)(*this, cpu_);
++                    if (!stopped_) cpu_.pc = return_address;
++                    return;
++                }
++                if (hle_histogram_enabled_) ++hle_histogram_[hle_key(stub.library, stub.nid)];
++                if (g_pre_import_hook != nullptr) g_pre_import_hook(*this, stub.library, stub.nid, cpu_);
++                if (stub.bound == nullptr) {
++                    const auto library_it = hle_.find(stub.library);
++                    const auto function_it = library_it != hle_.end()
++                        ? library_it->second.find(stub.nid) : HleLibrary::const_iterator{};
++                    if (library_it == hle_.end() || function_it == library_it->second.end()) {
++                        const auto name = nids_.resolve(stub.library, stub.nid).value_or(hex32(stub.nid));
++                        stop("Missing HLE import " + stub.library + "::" + name);
++                        return;
++                    }
++                    stub.bound = &function_it->second;
++                }
++                (*stub.bound)(*this, cpu_);
++                if (!stopped_ && g_post_import_hook != nullptr) g_post_import_hook(*this, cpu_);
++                if (!stopped_) cpu_.pc = return_address;
++                return;
++            }
++        }
++    }
++    call_native(stub_pc);
++}
++
+ bool Runtime::register_import_stub(std::uint32_t address, std::string library, std::uint32_t nid) {
+     if (address == 0u || has_function(address)) return false;
+     import_stubs()[address] = ImportStub{library, nid};
++    const std::uint32_t c = memory_.canonical(address);
++    if ((c & 3u) == 0u && c >= GuestMemory::kPhysicalBase) {
++        constexpr std::size_t kMaxFastSlots = 262144u;  // 1 MiB span cap
++        if (stub_fast_idx_.empty()) {
++            stub_fast_base_ = c;
++            stub_fast_idx_.assign(1u, -1);
++        }
++        bool fits = true;
++        if (c < stub_fast_base_) {
++            const std::size_t prepend = static_cast<std::size_t>((stub_fast_base_ - c) >> 2u);
++            if (stub_fast_idx_.size() + prepend <= kMaxFastSlots) {
++                std::vector<std::int32_t> grown(stub_fast_idx_.size() + prepend, -1);
++                std::copy(stub_fast_idx_.begin(), stub_fast_idx_.end(), grown.begin() + static_cast<std::ptrdiff_t>(prepend));
++                stub_fast_idx_ = std::move(grown);
++                stub_fast_base_ = c;
++            } else {
++                fits = false;
++            }
++        }
++        if (fits) {
++            const std::size_t slot = static_cast<std::size_t>((c - stub_fast_base_) >> 2u);
++            if (slot < kMaxFastSlots) {
++                if (slot >= stub_fast_idx_.size()) stub_fast_idx_.resize(slot + 1u, -1);
++                const auto stub_idx = static_cast<std::int32_t>(resolved_stubs_.size());
++                resolved_stubs_.push_back(ResolvedImportStub{library, nid, nullptr});
++                stub_fast_idx_[slot] = stub_idx;
++            }
++        }
++    }
+     register_function(address, &call_import_stub, library + "::" + hex32(nid));
+     return true;
+ }
+@@ -1272,6 +1344,10 @@ void Runtime::unregister_functions(std::uint32_t start, std::uint32_t end) {
+                 direct_chainable_[index] = nullptr;
+             }
+         }
++        if (!stub_fast_idx_.empty() && c >= stub_fast_base_ && ((c - stub_fast_base_) & 3u) == 0u) {
++            const std::size_t slot = static_cast<std::size_t>((c - stub_fast_base_) >> 2u);
++            if (slot < stub_fast_idx_.size()) stub_fast_idx_[slot] = -1;
++        }
+         it = functions_.erase(it);
+     }
+ }
