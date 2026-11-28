@@ -17,6 +17,22 @@
     "0x08A2F2FC": {
       "name": "memset",
       "enabled": true
+    },
+    "0x08A2F53C": {
+      "name": "strlen",
+      "enabled": true
+    },
+    "0x08A2F4B0": {
+      "name": "strcpy",
+      "enabled": true
+    },
+    "0x08987248": {
+      "name": "memzero_check",
+      "enabled": true
+    },
+    "0x08A24A98": {
+      "name": "highbit9",
+      "enabled": true
     }
   },
   "extra_inputs": {},

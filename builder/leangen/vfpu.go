@@ -182,19 +182,85 @@ func vfpuAnalyze(f *Func) (map[int]vstate, []vIssue) {
 	return ins, issues
 }
 
+// findElidablePrefixes ports find_elidable_prefixes(): straight-line Vpfx runs starting from vDef that feed only a
+// single statically-known lean_vk consumer; both the vpfx store and the consumer's Eat<> reset store can be elided.
+func findElidablePrefixes(f *Func, ins map[int]vstate) (map[int]struct{}, map[int]struct{}) {
+	elideVpfx := map[int]struct{}{}
+	elideEat := map[int]struct{}{}
+	if ins == nil {
+		return elideVpfx, elideEat
+	}
+	nodes := f.Nodes
+	entry := f.EntryID
+	for nid, st := range ins {
+		if st != vDef {
+			continue
+		}
+		n := nodes[nid]
+		if (n.Kind != NN && n.Kind != NSlot) || n.Insn == nil || n.Insn.Kind != KVpfx || len(n.Succ) != 1 {
+			continue
+		}
+		chain := []int{nid}
+		cur := n.Succ[0]
+		for step := 0; step < 32; step++ {
+			cn := nodes[cur]
+			if cur == entry || len(cn.Pred) != 1 || (cn.Kind != NN && cn.Kind != NSlot) || cn.Insn == nil {
+				break
+			}
+			cd := cn.Insn
+			if cd.Kind == KVpfx {
+				if len(cn.Succ) != 1 {
+					break
+				}
+				chain = append(chain, cur)
+				cur = cn.Succ[0]
+				continue
+			}
+			if !isVfpuInsn(cd) || cd.Kind == KLvs || cd.Kind == KSvs || cd.Kind == KLvq || cd.Kind == KSvq ||
+				(cd.Kind == KMtv && (cd.W&0xFF) < 128) {
+				if len(cn.Succ) != 1 {
+					break
+				}
+				cur = cn.Succ[0]
+				continue
+			}
+			cst, hasCst := ins[cur]
+			cname := fastName(cd)
+			if cname != "" && hasCst && cst[0] != vTop && cst[1] != vTop && cst[2] != vTop &&
+				!(cd.Kind == KVfpuCompare3 && !(5 <= ((cd.W>>23)&7) && ((cd.W>>23)&7) <= 7)) {
+				for _, vnid := range chain {
+					elideVpfx[vnid] = struct{}{}
+				}
+				elideEat[cur] = struct{}{}
+			}
+			break
+		}
+	}
+	return elideVpfx, elideEat
+}
+
 // fastLines ports fast_lines(): C++ statements of the specialised form of d, or ok == false when the generic helper has to be
 // used.
-func (fg *FuncGen) fastLines(d *Insn, st vstate, hasSt bool) ([]string, bool) {
+func (fg *FuncGen) fastLines(d *Insn, st vstate, hasSt bool, nid int) ([]string, bool) {
 	k := d.Kind
 	w := fmt.Sprintf("0x%08Xu", d.W)
 	if k == KVpfx {
+		if _, ok := fg.velideVpfx[nid]; ok {
+			return []string{}, true
+		}
 		return []string{fmt.Sprintf("lean_vk::vpfx<%s>();", w)}, true
 	}
 	switch k {
 	case KLvs, KSvs, KLvq, KSvq:
 		off := int(s16(d.W & 0xFFFC))
-		a := fg.addr(int(d.Rs), uint32(int32(off)))
 		nm := map[Kind]string{KLvs: "lvs", KSvs: "svs", KLvq: "lvq", KSvq: "svq"}[k]
+		if d.Rs != 0 && d.Rs != 28 && !fg.E.NoAlias {
+			var out []string
+			a := fg.aliasPtr(&out, int(d.Rs), uint32(int32(off)))
+			out = append(out, fmt.Sprintf("lean_vk::%s_p<%s>(%s);", nm, w, a))
+			return out, true
+		}
+		a := fg.addr(int(d.Rs), uint32(int32(off)))
 		return []string{fmt.Sprintf("lean_vk::%s<%s>(%s);", nm, w, a)}, true
 	case KMtv:
 		return []string{fmt.Sprintf("lean_vk::mtv<%s>(%s);", w, fg.R(int(d.Rt)))}, true
@@ -210,6 +276,9 @@ func (fg *FuncGen) fastLines(d *Insn, st vstate, hasSt bool) ([]string, bool) {
 	}
 	if k == KVfpuCompare3 && !(5 <= ((d.W>>23)&7) && ((d.W>>23)&7) <= 7) {
 		return nil, false
+	}
+	if _, ok := fg.velideEat[nid]; ok {
+		return []string{fmt.Sprintf("lean_vk::%s<%s, 0x%Xu, 0x%Xu, 0x%Xu, false>();", name, w, st[0], st[1], st[2])}, true
 	}
 	return []string{fmt.Sprintf("lean_vk::%s<%s, 0x%Xu, 0x%Xu, 0x%Xu>();", name, w, st[0], st[1], st[2])}, true
 }

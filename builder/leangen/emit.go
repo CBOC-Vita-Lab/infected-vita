@@ -45,16 +45,20 @@ type FuncGen struct {
 	targets   map[int]struct{}
 	usesHsp   bool
 	frameLo   int
-	al        uint32 // registers whose pointer local b<reg> is valid right now
-	aliasOut  []uint32
-	aliasSet  []bool
-	aliasReg  uint32 // registers that got a pointer local
-	slotTypes map[int]string
-	needsJt   bool
-	condVars  map[string]struct{}
-	vst       map[int]vstate
-	vissues   []vIssue
-	hasVfpu   bool
+	al          uint32 // registers whose pointer local b<reg> is valid right now
+	aliasOut    []uint32
+	aliasSet    []bool
+	aliasReg    uint32 // registers that got a pointer local
+	invGprs     uint32 // entry GPRs never written in this function (hoisted const b<r>)
+	invAliasReg uint32 // invariant registers whose pointer local is hoisted at entry
+	slotTypes   map[int]string
+	needsJt     bool
+	condVars    map[string]struct{}
+	vst         map[int]vstate
+	velideVpfx  map[int]struct{}
+	velideEat   map[int]struct{}
+	vissues     []vIssue
+	hasVfpu     bool
 	vfFast    int
 	vfGen     int
 	body      []bodyEnt
@@ -105,6 +109,7 @@ func NewFuncGen(E *Emitter, e uint32) *FuncGen {
 	g.aliasOut = make([]uint32, len(g.nodes))
 	g.aliasSet = make([]bool, len(g.nodes))
 	g.vst, g.vissues = vfpuAnalyze(g.f)
+	g.velideVpfx, g.velideEat = findElidablePrefixes(g.f, g.vst)
 	g.hasVfpu = g.vst != nil
 	return g
 }
@@ -163,7 +168,10 @@ func (g *FuncGen) frameRef(off int) string {
 // where the interpreter faults anyway)
 func (g *FuncGen) aliasPtr(out *[]string, base int, imm uint32) string {
 	nm := fmt.Sprintf("b%d", base)
-	if g.al>>uint(base)&1 == 0 {
+	if g.invGprs>>uint(base)&1 != 0 {
+		g.invAliasReg |= 1 << uint(base)
+		g.R(base)
+	} else if g.al>>uint(base)&1 == 0 {
 		g.aliasReg |= 1 << uint(base)
 		*out = append(*out, fmt.Sprintf("%s = g_ram + (%s & LEAN_MASK);", nm, g.R(base)))
 		g.al |= 1 << uint(base)
@@ -286,7 +294,11 @@ func (g *FuncGen) lower(nid int, n *Node) []string {
 		suffix := ""
 		var a string
 		if m.Has {
-			suffix = "_p"
+			if (k == KLw || k == KSw) && (int(m.Key)&3) == 0 {
+				suffix = "_a4"
+			} else {
+				suffix = "_p"
+			}
 			a = g.frameRef(int(m.Key))
 		} else if rs != 0 && rs != 28 && !g.E.NoAlias {
 			suffix = "_p"
@@ -590,7 +602,7 @@ func (g *FuncGen) lowerVfpu(d *Insn, out []string, nid int) []string {
 	A := func(s string) { out = append(out, s) }
 	if g.vst != nil && !g.E.NoVfpuFast {
 		st, hasSt := g.vst[nid]
-		if fl, ok := g.fastLines(d, st, hasSt); ok {
+		if fl, ok := g.fastLines(d, st, hasSt, nid); ok {
 			g.E.stats.add("vfpu_fast")
 			g.vfFast++
 			name := fastName(d)
@@ -1042,6 +1054,65 @@ func (g *FuncGen) Gen() ([]string, error) {
 	}
 	g.body = g.body[:0]
 
+	// entry GPRs that are never written anywhere in the function can have their pointer alias hoisted once at entry
+	var entryGprs uint32
+	if g.typed {
+		for _, r := range g.ps {
+			if 1 <= r && r < 32 && r != 28 && r != 29 {
+				entryGprs |= 1 << uint(r)
+			}
+		}
+	} else {
+		li := g.liveIn[g.f.EntryID].reg().And(resMask)
+		for _, r := range li.Regs() {
+			if 1 <= r && r < 32 && r != 28 && r != 29 {
+				entryGprs |= 1 << uint(r)
+			}
+		}
+	}
+	var mayWrite uint32
+	for _, nid := range order {
+		n := nodes[nid]
+		switch n.Kind {
+		case NN, NSlot:
+			if !g.isDead(nid) {
+				mayWrite |= uint32(g.fl.defs[nid].mask().Lo)
+				d := n.Insn
+				if d.Kind == KMfv || (d.Kind == KExtra && (d.Mn == "ll" || d.Mn == "sc")) {
+					if d.Rt != 0 {
+						mayWrite |= 1 << uint(d.Rt)
+					}
+				}
+			}
+		case NCall:
+			d := n.Insn
+			if d.Mn == "jalr" {
+				if d.Rd != 0 {
+					mayWrite |= 1 << uint(d.Rd)
+				}
+			} else {
+				mayWrite |= 1 << uint(RA)
+			}
+		case NCont, NTail:
+			d := n.Insn
+			t := uint32(n.Tgt)
+			_, isImp := g.P.Imports[t]
+			ts := g.P.S[t]
+			if (n.Kind == NCont && d.Mn == "jalr") || isImp || ts == nil {
+				mayWrite |= (1 << uint(V0)) | (1 << uint(V1))
+			} else if ts.Typed {
+				for _, r := range g.L.rset(ts) {
+					if r < 32 {
+						mayWrite |= 1 << uint(r)
+					}
+				}
+			} else {
+				mayWrite |= uint32(g.L.Rp(ts).Lo)
+			}
+		}
+	}
+	g.invGprs = entryGprs &^ mayWrite
+
 	goto_ := func(srcIdx int, tgt int) []string {
 		nxt := -1
 		if srcIdx+1 < len(order) {
@@ -1335,6 +1406,11 @@ func (g *FuncGen) assemble() []string {
 	out = append(out, fmt.Sprintf("  LEAN_TRC(0x%08XU, %d, %s);", e, tmask, strings.Join(targs, ", ")))
 	for _, x := range g.E.hookPrologue(g) {
 		out = append(out, "  "+x)
+	}
+	for r := 0; r < 32; r++ {
+		if g.invAliasReg>>uint(r)&1 != 0 {
+			out = append(out, fmt.Sprintf("  uint8_t* const b%d = g_ram + (%s & LEAN_MASK);", r, regName(r)))
+		}
 	}
 	if g.hasVfpu {
 		out = append(out, fmt.Sprintf("  LEAN_VFPU_ENTRY_CHECK(0x%08XU);", e))

@@ -86,9 +86,13 @@ type hookDef struct {
 }
 
 var hookTable = map[string]hookDef{
-	"memcpy": {"LEAN_HOOK_MEMCPY", "lean_hook_memcpy", []int{4, 5, 6}},
-	"memset": {"LEAN_HOOK_MEMSET", "lean_hook_memset", []int{4, 5, 6}},
-	"strcmp": {"LEAN_HOOK_STRCMP", "lean_hook_strcmp", []int{4, 5}},
+	"memcpy":        {"LEAN_HOOK_MEMCPY", "lean_hook_memcpy", []int{4, 5, 6}},
+	"memset":        {"LEAN_HOOK_MEMSET", "lean_hook_memset", []int{4, 5, 6}},
+	"strcmp":        {"LEAN_HOOK_STRCMP", "lean_hook_strcmp", []int{4, 5}},
+	"strlen":        {"LEAN_HOOK_STRLEN", "lean_hook_strlen", []int{4}},
+	"strcpy":        {"LEAN_HOOK_STRCPY", "lean_hook_strcpy", []int{4, 5}},
+	"memzero_check": {"LEAN_HOOK_MEMZERO_CHECK", "lean_hook_memzero_check", []int{4, 5}},
+	"highbit9":      {"LEAN_HOOK_HIGHBIT9", "lean_hook_highbit9", []int{4}},
 }
 
 func newEmitter(P *Program2, L *Solver, profile *Profile) *Emitter {
@@ -420,7 +424,11 @@ func writeTable(out string, P *Program2, entries []uint32) error {
 	b.WriteString("void lean_init_hooks_from_env(void) {\n  const char* v = getenv(\"LEAN_NO_HOOKS\");\n  if (!v) return;\n" +
 		"  if (strstr(v, \"memcpy\") || strstr(v, \"all\")) g_lean_hook_off |= LEAN_HOOK_MEMCPY;\n" +
 		"  if (strstr(v, \"memset\") || strstr(v, \"all\")) g_lean_hook_off |= LEAN_HOOK_MEMSET;\n" +
-		"  if (strstr(v, \"strcmp\") || strstr(v, \"all\")) g_lean_hook_off |= LEAN_HOOK_STRCMP;\n}\n")
+		"  if (strstr(v, \"strcmp\") || strstr(v, \"all\")) g_lean_hook_off |= LEAN_HOOK_STRCMP;\n" +
+		"  if (strstr(v, \"strlen\") || strstr(v, \"all\")) g_lean_hook_off |= LEAN_HOOK_STRLEN;\n" +
+		"  if (strstr(v, \"strcpy\") || strstr(v, \"all\")) g_lean_hook_off |= LEAN_HOOK_STRCPY;\n" +
+		"  if (strstr(v, \"memzero_check\") || strstr(v, \"all\")) g_lean_hook_off |= LEAN_HOOK_MEMZERO_CHECK;\n" +
+		"  if (strstr(v, \"highbit9\") || strstr(v, \"all\")) g_lean_hook_off |= LEAN_HOOK_HIGHBIT9;\n}\n")
 	fmt.Fprintf(&b, "void (*const g_lean_entry[%d])() = {\n", words)
 	nrow := 0
 	for i := 0; i < words; i++ {

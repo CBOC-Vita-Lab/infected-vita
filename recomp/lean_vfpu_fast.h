@@ -63,6 +63,13 @@ constexpr bool ContigM4(uint32_t reg) {
             if (MIx(reg, 4, j, i) != MIx(reg, 4, 0, 0) + j * 4u + i) return false;
     return true;
 }
+// a transposed side-4 matrix register stored as 16 consecutive floats with element (j, i) at 4 i + j (E-registers)
+constexpr bool ContigM4T(uint32_t reg) {
+    for (uint32_t j = 0; j < 4; ++j)
+        for (uint32_t i = 0; i < 4; ++i)
+            if (MIx(reg, 4, j, i) != MIx(reg, 4, 0, 0) + i * 4u + j) return false;
+    return true;
+}
 
 static LEAN_INLINE float& V(uint32_t i) { return g_cpu.vfpu[i]; }
 static LEAN_INLINE float F(uint32_t bits) { return __builtin_bit_cast(float, bits); }
@@ -143,6 +150,12 @@ template <uint32_t W> static LEAN_INLINE void lvs(uint32_t a) {
 template <uint32_t W> static LEAN_INLINE void svs(uint32_t a) {
     lean_sw(a, B(V(AllegrexContext::vfpu_scalar_index(ScalarOfMem(W)))));
 }
+template <uint32_t W> static LEAN_INLINE void lvs_p(const uint8_t* p) {
+    V(AllegrexContext::vfpu_scalar_index(ScalarOfMem(W))) = F(lean_lw_p(p));
+}
+template <uint32_t W> static LEAN_INLINE void svs_p(uint8_t* p) {
+    lean_sw_p(p, B(V(AllegrexContext::vfpu_scalar_index(ScalarOfMem(W)))));
+}
 template <uint32_t W> static LEAN_INLINE void lvq(uint32_t a) {
     constexpr uint32_t R = VectorOfMem(W);
 #if LEAN_HAVE_NEON
@@ -165,6 +178,28 @@ template <uint32_t W> static LEAN_INLINE void svq(uint32_t a) {
     const uint32_t x0 = B(V(Ix(R, 4, 0))), x1 = B(V(Ix(R, 4, 1))), x2 = B(V(Ix(R, 4, 2))), x3 = B(V(Ix(R, 4, 3)));
     lean_sw(a, x0); lean_sw(a + 4u, x1); lean_sw(a + 8u, x2); lean_sw(a + 12u, x3);
 }
+template <uint32_t W> static LEAN_INLINE void lvq_p(const uint8_t* p) {
+    constexpr uint32_t R = VectorOfMem(W);
+#if LEAN_HAVE_NEON
+    if constexpr (Contig4(R)) {
+        vst1q_f32(&V(Ix(R, 4, 0)), vreinterpretq_f32_u8(vld1q_u8(p)));
+        return;
+    }
+#endif
+    const uint32_t x0 = lean_lw_p(p), x1 = lean_lw_p(p + 4u), x2 = lean_lw_p(p + 8u), x3 = lean_lw_p(p + 12u);
+    V(Ix(R, 4, 0)) = F(x0); V(Ix(R, 4, 1)) = F(x1); V(Ix(R, 4, 2)) = F(x2); V(Ix(R, 4, 3)) = F(x3);
+}
+template <uint32_t W> static LEAN_INLINE void svq_p(uint8_t* p) {
+    constexpr uint32_t R = VectorOfMem(W);
+#if LEAN_HAVE_NEON
+    if constexpr (Contig4(R)) {
+        vst1q_u8(p, vreinterpretq_u8_f32(vld1q_f32(&V(Ix(R, 4, 0)))));
+        return;
+    }
+#endif
+    const uint32_t x0 = B(V(Ix(R, 4, 0))), x1 = B(V(Ix(R, 4, 1))), x2 = B(V(Ix(R, 4, 2))), x3 = B(V(Ix(R, 4, 3)));
+    lean_sw_p(p, x0); lean_sw_p(p + 4u, x1); lean_sw_p(p + 8u, x2); lean_sw_p(p + 12u, x3);
+}
 
 // mtv / mfv: the scalar register number may name a control register (128..143)
 template <uint32_t W> static LEAN_INLINE void mtv(uint32_t v) {
@@ -186,7 +221,7 @@ template <uint32_t Op> static LEAN_INLINE float VecOp(float a, float b) {
     else if constexpr (Op == 2u) return a * b;
     else return a / b;
 }
-template <uint32_t W, uint32_t S, uint32_t T, uint32_t D> static LEAN_INLINE void vvec3() {
+template <uint32_t W, uint32_t S, uint32_t T, uint32_t D, bool DoEat = true> static LEAN_INLINE void vvec3() {
     constexpr uint32_t L = Len(W), vd = Vd(W), vs = Vs(W), vt = Vt(W);
     constexpr uint32_t op = (W >> 26u) == 0x19u ? 2u : ((W >> 23u) & 7u);
     constexpr uint32_t o = op <= 2u ? op : 3u;
@@ -205,12 +240,12 @@ template <uint32_t W, uint32_t S, uint32_t T, uint32_t D> static LEAN_INLINE voi
     if constexpr (L >= 3) r[2] = VecOp<o>(s[2], t[2]);
     if constexpr (L >= 4) r[3] = VecOp<o>(s[3], t[3]);
     Wr<vd, L, D>(r);
-    Eat<S, T, D>();
+    if constexpr (DoEat) Eat<S, T, D>();
 }
 
 // ---------------------------------------------------------------------------------------------------- vdot
 // result = (((0 + s0 t0) + s1 t1) + s2 t2) + s3 t3 over a four-lane view (lanes >= L start as 0 before the prefixes)
-template <uint32_t W, uint32_t S, uint32_t T, uint32_t D> static LEAN_INLINE void vdot() {
+template <uint32_t W, uint32_t S, uint32_t T, uint32_t D, bool DoEat = true> static LEAN_INLINE void vdot() {
     constexpr uint32_t L = Len(W), vd = Vd(W), vs = Vs(W), vt = Vt(W);
     float r = 0.0f;
     if constexpr (S == kS0 && T == kT0) {
@@ -237,18 +272,18 @@ template <uint32_t W, uint32_t S, uint32_t T, uint32_t D> static LEAN_INLINE voi
     }
     const float res[4] = {r, 0.0f, 0.0f, 0.0f};
     Wr<vd, 1, D>(res);
-    Eat<S, T, D>();
+    if constexpr (DoEat) Eat<S, T, D>();
 }
 
 // ---------------------------------------------------------------------------------------------------- vscl
-template <uint32_t W, uint32_t S, uint32_t T, uint32_t D> static LEAN_INLINE void vscl() {
+template <uint32_t W, uint32_t S, uint32_t T, uint32_t D, bool DoEat = true> static LEAN_INLINE void vscl() {
     constexpr uint32_t L = Len(W), vd = Vd(W), vs = Vs(W), vt = Vt(W);
     constexpr uint32_t Tm = T & ~0xFFu;                 // every output lane selects lane 0 of the scalar
 #if LEAN_HAVE_NEON
     if constexpr (L == 4u && S == kS0 && Tm == 0u && D == kD0 && Contig4(vs) && Contig4(vd)) {
         const float k = V(Ix(vt, 1, 0));
         vst1q_f32(&V(Ix(vd, 4, 0)), vmulq_n_f32(vld1q_f32(&V(Ix(vs, 4, 0))), k));
-        Eat<S, T, D>();                                  // T may carry a pending prefix whose swizzle selects lane 0 anyway
+        if constexpr (DoEat) Eat<S, T, D>();             // T may carry a pending prefix whose swizzle selects lane 0 anyway
         return;
     }
 #endif
@@ -261,30 +296,47 @@ template <uint32_t W, uint32_t S, uint32_t T, uint32_t D> static LEAN_INLINE voi
     if constexpr (L >= 3) r[2] = s[2] * t[2];
     if constexpr (L >= 4) r[3] = s[3] * t[3];
     Wr<vd, L, D>(r);
-    Eat<S, T, D>();
+    if constexpr (DoEat) Eat<S, T, D>();
 }
 
 // ---------------------------------------------------------------------------------------------------- vfad / vavg
-template <uint32_t W, uint32_t S, uint32_t T, uint32_t D> static LEAN_INLINE void vhoriz() {
+template <uint32_t W, uint32_t S, uint32_t T, uint32_t D, bool DoEat = true> static LEAN_INLINE void vhoriz() {
     constexpr uint32_t L = Len(W), vd = Vd(W), vs = Vs(W);
     constexpr bool avg = ((W >> 16u) & 31u) == 7u;
-    constexpr uint32_t avg_prefix[4] = {0x0000F000u, 0x0000F0FFu, 0x0000FF55u, 0x0000FFAAu};
-    constexpr uint32_t Tm = !avg ? ((T & ~0x000000FFu) | 0x0000F055u) : ((T & ~0x00000FFFu) | avg_prefix[L - 1u]);
-    float s[4] = {0.0f, 0.0f, 0.0f, 0.0f}, w[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    Rd<vs, L>(s); Spfx<S, 4>(s);
-    Spfx<Tm, 4>(w);
     float r = 0.0f;
-    r += s[0] * w[0]; r += s[1] * w[1]; r += s[2] * w[2]; r += s[3] * w[3];
+    if constexpr (!avg && S == kS0 && T == kT0) {
+        float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        Rd<vs, L>(s);
+        r += s[0];
+        if constexpr (L >= 2) r += s[1];
+        if constexpr (L >= 3) r += s[2];
+        if constexpr (L >= 4) r += s[3];
+    } else {
+        constexpr uint32_t avg_prefix[4] = {0x0000F000u, 0x0000F0FFu, 0x0000FF55u, 0x0000FFAAu};
+        constexpr uint32_t Tm = !avg ? ((T & ~0x000000FFu) | 0x0000F055u) : ((T & ~0x00000FFFu) | avg_prefix[L - 1u]);
+        float s[4] = {0.0f, 0.0f, 0.0f, 0.0f}, w[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        Rd<vs, L>(s); Spfx<S, 4>(s);
+        Spfx<Tm, 4>(w);
+        r += s[0] * w[0]; r += s[1] * w[1]; r += s[2] * w[2]; r += s[3] * w[3];
+    }
     const float res[4] = {r, 0.0f, 0.0f, 0.0f};
     Wr<vd, 1, D>(res);
-    Eat<S, T, D>();
+    if constexpr (DoEat) Eat<S, T, D>();
 }
 
 // ---------------------------------------------------------------------------------------------------- vscmp / vsge / vslt
-template <uint32_t W, uint32_t S, uint32_t T, uint32_t D> static LEAN_INLINE void vcmp3() {
+template <uint32_t W, uint32_t S, uint32_t T, uint32_t D, bool DoEat = true> static LEAN_INLINE void vcmp3() {
     constexpr uint32_t L = Len(W), vd = Vd(W), vs = Vs(W), vt = Vt(W);
     constexpr uint32_t op = (W >> 23u) & 7u;            // 5 vscmp, 6 vsge, 7 vslt
     static_assert(op >= 5u && op <= 7u, "vcmp3 needs vscmp / vsge / vslt");
+#if LEAN_HAVE_NEON
+    if constexpr (L == 4u && S == kS0 && T == kT0 && D == kD0 && (op == 6u || op == 7u) && Contig4(vs) && Contig4(vt) && Contig4(vd)) {
+        const float32x4_t a = vld1q_f32(&V(Ix(vs, 4, 0))), b = vld1q_f32(&V(Ix(vt, 4, 0)));
+        const uint32x4_t mask = op == 6u ? vcgeq_f32(a, b) : vcltq_f32(a, b);
+        vst1q_f32(&V(Ix(vd, 4, 0)), vreinterpretq_f32_u32(vandq_u32(mask, vdupq_n_u32(0x3F800000u))));
+        return;
+    }
+#endif
     float s[4] = {0.0f, 0.0f, 0.0f, 0.0f}, t[4] = {0.0f, 0.0f, 0.0f, 0.0f}, r[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     Rd<vs, L>(s); Rd<vt, L>(t);
     Spfx<S, L>(s); Spfx<T, L>(t);
@@ -315,13 +367,21 @@ template <uint32_t W, uint32_t S, uint32_t T, uint32_t D> static LEAN_INLINE voi
     if constexpr (L >= 3) lane(std::integral_constant<uint32_t, 2>{});
     if constexpr (L >= 4) lane(std::integral_constant<uint32_t, 3>{});
     Wr<vd, L, D>(r);
-    Eat<S, T, D>();
+    if constexpr (DoEat) Eat<S, T, D>();
 }
 
 // ---------------------------------------------------------------------------------------------------- unary group (vmov, vabs, vneg, vsat, vrcp, vrsq, ...)
-template <uint32_t W, uint32_t S, uint32_t T, uint32_t D> static LEAN_INLINE void vunary() {
+template <uint32_t W, uint32_t S, uint32_t T, uint32_t D, bool DoEat = true> static LEAN_INLINE void vunary() {
     constexpr uint32_t L = Len(W), vd = Vd(W), vs = Vs(W);
     constexpr uint32_t op = (W >> 16u) & 31u;
+#if LEAN_HAVE_NEON
+    if constexpr (L == 4u && S == kS0 && D == kD0 && op <= 2u && Contig4(vs) && Contig4(vd)) {
+        const float32x4_t a = vld1q_f32(&V(Ix(vs, 4, 0)));
+        vst1q_f32(&V(Ix(vd, 4, 0)), op == 0u ? a : (op == 1u ? vabsq_f32(a) : vnegq_f32(a)));
+        if constexpr (DoEat) Eat<S, T, D>();
+        return;
+    }
+#endif
     float s[4] = {0.0f, 0.0f, 0.0f, 0.0f}, r[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     Rd<vs, L>(s); Spfx<S, L>(s);
     r[0] = lean_vf::unary_value(op, s[0]);
@@ -329,31 +389,38 @@ template <uint32_t W, uint32_t S, uint32_t T, uint32_t D> static LEAN_INLINE voi
     if constexpr (L >= 3) r[2] = lean_vf::unary_value(op, s[2]);
     if constexpr (L >= 4) r[3] = lean_vf::unary_value(op, s[3]);
     Wr<vd, L, D>(r);
-    Eat<S, T, D>();
+    if constexpr (DoEat) Eat<S, T, D>();
 }
 
 // vidt, vzero, vone
-template <uint32_t W, uint32_t S, uint32_t T, uint32_t D> static LEAN_INLINE void vidt() {
+template <uint32_t W, uint32_t S, uint32_t T, uint32_t D, bool DoEat = true> static LEAN_INLINE void vidt() {
     constexpr uint32_t L = Len(W), vd = Vd(W);
     float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     v[vd & (L >= 3u ? 3u : 1u)] = 1.0f;
     Wr<vd, L, D>(v);
-    Eat<S, T, D>();
+    if constexpr (DoEat) Eat<S, T, D>();
 }
-template <uint32_t W, uint32_t S, uint32_t T, uint32_t D> static LEAN_INLINE void vinit() {
+template <uint32_t W, uint32_t S, uint32_t T, uint32_t D, bool DoEat = true> static LEAN_INLINE void vinit() {
     constexpr uint32_t L = Len(W), vd = Vd(W);
     constexpr float fill = ((W >> 16u) & 31u) == 7u ? 1.0f : 0.0f;
+#if LEAN_HAVE_NEON
+    if constexpr (L == 4u && D == kD0 && Contig4(vd)) {
+        vst1q_f32(&V(Ix(vd, 4, 0)), vdupq_n_f32(fill));
+        if constexpr (DoEat) Eat<S, T, D>();
+        return;
+    }
+#endif
     const float v[4] = {fill, fill, fill, fill};
     Wr<vd, L, D>(v);
-    Eat<S, T, D>();
+    if constexpr (DoEat) Eat<S, T, D>();
 }
 
 // viim.s
-template <uint32_t W, uint32_t S, uint32_t T, uint32_t D> static LEAN_INLINE void viim() {
+template <uint32_t W, uint32_t S, uint32_t T, uint32_t D, bool DoEat = true> static LEAN_INLINE void viim() {
     constexpr uint32_t vd = (W >> 16u) & 0x7Fu;
     const float v[4] = {static_cast<float>(static_cast<int16_t>(W & 0xFFFFu)), 0.0f, 0.0f, 0.0f};
     Wr<vd, 1, D>(v);
-    Eat<S, T, D>();
+    if constexpr (DoEat) Eat<S, T, D>();
 }
 
 // ---------------------------------------------------------------------------------------------------- float <-> integer
@@ -385,7 +452,7 @@ template <uint32_t Mode> static LEAN_INLINE uint32_t F2iLane(float x, float scal
     if (scaled <= -2147483648.0) return 0x80000000u;
     return static_cast<uint32_t>(F2iRound<Mode>(scaled));
 }
-template <uint32_t W, uint32_t S, uint32_t T, uint32_t D> static LEAN_INLINE void vf2i() {
+template <uint32_t W, uint32_t S, uint32_t T, uint32_t D, bool DoEat = true> static LEAN_INLINE void vf2i() {
     constexpr uint32_t L = Len(W), vd = Vd(W), vs = Vs(W);
     constexpr uint32_t sexp = (W >> 16u) & 31u, mode = (W >> 21u) & 31u;
     constexpr uint32_t m = mode == 16u ? 16u : mode == 17u ? 17u : mode == 18u ? 18u : 19u;
@@ -402,9 +469,9 @@ template <uint32_t W, uint32_t S, uint32_t T, uint32_t D> static LEAN_INLINE voi
     if constexpr (L >= 2 && ((D >> 9u) & 1u) == 0u) V(Ix(vd, L, 1)) = F(r[1]);
     if constexpr (L >= 3 && ((D >> 10u) & 1u) == 0u) V(Ix(vd, L, 2)) = F(r[2]);
     if constexpr (L >= 4 && ((D >> 11u) & 1u) == 0u) V(Ix(vd, L, 3)) = F(r[3]);
-    Eat<S, T, D>();
+    if constexpr (DoEat) Eat<S, T, D>();
 }
-template <uint32_t W, uint32_t S, uint32_t T, uint32_t D> static LEAN_INLINE void vi2f() {
+template <uint32_t W, uint32_t S, uint32_t T, uint32_t D, bool DoEat = true> static LEAN_INLINE void vi2f() {
     constexpr uint32_t L = Len(W), vd = Vd(W), vs = Vs(W);
     constexpr uint32_t sh = (W >> 16u) & 31u;
     constexpr float scale = 1.0f / static_cast<float>(1u << sh);     // 2^-sh: exact
@@ -415,10 +482,10 @@ template <uint32_t W, uint32_t S, uint32_t T, uint32_t D> static LEAN_INLINE voi
     if constexpr (L >= 3) r[2] = static_cast<float>(static_cast<int32_t>(B(s[2]))) * scale;
     if constexpr (L >= 4) r[3] = static_cast<float>(static_cast<int32_t>(B(s[3]))) * scale;
     Wr<vd, L, D>(r);
-    Eat<S, T, D>();
+    if constexpr (DoEat) Eat<S, T, D>();
 }
 // vi2uc (Vi2x with sub-op 28): four signed integers -> one word of four bytes
-template <uint32_t W, uint32_t S, uint32_t T, uint32_t D> static LEAN_INLINE void vi2uc() {
+template <uint32_t W, uint32_t S, uint32_t T, uint32_t D, bool DoEat = true> static LEAN_INLINE void vi2uc() {
     constexpr uint32_t L = Len(W), vd = Vd(W), vs = Vs(W);
     float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     Rd<vs, L>(s); Spfx<S, L>(s);
@@ -434,10 +501,10 @@ template <uint32_t W, uint32_t S, uint32_t T, uint32_t D> static LEAN_INLINE voi
     if constexpr (L >= 4) lane(3);
     const float res[4] = {F(packed), 0.0f, 0.0f, 0.0f};
     Wr<vd, 1, D>(res);
-    Eat<S, T, D>();
+    if constexpr (DoEat) Eat<S, T, D>();
 }
 // vi2c (Extra): the top byte of each integer
-template <uint32_t W, uint32_t S, uint32_t T, uint32_t D> static LEAN_INLINE void vi2c() {
+template <uint32_t W, uint32_t S, uint32_t T, uint32_t D, bool DoEat = true> static LEAN_INLINE void vi2c() {
     constexpr uint32_t L = Len(W), vd = Vd(W), vs = Vs(W);
     float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     Rd<vs, L>(s); Spfx<S, L>(s);
@@ -447,28 +514,67 @@ template <uint32_t W, uint32_t S, uint32_t T, uint32_t D> static LEAN_INLINE voi
     if constexpr (L >= 4) packed |= (B(s[3]) >> 24u) << 24u;
     const float res[4] = {F(packed), 0.0f, 0.0f, 0.0f};
     Wr<vd, 1, D>(res);
-    Eat<S, T, D>();
+    if constexpr (DoEat) Eat<S, T, D>();
 }
 
 // ---------------------------------------------------------------------------------------------------- matrices
-template <uint32_t W, uint32_t S, uint32_t T, uint32_t D> static LEAN_INLINE void vmmul() {
+template <uint32_t W, uint32_t S, uint32_t T, uint32_t D, bool DoEat = true> static LEAN_INLINE void vmmul() {
     constexpr uint32_t side = Len(W), vd = Vd(W), vs = Vs(W), vt = Vt(W);
 #if LEAN_HAVE_NEON
-    if constexpr (side == 4u && ContigM4(vs) && ContigM4(vt) && ContigM4(vd)) {
-        // result column a = sum over c (in order, starting from +0) of source column-vector c * target[a][c]
-        const float32x4x4_t sm = vld4q_f32(&V(MIx(vs, 4, 0, 0)));
+    if constexpr (side == 4u && (ContigM4(vs) || ContigM4T(vs)) && (ContigM4(vt) || ContigM4T(vt)) &&
+                  (ContigM4(vd) || ContigM4T(vd))) {
         const float32x4_t zero = vdupq_n_f32(0.0f);
         float32x4_t out[4];
-        for (uint32_t a = 0; a < 4; ++a) {
-            const float32x4_t tq = vld1q_f32(&V(MIx(vt, 4, a, 0)));
-            float32x4_t acc = vaddq_f32(zero, vmulq_n_f32(sm.val[0], vgetq_lane_f32(tq, 0)));
-            acc = vaddq_f32(acc, vmulq_n_f32(sm.val[1], vgetq_lane_f32(tq, 1)));
-            acc = vaddq_f32(acc, vmulq_n_f32(sm.val[2], vgetq_lane_f32(tq, 2)));
-            acc = vaddq_f32(acc, vmulq_n_f32(sm.val[3], vgetq_lane_f32(tq, 3)));
-            out[a] = acc;
+        if constexpr (ContigM4(vd)) {
+            // result column a = sum over c (in order, starting from +0) of source column-vector c * target[a][c]
+            float32x4_t sv[4];
+            if constexpr (ContigM4T(vs)) {
+                for (uint32_t c = 0; c < 4; ++c) sv[c] = vld1q_f32(&V(MIx(vs, 4, 0, c)));
+            } else {
+                const float32x4x4_t sm = vld4q_f32(&V(MIx(vs, 4, 0, 0)));
+                for (uint32_t c = 0; c < 4; ++c) sv[c] = sm.val[c];
+            }
+            float32x4_t tv[4];
+            if constexpr (ContigM4(vt)) {
+                for (uint32_t a = 0; a < 4; ++a) tv[a] = vld1q_f32(&V(MIx(vt, 4, a, 0)));
+            } else {
+                const float32x4x4_t tm = vld4q_f32(&V(MIx(vt, 4, 0, 0)));
+                for (uint32_t a = 0; a < 4; ++a) tv[a] = tm.val[a];
+            }
+            for (uint32_t a = 0; a < 4; ++a) {
+                float32x4_t acc = vaddq_f32(zero, vmulq_n_f32(sv[0], vgetq_lane_f32(tv[a], 0)));
+                acc = vaddq_f32(acc, vmulq_n_f32(sv[1], vgetq_lane_f32(tv[a], 1)));
+                acc = vaddq_f32(acc, vmulq_n_f32(sv[2], vgetq_lane_f32(tv[a], 2)));
+                acc = vaddq_f32(acc, vmulq_n_f32(sv[3], vgetq_lane_f32(tv[a], 3)));
+                out[a] = acc;
+            }
+            for (uint32_t a = 0; a < 4; ++a) vst1q_f32(&V(MIx(vd, 4, a, 0)), out[a]);
+        } else {
+            // ContigM4T(vd): result row b (contiguous across a=0..3 at MIx(vd,4,0,b)) = sum_c T_c * s[b][c]
+            float32x4_t tv[4];
+            if constexpr (ContigM4T(vt)) {
+                for (uint32_t c = 0; c < 4; ++c) tv[c] = vld1q_f32(&V(MIx(vt, 4, 0, c)));
+            } else {
+                const float32x4x4_t tm = vld4q_f32(&V(MIx(vt, 4, 0, 0)));
+                for (uint32_t c = 0; c < 4; ++c) tv[c] = tm.val[c];
+            }
+            float32x4_t sv[4];
+            if constexpr (ContigM4(vs)) {
+                for (uint32_t b = 0; b < 4; ++b) sv[b] = vld1q_f32(&V(MIx(vs, 4, b, 0)));
+            } else {
+                const float32x4x4_t sm = vld4q_f32(&V(MIx(vs, 4, 0, 0)));
+                for (uint32_t b = 0; b < 4; ++b) sv[b] = sm.val[b];
+            }
+            for (uint32_t b = 0; b < 4; ++b) {
+                float32x4_t acc = vaddq_f32(zero, vmulq_n_f32(tv[0], vgetq_lane_f32(sv[b], 0)));
+                acc = vaddq_f32(acc, vmulq_n_f32(tv[1], vgetq_lane_f32(sv[b], 1)));
+                acc = vaddq_f32(acc, vmulq_n_f32(tv[2], vgetq_lane_f32(sv[b], 2)));
+                acc = vaddq_f32(acc, vmulq_n_f32(tv[3], vgetq_lane_f32(sv[b], 3)));
+                out[b] = acc;
+            }
+            for (uint32_t b = 0; b < 4; ++b) vst1q_f32(&V(MIx(vd, 4, 0, b)), out[b]);
         }
-        for (uint32_t a = 0; a < 4; ++a) vst1q_f32(&V(MIx(vd, 4, a, 0)), out[a]);
-        Eat<S, T, D>();
+        if constexpr (DoEat) Eat<S, T, D>();
         return;
     }
 #endif
@@ -483,11 +589,51 @@ template <uint32_t W, uint32_t S, uint32_t T, uint32_t D> static LEAN_INLINE voi
         }
     for (uint32_t j = 0; j < side; ++j)
         for (uint32_t i = 0; i < side; ++i) V(MIx(vd, side, j, i)) = r[j * 4u + i];
-    Eat<S, T, D>();
+    if constexpr (DoEat) Eat<S, T, D>();
 }
 
-template <uint32_t W, uint32_t S, uint32_t T, uint32_t D> static LEAN_INLINE void vtfm() {
+template <uint32_t W, uint32_t S, uint32_t T, uint32_t D, bool DoEat = true> static LEAN_INLINE void vtfm() {
     constexpr uint32_t side = ((W >> 23u) & 3u) + 1u, input_length = Len(W), vd = Vd(W), vs = Vs(W), vt = Vt(W);
+    if constexpr (S == kS0 && T == kT0 && D == kD0) {
+#if LEAN_HAVE_NEON
+        if constexpr (side == 4u && (ContigM4(vs) || ContigM4T(vs)) && Contig4(vd)) {
+            const float t0 = input_length >= 1u ? V(Ix(vt, 4, 0)) : 0.0f;
+            const float t1 = input_length >= 2u ? V(Ix(vt, 4, 1)) : 0.0f;
+            const float t2 = input_length >= 3u ? V(Ix(vt, 4, 2)) : 0.0f;
+            const float t3 = input_length >= 4u ? V(Ix(vt, 4, 3)) : 1.0f;
+            float32x4_t col[4];
+            if constexpr (ContigM4T(vs)) {
+                for (uint32_t c = 0; c < 4; ++c) col[c] = vld1q_f32(&V(MIx(vs, 4, 0, c)));
+            } else {
+                const float32x4x4_t cm = vld4q_f32(&V(MIx(vs, 4, 0, 0)));
+                for (uint32_t c = 0; c < 4; ++c) col[c] = cm.val[c];
+            }
+            float32x4_t acc = vaddq_f32(vdupq_n_f32(0.0f), vmulq_n_f32(col[0], t0));
+            acc = vaddq_f32(acc, vmulq_n_f32(col[1], t1));
+            acc = vaddq_f32(acc, vmulq_n_f32(col[2], t2));
+            acc = vaddq_f32(acc, vmulq_n_f32(col[3], t3));
+            vst1q_f32(&V(Ix(vd, 4, 0)), acc);
+            return;
+        }
+#endif
+        if constexpr (side == 3u) {
+            const float t0 = input_length >= 1u ? V(Ix(vt, 3, 0)) : 0.0f;
+            const float t1 = input_length >= 2u ? V(Ix(vt, 3, 1)) : 0.0f;
+            const float t2 = input_length >= 3u ? V(Ix(vt, 3, 2)) : 1.0f;
+            float r0 = 0.0f; r0 += V(MIx(vs, 3, 0, 0)) * t0; r0 += V(MIx(vs, 3, 0, 1)) * t1; r0 += V(MIx(vs, 3, 0, 2)) * t2;
+            float r1 = 0.0f; r1 += V(MIx(vs, 3, 1, 0)) * t0; r1 += V(MIx(vs, 3, 1, 1)) * t1; r1 += V(MIx(vs, 3, 1, 2)) * t2;
+            float r2 = 0.0f; r2 += V(MIx(vs, 3, 2, 0)) * t0; r2 += V(MIx(vs, 3, 2, 1)) * t1; r2 += V(MIx(vs, 3, 2, 2)) * t2;
+            V(Ix(vd, 3, 0)) = r0; V(Ix(vd, 3, 1)) = r1; V(Ix(vd, 3, 2)) = r2;
+            return;
+        } else if constexpr (side == 2u) {
+            const float t0 = input_length >= 1u ? V(Ix(vt, 2, 0)) : 0.0f;
+            const float t1 = input_length >= 2u ? V(Ix(vt, 2, 1)) : 1.0f;
+            float r0 = 0.0f; r0 += V(MIx(vs, 2, 0, 0)) * t0; r0 += V(MIx(vs, 2, 0, 1)) * t1;
+            float r1 = 0.0f; r1 += V(MIx(vs, 2, 1, 0)) * t0; r1 += V(MIx(vs, 2, 1, 1)) * t1;
+            V(Ix(vd, 2, 0)) = r0; V(Ix(vd, 2, 1)) = r1;
+            return;
+        }
+    }
     float matrix[16] = {}, target_raw[4] = {0.0f, 0.0f, 0.0f, 0.0f}, target[4] = {0.0f, 0.0f, 0.0f, 0.0f}, result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (uint32_t j = 0; j < side; ++j)
         for (uint32_t i = 0; i < side; ++i) matrix[j * 4u + i] = V(MIx(vs, side, j, i));
@@ -506,11 +652,35 @@ template <uint32_t W, uint32_t S, uint32_t T, uint32_t D> static LEAN_INLINE voi
     constexpr uint32_t last_lane = side - 1u;
     constexpr uint32_t Dm = ((D & (1u << 8u)) << last_lane) | ((D & 3u) << (last_lane * 2u));
     Wr<vd, side, Dm>(result);
-    Eat<S, T, D>();
+    if constexpr (DoEat) Eat<S, T, D>();
 }
 
-template <uint32_t W, uint32_t S, uint32_t T, uint32_t D> static LEAN_INLINE void vmscl() {
+template <uint32_t W, uint32_t S, uint32_t T, uint32_t D, bool DoEat = true> static LEAN_INLINE void vmscl() {
     constexpr uint32_t side = Len(W), vd = Vd(W), vs = Vs(W), vt = Vt(W);
+    if constexpr (S == kS0 && (T & ~0xFFu) == 0u && D == kD0) {
+#if LEAN_HAVE_NEON
+        if constexpr (side == 4u && ((ContigM4(vs) && ContigM4(vd)) || (ContigM4T(vs) && ContigM4T(vd)))) {
+            const float k = V(Ix(vt, 1, 0));
+            const uint32_t sb = MIx(vs, 4, 0, 0), db = MIx(vd, 4, 0, 0);
+            const float32x4_t q0 = vld1q_f32(&V(sb + 0u)), q1 = vld1q_f32(&V(sb + 4u));
+            const float32x4_t q2 = vld1q_f32(&V(sb + 8u)), q3 = vld1q_f32(&V(sb + 12u));
+            vst1q_f32(&V(db + 0u), vmulq_n_f32(q0, k));
+            vst1q_f32(&V(db + 4u), vmulq_n_f32(q1, k));
+            vst1q_f32(&V(db + 8u), vmulq_n_f32(q2, k));
+            vst1q_f32(&V(db + 12u), vmulq_n_f32(q3, k));
+            if constexpr (DoEat) Eat<S, T, D>();
+            return;
+        }
+#endif
+        const float k = V(Ix(vt, 1, 0));
+        float r[16];
+        for (uint32_t j = 0; j < side; ++j)
+            for (uint32_t i = 0; i < side; ++i) r[j * 4u + i] = V(MIx(vs, side, j, i)) * k;
+        for (uint32_t j = 0; j < side; ++j)
+            for (uint32_t i = 0; i < side; ++i) V(MIx(vd, side, j, i)) = r[j * 4u + i];
+        if constexpr (DoEat) Eat<S, T, D>();
+        return;
+    }
     float source[16] = {}, target[4] = {0.0f, 0.0f, 0.0f, 0.0f}, result[16] = {}, previous[16] = {};
     for (uint32_t j = 0; j < side; ++j)
         for (uint32_t i = 0; i < side; ++i) { source[j * 4u + i] = V(MIx(vs, side, j, i)); previous[j * 4u + i] = V(MIx(vd, side, j, i)); }
@@ -537,7 +707,7 @@ template <uint32_t W, uint32_t S, uint32_t T, uint32_t D> static LEAN_INLINE voi
     }
     for (uint32_t j = 0; j < side; ++j)
         for (uint32_t i = 0; i < side; ++i) V(MIx(vd, side, j, i)) = result[j * 4u + i];
-    Eat<S, T, D>();
+    if constexpr (DoEat) Eat<S, T, D>();
 }
 
 } // namespace lean_vk

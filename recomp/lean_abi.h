@@ -79,6 +79,7 @@ struct lean_r3 { uint64_t a; uint32_t b; };
 // compiler merge them into ldrd/ldm); float accesses assume word alignment (vldr/vstr), as the PSP faults otherwise.
 #define LEAN_MASK 0x05FFFFFFu
 typedef uint32_t __attribute__((may_alias, aligned(1))) lean_u32u;
+typedef uint32_t __attribute__((may_alias, aligned(4))) lean_u32a;
 typedef uint16_t __attribute__((may_alias, aligned(1))) lean_u16u;
 typedef int16_t __attribute__((may_alias, aligned(1))) lean_s16u;
 typedef int8_t __attribute__((may_alias)) lean_s8a;
@@ -102,12 +103,14 @@ static LEAN_INLINE void lean_swc1(uint32_t a, float v) { *(lean_f32a*)lean_h(a) 
 
 // by host pointer (stack-relative accesses: the mask was applied once to sp)
 static LEAN_INLINE uint32_t lean_lw_p(const uint8_t* p) { return *(const lean_u32u*)p; }
+static LEAN_INLINE uint32_t lean_lw_a4(const uint8_t* p) { return *(const lean_u32a*)p; }
 static LEAN_INLINE uint32_t lean_lhu_p(const uint8_t* p) { return *(const lean_u16u*)p; }
 static LEAN_INLINE uint32_t lean_lh_p(const uint8_t* p) { return (uint32_t)(int32_t)*(const lean_s16u*)p; }
 static LEAN_INLINE uint32_t lean_lbu_p(const uint8_t* p) { return *(const lean_u8a*)p; }
 static LEAN_INLINE uint32_t lean_lb_p(const uint8_t* p) { return (uint32_t)(int32_t)*(const lean_s8a*)p; }
 static LEAN_INLINE float lean_lwc1_p(const uint8_t* p) { return *(const lean_f32a*)p; }
 static LEAN_INLINE void lean_sw_p(uint8_t* p, uint32_t v) { *(lean_u32u*)p = v; }
+static LEAN_INLINE void lean_sw_a4(uint8_t* p, uint32_t v) { *(lean_u32a*)p = v; }
 static LEAN_INLINE void lean_sh_p(uint8_t* p, uint32_t v) { *(lean_u16u*)p = (uint16_t)v; }
 static LEAN_INLINE void lean_sb_p(uint8_t* p, uint32_t v) { *(lean_u8a*)p = (uint8_t)v; }
 static LEAN_INLINE void lean_swc1_p(uint8_t* p, float v) { *(lean_f32a*)p = v; }
@@ -142,13 +145,27 @@ static LEAN_INLINE uint32_t lean_rotr(uint32_t x, uint32_t n) { n &= 31u; return
 static LEAN_INLINE uint32_t lean_clz(uint32_t x) { return x ? (uint32_t)__builtin_clz(x) : 32u; }
 static LEAN_INLINE uint32_t lean_clo(uint32_t x) { return lean_clz(~x); }
 static LEAN_INLINE uint32_t lean_bitrev(uint32_t v) {
+#if defined(__arm__) && (__ARM_ARCH >= 7 || defined(__ARM_ARCH_6T2__))
+    uint32_t r;
+    asm("rbit %0, %1" : "=r"(r) : "r"(v));
+    return r;
+#else
     v = ((v >> 1) & 0x55555555u) | ((v & 0x55555555u) << 1);
     v = ((v >> 2) & 0x33333333u) | ((v & 0x33333333u) << 2);
     v = ((v >> 4) & 0x0F0F0F0Fu) | ((v & 0x0F0F0F0Fu) << 4);
     v = ((v >> 8) & 0x00FF00FFu) | ((v & 0x00FF00FFu) << 8);
     return (v >> 16) | (v << 16);
+#endif
 }
-static LEAN_INLINE uint32_t lean_wsbh(uint32_t v) { return ((v & 0x00FF00FFu) << 8) | ((v & 0xFF00FF00u) >> 8); }
+static LEAN_INLINE uint32_t lean_wsbh(uint32_t v) {
+#if defined(__arm__) && (__ARM_ARCH >= 6)
+    uint32_t r;
+    asm("rev16 %0, %1" : "=r"(r) : "r"(v));
+    return r;
+#else
+    return ((v & 0x00FF00FFu) << 8) | ((v & 0xFF00FF00u) >> 8);
+#endif
+}
 static LEAN_INLINE uint32_t lean_wsbw(uint32_t v) { return __builtin_bswap32(v); }
 static LEAN_INLINE uint32_t lean_seb(uint32_t v) { return (uint32_t)(int32_t)(int8_t)(uint8_t)v; }
 static LEAN_INLINE uint32_t lean_seh(uint32_t v) { return (uint32_t)(int32_t)(int16_t)(uint16_t)v; }
@@ -216,10 +233,14 @@ static LEAN_INLINE uint32_t lean_sub_trap(uint32_t a, uint32_t b, uint32_t pc) {
 }
 
 // ------------------------------------------------------------------------------------------------ FPU
-// mul.s: the interpreter produces a quiet NaN for inf * 0
+// mul.s: the interpreter produces a quiet NaN (0x7FC00000) for inf * 0; ARM VFPv3/ASIMD does that directly in hardware.
 static LEAN_INLINE float lean_mul_s(float a, float b) {
+#if defined(__arm__) || defined(__aarch64__)
+    return a * b;
+#else
     if ((__builtin_isinf(a) && b == 0.0f) || (__builtin_isinf(b) && a == 0.0f)) return lean_u2f(0x7FC00000u);
     return a * b;
+#endif
 }
 static LEAN_INLINE float lean_abs_s(float a) { return lean_u2f(lean_f2u(a) & 0x7FFFFFFFu); }
 static LEAN_INLINE float lean_neg_s(float a) { return lean_u2f(lean_f2u(a) ^ 0x80000000u); }
@@ -260,10 +281,19 @@ static LEAN_INLINE double lean_round_even(double v) {
     return (integral & 1) == 0 ? lower : lower + 1.0;
 }
 static LEAN_INLINE uint32_t lean_trunc_w(float v) {
+#if defined(__arm__) && defined(__VFP_FP__) && !defined(__SOFTFP__)
+    // ARMv7 VFP vcvt.s32.f32 truncates toward zero and saturates ±inf/overflow to 0x7FFFFFFF/0x80000000;
+    // only NaN differs (VFP produces 0, Allegrex TRUNC.W.S produces 0x7FFFFFFF).
+    if (LEAN_UNLIKELY(v != v)) return 0x7FFFFFFFu;
+    float tmp;
+    asm("vcvt.s32.f32 %0, %1" : "=t"(tmp) : "t"(v));
+    return lean_f2u(tmp);
+#else
     if (!__builtin_isfinite(v)) return lean_nonfinite_word(v);
     if (v >= 2147483648.0f) return 0x7FFFFFFFu;
     if (v <= -2147483648.0f) return 0x80000000u;
     return (uint32_t)(int32_t)v;
+#endif
 }
 static LEAN_INLINE uint32_t lean_round_w(float v) {
     if (!__builtin_isfinite(v)) return lean_nonfinite_word(v);
@@ -300,7 +330,15 @@ static LEAN_INLINE uint32_t lean_ctc1(uint32_t v) { g_cpu.fcr31 = v & 0x0181FFFF
 // environment variable LEAN_NO_HOOKS="memcpy,memset,strcmp" or "all").
 extern "C" uint32_t g_lean_hook_off;
 extern "C" void lean_init_hooks_from_env(void);
-enum : uint32_t { LEAN_HOOK_MEMCPY = 1u, LEAN_HOOK_MEMSET = 2u, LEAN_HOOK_STRCMP = 4u };
+enum : uint32_t {
+    LEAN_HOOK_MEMCPY = 1u,
+    LEAN_HOOK_MEMSET = 2u,
+    LEAN_HOOK_STRCMP = 4u,
+    LEAN_HOOK_STRLEN = 8u,
+    LEAN_HOOK_STRCPY = 16u,
+    LEAN_HOOK_MEMZERO_CHECK = 32u,
+    LEAN_HOOK_HIGHBIT9 = 64u
+};
 
 // ranges are handled natively only when they stay inside one 16 MiB window (no mask wrap, no 32-bit overflow)
 static LEAN_INLINE bool lean_range_ok(uint32_t a, uint32_t n) { return n != 0u && (a + n - 1u) >= a && ((a ^ (a + n - 1u)) >> 24) == 0u; }
@@ -309,9 +347,10 @@ static LEAN_INLINE bool lean_range_ok(uint32_t a, uint32_t n) { return n != 0u &
 // guest loop re-reads its own output (pattern fill), so that case stays a byte loop.
 static inline uint32_t lean_hook_memcpy(uint32_t dst, uint32_t src, uint32_t n) {
     if (n == 0u) return dst;
-    if (lean_range_ok(dst, n) && lean_range_ok(src, n)) {
+    if (LEAN_LIKELY(lean_range_ok(dst, n) && lean_range_ok(src, n))) {
         uint8_t* d = lean_h(dst); const uint8_t* s = lean_h(src);
         if (d > s && (uintptr_t)(d - s) < n) { for (uint32_t i = 0; i < n; ++i) d[i] = s[i]; }
+        else if (d + n <= s || s + n <= d) memcpy(d, s, n);
         else memmove(d, s, n);
         return dst;
     }
@@ -321,20 +360,97 @@ static inline uint32_t lean_hook_memcpy(uint32_t dst, uint32_t src, uint32_t n) 
 // 0x08A2F2FC: stores the low byte of a1, n times; returns dst
 static inline uint32_t lean_hook_memset(uint32_t dst, uint32_t c, uint32_t n) {
     if (n == 0u) return dst;
-    if (lean_range_ok(dst, n)) { memset(lean_h(dst), (int)(c & 0xFFu), n); return dst; }
+    if (LEAN_LIKELY(lean_range_ok(dst, n))) { memset(lean_h(dst), (int)(c & 0xFFu), n); return dst; }
     for (uint32_t i = 0; i < n; ++i) lean_sb(dst + i, c);
     return dst;
 }
-// 0x08A2F47C: compares signed bytes, stops at a differing byte or a NUL in s1; returns lbu(s1) - lbu(s2) at that point
+// 0x08A2F47C: compares bytes, stops at a differing byte or a NUL in s1; returns lbu(s1) - lbu(s2) at that point
 static inline uint32_t lean_hook_strcmp(uint32_t a, uint32_t b) {
+    const uint32_t ra = 0x01000000u - (a & 0x00FFFFFFu);
+    const uint32_t rb = 0x01000000u - (b & 0x00FFFFFFu);
+    const uint32_t safe = ra < rb ? ra : rb;
+    const uint8_t* p = lean_h(a);
+    const uint8_t* q = lean_h(b);
+    for (uint32_t i = 0u; i < safe; ++i) {
+        const uint32_t x = p[i];
+        const uint32_t y = q[i];
+        if (x != y || x == 0u) return x - y;
+    }
+    a += safe; b += safe;
     for (;;) {
-        const int32_t x = (int32_t)(int8_t)lean_lbu(a);
-        if (x == 0) break;
-        const int32_t y = (int32_t)(int8_t)lean_lbu(b);
-        if (x != y) break;
+        const uint32_t x = lean_lbu(a);
+        const uint32_t y = lean_lbu(b);
+        if (x != y || x == 0u) return x - y;
         ++a; ++b;
     }
-    return lean_lbu(a) - lean_lbu(b);
+}
+// 0x08A2F53C: standard strlen; scans forward for NUL and returns byte length
+static inline uint32_t lean_hook_strlen(uint32_t s) {
+    const uint32_t safe = 0x01000000u - (s & 0x00FFFFFFu);
+    const uint8_t* p = lean_h(s);
+    const void* nul = memchr(p, 0, safe);
+    if (LEAN_LIKELY(nul != nullptr)) return (uint32_t)((const uint8_t*)nul - p);
+    uint32_t n = safe;
+    while (lean_lbu(s + n) != 0u) ++n;
+    return n;
+}
+// 0x08A2F4B0: forward byte copy including NUL terminator; returns original dst
+static inline uint32_t lean_hook_strcpy(uint32_t dst, uint32_t src) {
+    const uint32_t safe_s = 0x01000000u - (src & 0x00FFFFFFu);
+    const uint8_t* s = lean_h(src);
+    const void* nul = memchr(s, 0, safe_s);
+    if (LEAN_LIKELY(nul != nullptr)) {
+        const uint32_t n = (uint32_t)((const uint8_t*)nul - s) + 1u;
+        if (LEAN_LIKELY(lean_range_ok(dst, n))) {
+            uint8_t* d = lean_h(dst);
+            if (!(d > s && (uintptr_t)(d - s) < n)) {
+                if (d + n <= s || s + n <= d) memcpy(d, s, n);
+                else memmove(d, s, n);
+                return dst;
+            }
+        }
+    }
+    uint32_t i = 0u;
+    for (;;) {
+        const uint32_t b = lean_lbu(src + i);
+        lean_sb(dst + i, b);
+        if (b == 0u) break;
+        ++i;
+    }
+    return dst;
+}
+// 0x08987248: sums `n` unsigned bytes starting at `ptr` (mod 2^32) and returns (sum == 0).
+// For n <= 0x01010101 (255 * n < 2^32) the sum cannot wrap, so sum == 0 iff every byte is zero.
+static inline uint32_t lean_hook_memzero_check(uint32_t ptr, uint32_t n) {
+    if (n == 0u) return 1u;
+    if (LEAN_LIKELY(n <= 0x01010101u && lean_range_ok(ptr, n))) {
+        const uint8_t* p = lean_h(ptr);
+        uint32_t i = 0u;
+#if defined(__ARM_NEON)
+        while (i + 16u <= n) {
+            const uint64x2_t v64 = vreinterpretq_u64_u8(vld1q_u8(p + i));
+            if ((vgetq_lane_u64(v64, 0) | vgetq_lane_u64(v64, 1)) != 0ull) return 0u;
+            i += 16u;
+        }
+#else
+        while (i + 8u <= n) {
+            uint64_t w;
+            memcpy(&w, p + i, 8u);
+            if (w != 0ull) return 0u;
+            i += 8u;
+        }
+#endif
+        for (; i < n; ++i) if (p[i] != 0u) return 0u;
+        return 1u;
+    }
+    uint32_t sum = 0u;
+    for (uint32_t i = 0u; i < n; ++i) sum += lean_lbu(ptr + i);
+    return sum == 0u ? 1u : 0u;
+}
+// 0x08A24A98: returns highest bit index k in 9..1 set in x, else 0.
+static inline uint32_t lean_hook_highbit9(uint32_t x) {
+    const uint32_t m = x & 0x3FEu;
+    return m ? (31u - (uint32_t)__builtin_clz(m)) : 0u;
 }
 
 // function-entry check of the VFPU prefix assumption (lean_vfpu_fast.h): only in the test build (-DLEAN_CHECK_VFPU_ENTRY)

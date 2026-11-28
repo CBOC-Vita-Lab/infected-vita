@@ -93,6 +93,47 @@ def analyze(f):
             issues.append((n.pc, n.kind, st))
     return ins, issues
 
+def find_elidable_prefixes(f, ins):
+    """Straight-line Vpfx runs starting from DEF that feed only a single statically-known lean_vk consumer:
+    both the vpfx store to g_cpu.vfpu_ctrl and the consumer's Eat<> reset store can be elided."""
+    elide_vpfx = set()
+    elide_eat = set()
+    if ins is None:
+        return elide_vpfx, elide_eat
+    nodes = f.nodes
+    entry = f.by_key[f.entry].id
+    for nid, st in ins.items():
+        if st != DEF:
+            continue
+        n = nodes[nid]
+        if n.kind not in ('n', 'slot') or n.insn is None or n.insn.kind != 'Vpfx' or len(n.succ) != 1:
+            continue
+        chain = [nid]
+        cur = n.succ[0]
+        for _ in range(32):
+            cn = nodes[cur]
+            if cur == entry or len(cn.pred) != 1 or cn.kind not in ('n', 'slot') or cn.insn is None:
+                break
+            cd = cn.insn
+            if cd.kind == 'Vpfx':
+                if len(cn.succ) != 1:
+                    break
+                chain.append(cur)
+                cur = cn.succ[0]
+                continue
+            if not is_vfpu_insn(cd) or cd.kind in ('Lvs', 'Svs', 'Lvq', 'Svq') or (cd.kind == 'Mtv' and (cd.w & 0xFF) < 128):
+                if len(cn.succ) != 1:
+                    break
+                cur = cn.succ[0]
+                continue
+            cst = ins.get(cur)
+            cname = fast_name(cd)
+            if cname is not None and cst is not None and TOP not in cst and not (cd.kind == 'VfpuCompare3' and not 5 <= ((cd.w >> 23) & 7) <= 7):
+                elide_vpfx.update(chain)
+                elide_eat.add(cur)
+            break
+    return elide_vpfx, elide_eat
+
 def has_vfpu(f):
     return any(n.insn is not None and n.kind in ('n', 'slot') and is_vfpu_insn(n.insn) for n in f.nodes)
 
@@ -100,11 +141,19 @@ def fast_lines(fg, d, st, nid):
     """C++ statements of the specialised form of d, or None when the generic helper has to be used"""
     k = d.kind
     w = '0x%08Xu' % d.w
-    if k == 'Vpfx': return ['lean_vk::vpfx<%s>();' % w]
+    if k == 'Vpfx':
+        if nid in fg.velide_vpfx: return []
+        return ['lean_vk::vpfx<%s>();' % w]
     if k in ('Lvs', 'Svs', 'Lvq', 'Svq'):
         off = mips.s16(d.w & 0xFFFC)
+        nm = {'Lvs': 'lvs', 'Svs': 'svs', 'Lvq': 'lvq', 'Svq': 'svq'}[k]
+        if d.rs not in (0, 28) and not fg.E.no_alias:
+            out = []
+            a = fg.alias_ptr(out, d.rs, off)
+            out.append('lean_vk::%s_p<%s>(%s);' % (nm, w, a))
+            return out
         a = fg.addr(d.rs, off)
-        return ['lean_vk::%s<%s>(%s);' % ({'Lvs': 'lvs', 'Svs': 'svs', 'Lvq': 'lvq', 'Svq': 'svq'}[k], w, a)]
+        return ['lean_vk::%s<%s>(%s);' % (nm, w, a)]
     if k == 'Mtv': return ['lean_vk::mtv<%s>(%s);' % (w, fg.R(d.rt))]
     if k == 'Mfv':
         if d.rt: return ['%s = lean_vk::mfv<%s>();' % (fg.Wr(d.rt), w)]
@@ -112,4 +161,6 @@ def fast_lines(fg, d, st, nid):
     name = fast_name(d)
     if name is None or st is None or TOP in st: return None
     if k == 'VfpuCompare3' and not 5 <= ((d.w >> 23) & 7) <= 7: return None
+    if nid in fg.velide_eat:
+        return ['lean_vk::%s<%s, 0x%Xu, 0x%Xu, 0x%Xu, false>();' % (name, w, st[0], st[1], st[2])]
     return ['lean_vk::%s<%s, 0x%Xu, 0x%Xu, 0x%Xu>();' % (name, w, st[0], st[1], st[2])]

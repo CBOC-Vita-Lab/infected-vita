@@ -52,6 +52,8 @@ class FuncGen:
         self.al = {}                # register -> name of the pointer local g_ram + (reg & MASK) that is valid right now
         self.alias_out = {}         # node id -> alias state after the node
         self.alias_regs = set()
+        self.inv_gprs = 0           # bitmask of entry GPRs never written in this function (hoisted const b<r>)
+        self.inv_alias_regs = set()
         self.slot_types = {}
         self.needs_jt = False
         self.cond_vars = set()
@@ -59,6 +61,7 @@ class FuncGen:
         self.nlines_stmt = 0
         self.fatal_tail = False
         self.vst, self.vissues = vfpu.analyze(self.f)      # prefix state before every node (None: no VFPU code)
+        self.velide_vpfx, self.velide_eat = vfpu.find_elidable_prefixes(self.f, self.vst)
         self.has_vfpu = self.vst is not None
         self.vf_fast = 0; self.vf_gen = 0
 
@@ -90,14 +93,20 @@ class FuncGen:
 
     def alias_ptr(self, out, base, imm):
         """pointer expression for the guest address base + imm: the per-register pointer local b<base> = g_ram + (base & MASK) is
-        shared by every access in the straight-line region where base is unchanged (the displacement is added to the masked address,
-        which differs from masking the sum only for addresses outside the 32 MB RAM block, where the interpreter faults anyway)"""
-        nm = self.al.get(base)
-        if nm is None:
+        shared by every access in the straight-line region where base is unchanged (or hoisted to function entry when base is
+        invariant across the whole function); the displacement is added to the masked address, which differs from masking the
+        sum only for addresses outside the 32 MB RAM block, where the interpreter faults anyway"""
+        if (self.inv_gprs >> base) & 1:
             nm = 'b%d' % base
-            self.alias_regs.add(base)
-            out.append('%s = g_ram + (%s & LEAN_MASK);' % (nm, self.R(base)))
-            self.al[base] = nm
+            self.inv_alias_regs.add(base)
+            self.R(base)
+        else:
+            nm = self.al.get(base)
+            if nm is None:
+                nm = 'b%d' % base
+                self.alias_regs.add(base)
+                out.append('%s = g_ram + (%s & LEAN_MASK);' % (nm, self.R(base)))
+                self.al[base] = nm
         v = mips.s16(imm & 0xFFFF)
         return nm if v == 0 else ('%s + %d' % (nm, v) if v > 0 else '%s - %d' % (nm, -v))
 
@@ -154,7 +163,7 @@ class FuncGen:
                 return out
             suffix = ''
             if m is not None:
-                suffix = '_p'
+                suffix = '_a4' if (k in ('Lw', 'Sw') and (m[1] & 3) == 0) else '_p'
                 a = self.frame_ref(m[1])
             elif rs not in (0, 28) and not self.E.no_alias:
                 suffix = '_p'
@@ -531,6 +540,44 @@ class FuncGen:
         body = []                 # (node id or None, [lines])
         P = self.P
 
+        # entry GPRs that are never written anywhere in the function can have their pointer alias hoisted once at entry
+        entry_gprs = 0
+        if self.typed:
+            for r in self.ps:
+                if 1 <= r < 32 and r not in (28, 29): entry_gprs |= 1 << r
+        else:
+            li = self.live_in[self.f.by_key[self.f.entry].id] & STRONG_BITS & RES_MASK
+            for r in regs_in(li):
+                if 1 <= r < 32 and r not in (28, 29): entry_gprs |= 1 << r
+        may_write = 0
+        for nid in order:
+            n = nodes[nid]
+            k = n.kind
+            if k in ('n', 'slot'):
+                if not self.is_dead(nid):
+                    may_write |= self.fl.defs[nid] & 0xFFFFFFFF
+                    d = n.insn
+                    if d.kind == 'Mfv' or (d.kind == 'Extra' and d.mn in ('ll', 'sc')):
+                        if d.rt: may_write |= 1 << d.rt
+            elif k == 'call':
+                d = n.insn
+                if d.mn == 'jalr':
+                    if d.rd: may_write |= 1 << d.rd
+                else:
+                    may_write |= 1 << RA
+            elif k in ('cont', 'tail'):
+                d = n.insn; t = n.tgt
+                if (k == 'cont' and d.mn == 'jalr') or t in P.imports or P.S.get(t) is None:
+                    may_write |= (1 << V0) | (1 << V1)
+                else:
+                    ts = P.S[t]
+                    if ts.typed:
+                        for r in rset(self.L, ts):
+                            if r < 32: may_write |= 1 << r
+                    else:
+                        may_write |= self.L.rp(ts) & 0xFFFFFFFF
+        self.inv_gprs = entry_gprs & ~may_write
+
         def goto(src_idx, tgt):
             """control transfer to node tgt from the node emitted at position src_idx"""
             nxt = order[src_idx + 1] if src_idx + 1 < len(order) else None
@@ -680,6 +727,8 @@ class FuncGen:
         out.append('  LEAN_TRC(0x%08XU, %d, %s);' % (e, tmask, ', '.join(targs)))
         hook = self.E.hook_prologue(self)
         if hook: out += ['  ' + x for x in hook]
+        for r in sorted(self.inv_alias_regs):
+            out.append('  uint8_t* const b%d = g_ram + (%s & LEAN_MASK);' % (r, reg_name(r)))
         if self.has_vfpu: out.append('  LEAN_VFPU_ENTRY_CHECK(0x%08XU);' % e)
         for nid, lines in self.body:
             if nid in self.targets:

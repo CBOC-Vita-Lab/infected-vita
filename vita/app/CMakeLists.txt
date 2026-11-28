@@ -70,7 +70,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # (atrac_decoder.cpp, avc_decoder.cpp), which are compiled with -fno-short-enums (see below).
 set(ARCH_FLAGS "-mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb")
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${ARCH_FLAGS} -O2 -g")
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${ARCH_FLAGS} -O2 -g -fno-math-errno")
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${ARCH_FLAGS} -O2 -g -fno-math-errno -fno-rtti")
 set(CMAKE_ASM_FLAGS "${CMAKE_ASM_FLAGS} -mfpu=neon -mfloat-abi=hard")
 set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,-q -Wl,--no-enum-size-warning")
 
@@ -94,6 +94,20 @@ target_include_directories(pk_runtime PRIVATE "${FFMPEG_ROOT}/include" "${VITA_S
 # Source file properties are directory scoped: they must be attached to the directory pk_runtime lives in.
 set_source_files_properties("${PK}/host/audio/atrac_decoder.cpp" "${PK}/host/movie/avc_decoder.cpp"
                             TARGET_DIRECTORY pk_runtime PROPERTIES COMPILE_OPTIONS "-fno-short-enums")
+# Hot Core-0/Core-2 GE/vertex/texture/kernel/audio TUs benefit substantially from -O3 -funroll-loops auto-vectorization on Cortex-A9.
+set_source_files_properties(
+  "${PK}/src/exec.cpp"
+  "${PK}/src/runtime.cpp"
+  "${PK}/host/kernel/kernel.cpp"
+  "${PK}/host/hle/hle_media.cpp"
+  "${PK}/host/hle/hle_threadman.cpp"
+  "${PK}/host/gpu/ge_state.cpp"
+  "${PK}/host/gpu/texture_decode.cpp"
+  "${PK}/host/gpu/split_renderer.cpp"
+  "${PK}/host/gpu/triangle_indices.cpp"
+  "${PK}/host/audio/sas_core.cpp"
+  "${PK}/host/audio/audio_sink.cpp"
+  TARGET_DIRECTORY pk_runtime PROPERTIES COMPILE_OPTIONS "-O3;-funroll-loops")
 # The GE dump reader needs uncompress(); the SDK has no zlib, so a small inflate (src/tiny_zlib.cpp) stands behind a zlib.h shim.
 set_source_files_properties("${PK}/host/gpu/ge_dump.cpp" TARGET_DIRECTORY pk_runtime PROPERTIES
                             COMPILE_DEFINITIONS "PORTABLEKIT_HAS_ZLIB=1" INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/src/zlib_shim")
@@ -149,6 +163,11 @@ if(NOT INFECTED_NO_GL)
   list(APPEND GL_SOURCES
     "${PK}/host/gpu/renderer.cpp"
     src/gl_platform_vita.cpp)
+  set_source_files_properties(
+    "${PK}/host/gpu/gl/gl_renderer.cpp"
+    "${PK}/host/gpu/mip_chain.cpp"
+    "${PK}/host/gpu/mmpx.cpp"
+    PROPERTIES COMPILE_OPTIONS "-O3;-funroll-loops")
 endif()
 
 # renderer.cpp's default_window_title() reads this generated header (portablekit_add_game makes it for the desktop port)
@@ -209,7 +228,7 @@ if(INFECTED_LEAN_LTO)
   # -frandom-seed: without a fixed seed GCC seeds the LTO partitions from the clock/temporary names, and two links of the same
   # objects differ in a few hundred bytes of code (builder/kit proves the kit's link is byte-identical to this one).
   target_link_options(infected PRIVATE -flto=2 -flto-partition=balanced -frandom-seed=infected -O2 -fno-math-errno -ffp-contract=off
-                      -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb)
+                      -fno-semantic-interposition -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb)
 endif()
 # libgcc and libstdc++ decide whether the program has threads by a WEAK reference to pthread_cancel (gthr-posix.h,
 # __gthread_active_p). Nothing references it strongly, so in a static link it stayed 0 and the C++ runtime ran

@@ -31,7 +31,7 @@ PK=${PK_INCLUDE:-${LEAN_PK:+$LEAN_PK/include}}
 PK=${PK:-$HERE/../third_party/PortableKit/include}
 [ -d "$PK" ] || PK=$HERE/../../PortableKit/include
 OPT=${LEAN_OPT:--O2}
-COMMON="-std=c++20 $OPT -fno-exceptions -fno-rtti -fno-math-errno -ffp-contract=off -I$PK -I$HERE -I$GEN ${LEAN_EXTRA:-}"
+COMMON="-std=c++20 $OPT -fno-exceptions -fno-rtti -fno-math-errno -ffp-contract=off -fno-semantic-interposition -I$PK -I$HERE -I$GEN ${LEAN_EXTRA:-}"
 case $TARGET in
   vita)
     SDK=${VITASDK:?set VITASDK to the root of the Vita SDK}
