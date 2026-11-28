@@ -17,9 +17,10 @@ namespace {
 // the same time, and one shared buffer is a data race (a std::exception from a string that two threads grew and cleared). A
 // small table, under a lock, finds the calling thread's slot by its thread id; a line written in pieces by one thread
 // ("[hdtex] ..." << value << ...) stays whole.
-constexpr int kLineSlots = 8;
+constexpr int kLineSlots = 16;
 plat::Mutex* g_slot_lock = nullptr;
-int slot_of(int* ids, int thid) {
+bool g_log_active = false;
+int slot_of(int* ids, const bool* empty_flags, int thid) {
     for (int i = 0; i < kLineSlots; i++)
         if (ids[i] == thid) return i;
     for (int i = 0; i < kLineSlots; i++)
@@ -27,7 +28,13 @@ int slot_of(int* ids, int thid) {
             ids[i] = thid;
             return i;
         }
-    return kLineSlots - 1;   // more threads than slots: the last one is shared
+    // Reclaim any slot whose partial line is currently empty (e.g. an exited transient thread).
+    for (int i = 0; i < kLineSlots; i++)
+        if (empty_flags[i]) {
+            ids[i] = thid;
+            return i;
+        }
+    return kLineSlots - 1;   // more active mid-line threads than slots: the last one is shared
 }
 struct SlotLock {
     SlotLock() { if (g_slot_lock) plat::mutex_lock(g_slot_lock); }
@@ -37,7 +44,11 @@ struct SlotLock {
 class LineBuf : public std::streambuf {
 public:
     explicit LineBuf(const char* tag) : tag_(tag) {}
-    ~LineBuf() override { flush_partial(); }
+    ~LineBuf() override {
+        if (!g_log_active) return;
+        SlotLock lock;
+        flush_partial();
+    }
 
 protected:
     int_type overflow(int_type c) override {
@@ -55,7 +66,9 @@ protected:
 
 private:
     void put(char c) {
-        std::string& line = line_[slot_of(ids_, plat::thread_current_id())];
+        bool empty_flags[kLineSlots];
+        for (int i = 0; i < kLineSlots; i++) empty_flags[i] = line_[i].empty();
+        std::string& line = line_[slot_of(ids_, empty_flags, plat::thread_current_id())];
         if (c == '\n') {
             emit(line);
         } else if (c != '\r') {
@@ -99,7 +112,9 @@ void cookie_flush(Cookie* c, int slot) {
 int cookie_write(void* cookie, const char* buf, int n) {
     Cookie* c = (Cookie*)cookie;
     SlotLock lock;
-    const int slot = slot_of(c->ids, plat::thread_current_id());
+    bool empty_flags[kLineSlots];
+    for (int i = 0; i < kLineSlots; i++) empty_flags[i] = c->len[i] == 0;
+    const int slot = slot_of(c->ids, empty_flags, plat::thread_current_id());
     for (int i = 0; i < n; i++) {
         char ch = buf[i];
         if (ch == '\n') {
@@ -116,6 +131,7 @@ int cookie_write(void* cookie, const char* buf, int n) {
 
 void log_redirect_streams() {
     if (!g_slot_lock) g_slot_lock = plat::mutex_create("log-lines");
+    g_log_active = true;
     std::cout.rdbuf(&g_out);
     std::cerr.rdbuf(&g_err);
     std::clog.rdbuf(&g_err);

@@ -87,6 +87,7 @@ void log_flush() {
     if (g_log) { fflush(g_log); fsync(fileno(g_log)); }
     pthread_mutex_unlock(&g_log_mtx);
 }
+void log_request_flush() { log_flush(); }
 void log_set_sync(bool on) { g_log_sync = on; }
 const char* log_path() { return g_log_path; }
 extern "C" int vgl_hook_printf(const char* fmt, ...) {   // same symbol as the Vita build so debug-lib call sites link on both
@@ -518,6 +519,7 @@ size_t audio_write(const int16_t* in, size_t frames) {
 size_t audio_free_frames() { return A.open ? (A.mask + 1) - (A.head.load() - A.tail.load()) : 0; }
 size_t audio_queued_frames() { return A.open ? A.head.load() - A.tail.load() : 0; }
 void audio_set_volume(float) {}
+void audio_set_paused(bool) {}
 void audio_policy_set(bool, bool) {}
 AudioStats audio_stats() {
     AudioStats s = A.st;

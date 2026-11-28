@@ -58,6 +58,7 @@ void shutdown();                           // closes the log; stops the audio pu
 void logf(const char* fmt, ...) PLAT_PRINTF(1, 2);
 void log_raw(const char* text, size_t len);   // no prefix, no newline added (used by the vitaGL printf hook)
 void log_flush();                              // push everything to the filesystem layer now (Vita: sceIoSyncByFd)
+void log_request_flush();                      // asynchronous flush request: the log writer flushes on its next wakeup (never blocks Core 0)
 void log_set_sync(bool on);                    // same as InitParams::log_sync_each_line, but switchable after init (e.g. from a config file)
 const char* log_path();                        // full path of the log file ("" if none)
 // Asynchronous log writing (Vita): after log_async_start the callers of logf/log_raw only copy their line into a queue (log_queue.h:
@@ -321,6 +322,7 @@ size_t audio_write(const int16_t* interleaved_stereo, size_t frames);
 size_t audio_free_frames();                    // space available to the producer
 size_t audio_queued_frames();                  // frames waiting for the pump
 void audio_set_volume(float v);                // 0..1 software gain applied in the pump (default 1)
+void audio_set_paused(bool paused);            // true: output silence without draining queued audio (e.g. while settings menu is open)
 // Pull mode. With a source installed (before audio_open) the pump takes its frames from fn(out, frames) on its own thread, at the
 // speed of the hardware, instead of from the ring: fn must fill all `frames` stereo frames (silence where nothing was written) and
 // return quickly. audio_write() is not used then. Returns false on a platform that only pumps from its ring (desktop_headless).
@@ -364,11 +366,12 @@ AudioStats audio_stats();
 struct GlParams {
     int width = 960, height = 544;
     int msaa = 0;                              // 0 = off, 2 = 2x, 4 = 4x (SCE_GXM_MULTISAMPLE_*), selectable at init
+    bool selective_msaa = true;                // HAVE_ACCURATE_MSAA=1: keep display FBO 0 at 1x and let the renderer enable 2x/4x MSAA per-FBO on 3D targets only
     bool vsync = true;                         // vglWaitVblankStart(vsync); false = uncapped, may tear
     int display_buffers = 3;                   // vglSetDisplayBufferCount (3 = triple buffering, 2 = double)
     // vitaGL memory pools. All sizes in MiB; -1 = vitaGL default behaviour for that pool (everything minus threshold).
     int legacy_pool_bytes = 0;                 // immediate-mode pool; the port does not use glBegin/glEnd -> 0
-    int ram_pool_mib = 24;                     // USER_RW_UNCACHE pool for textures/vertex data that do not fit CDRAM
+    int ram_pool_mib = 40;                     // USER_RW_UNCACHE pool for textures/vertex data that do not fit CDRAM
     int cdram_pool_mib = -1;                   // -1: all free CDRAM minus cdram_keep_mib
     int cdram_keep_mib = 0;
     int phycont_pool_mib = 0;                  // USER_MAIN_PHYCONT_NC pool (only SceAvPlayer/SceVideodec need it): 0 = none
@@ -377,7 +380,10 @@ struct GlParams {
     const char* shader_cache_dir = nullptr;    // data-root relative, e.g. "shader_cache"; nullptr = vitaGL default (ux0:data/shader_cache/<TITLE>)
     bool use_cached_mem = false;               // vglUseCachedMem: cached ARM view of vitaGL's RAM pool (needs explicit cache maintenance; leave off)
     bool gc_on_core2 = true;                   // vglSetupGarbageCollector: run the vitaGL GC thread on core 2 at a low priority
-    int shark_opt_level = 2;                   // vglSetupRuntimeShaderCompiler(shark_opt, ...): 0 SHARK_OPT_SLOW (O0) 1 SAFE (O1) 2 DEFAULT (O2) 3 FAST (O3) 4 UNSAFE (Ofast); vitaShaRK's own order
+    int shark_opt_level = 3;                   // vglSetupRuntimeShaderCompiler(shark_opt, ...): 0 SHARK_OPT_SLOW (O0) 1 SAFE (O1) 2 DEFAULT (O2) 3 FAST (O3) 4 UNSAFE (Ofast)
+    bool shark_fastmath = true;                // SceShaccCg fastmath optimization (enables SGX543 dual-issue / fast RCP/RSQ)
+    bool shark_fastprecision = true;           // SceShaccCg fastprecision optimization (promotes eligible ALU ops to FP16/SOP)
+    bool shark_fastint = true;                 // SceShaccCg fastint optimization
     // sceGxm ring buffer sizes (vglSet*BufferSize, must precede vglInit). 0 = keep the vitaGL/sceGxm default
     // (VDM 128 KiB, vertex ring 2 MiB, fragment ring 512 KiB, fragment USSE ring 16 KiB, parameter buffer 16 MiB).
     // Raise vdm_ring_kib / vertex_ring_kib first when a frame has many thousands of draws or per-draw uniform updates.

@@ -253,6 +253,7 @@ public:
                 frame.texture = 0u;
             }
         }
+        glFinish();   // ensure no in-flight GXM command still references the phycont frame memory before unmapping
         teardown();
         ready_ = false;
         log_memory("after the last movie, decoder given back");
@@ -547,6 +548,11 @@ private:
     // Decodes sample `sample` into `frame`. True when the decoder returned the picture of exactly that sample.
     bool decode(int64_t sample, Frame& frame) {
         if (sample < 0 || !mp4_.read_annex_b(static_cast<size_t>(sample), unit_)) return false;
+        if (unit_.size() > kEsBytes) {
+            if (errors_logged_++ < 8)
+                plat::logf("hdmovie: Annex-B sample %d (%zu bytes) exceeds ES buffer (%u bytes)", (int)sample, unit_.size(), (unsigned)kEsBytes);
+            return false;
+        }
         Device& device = Device::get();
         memcpy(device.es(), unit_.data(), unit_.size());
         SceAvcdecAu au{};

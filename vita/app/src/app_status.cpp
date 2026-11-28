@@ -61,7 +61,7 @@ struct Snap {
 };
 
 Snap g_last;
-psprecomp::Runtime* g_rt = nullptr;
+std::atomic<psprecomp::Runtime*> g_rt{nullptr};
 struct CallSite {
     std::string library;
     uint32_t nid = 0;
@@ -71,6 +71,7 @@ struct CallSite {
 std::map<std::pair<uint32_t, uint32_t>, CallSite> g_sites;   // (nid, ra) -> count; library kept for the name lookup
 
 uint32_t g_trace_left = 0;       // trace_hle=N: the first N HLE calls, one line each, in call order (thread, import, a0..a3)
+int g_hle_top = 0;               // cached once from config.txt hle_top=N (never look up std::map/getenv per HLE call!)
 
 // The watchdog's view of the guest: the last HLE import it called (the stall is usually inside or right after one).
 std::atomic<uint32_t> g_last_nid{0};
@@ -82,7 +83,7 @@ plat::Thread* g_wd_thread = nullptr;
 void on_import(psprecomp::Runtime& rt, std::string_view library, uint32_t nid, psprecomp::AllegrexContext& ctx) {
     g_last_nid.store(nid, std::memory_order_relaxed);
     g_last_library.store(library.data(), std::memory_order_relaxed);   // names live in the registry for the whole run
-    g_import_calls.fetch_add(1, std::memory_order_relaxed);
+    g_import_calls.store(g_import_calls.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);   // single writer (Core 0)
     if (g_trace_left) {
         g_trace_left--;
         const auto name = rt.nids().resolve(std::string(library), nid);
@@ -95,7 +96,7 @@ void on_import(psprecomp::Runtime& rt, std::string_view library, uint32_t nid, p
         plat::logf("[call] %-18s %s %08X %08X %08X %08X%s", t ? t->name.c_str() : "?", name ? name->c_str() : "?", ctx.gpr[4], ctx.gpr[5], ctx.gpr[6], ctx.gpr[7],
                    (name && *name == "sceKernelSysClock2USec") ? (std::string(" clock=") + std::to_string(((uint64_t)hi << 32) | lo)).c_str() : "");
     }
-    if (cfg_int("hle_top", 0) <= 0) return;
+    if (g_hle_top <= 0) return;
     const uint32_t ra = ctx.gpr[31];
     CallSite& c = g_sites[{nid, ra}];
     if (c.count++ == 0) {
@@ -278,7 +279,7 @@ void on_flip(uint64_t flip) {
                    (now - p.begin_us) / 1e6, (unsigned long long)(flip - p.begin_flip), st.missions_completed ? "COMPLETED" : "not completed", st.deaths,
                    app::memory_line().c_str());
         plat::log_flush();
-        if (g_rt != nullptr) g_rt->stop("bench complete (play)");
+        if (auto* rt = g_rt.load(std::memory_order_acquire)) rt->stop("bench complete (play)");
     }
 }
 
@@ -338,7 +339,8 @@ void report(const char* why) {
              why, now.t_us / 1e6, (unsigned long long)now.flips, (unsigned long long)df, (unsigned long long)now.presented,
              (unsigned long long)(now.presented - g_last.presented), frame_ms, ge_label,
              frame_ms > 0 ? 100.0 * (split_on ? gl_busy_ms : ge_busy_ms) / frame_ms : 0.0, guest < 0 ? 0.0 : guest,
-             cfg_bool("stats_hle", false) ? "on" : "off", gewalk < 0 ? 0.0 : gewalk, ms[phase::GeVertex], ms[phase::GlSubmit], ms[phase::Present], ms[phase::Decode],
+             cfg_bool("stats_hle", false) ? "on" : "off", gewalk < 0 ? 0.0 : gewalk, ms[phase::GeVertex], ms[phase::GlSubmit], ms[phase::Present],
+             ms[phase::Decode] + ms[phase::DecodeBg],
              ms[phase::Audio], ms[phase::IsoRead], ms[phase::Idle], ms[phase::GeSync], ms[phase::FlipWait], ms[phase::SplitWait], ms[phase::WalkIdle], ms[phase::GlIdle], draws_pf, gl_pf, (now.switches - g_last.switches) / dt,
              (now.lean_calls - g_last.lean_calls) / frames, (now.interp_calls - g_last.interp_calls) / frames, (now.hle_calls - g_last.hle_calls) / frames,
              plat::audio_is_open() ? (unsigned)plat::audio_queued_frames() : 0u, (unsigned long long)now.underruns,
@@ -415,18 +417,19 @@ void report(const char* why) {
                    (unsigned long long)portablekit::IsoImage::reopen_total(), (unsigned long long)portablekit::IsoImage::reopen_failed_total(),
                    (unsigned long long)plat::power_tick_count(), ps.suspends, ps.resumes, ps.mhz_after_resume, c3.probe_tries, c3.late_periods, c3.threads_moved);
     }
-    plat::log_flush();   // one flush per status line: a crash or a power-off loses at most the last second
+    if (why && strcmp(why, "final") == 0) plat::log_flush();
+    else plat::log_request_flush();   // asynchronous flush on the log writer thread: never stall Core 0 on SD card I/O
 
     // hle_top=N: the N most called HLE imports of the last second, each with the return address of its most frequent call site.
-    if (g_rt != nullptr && cfg_int("hle_top", 0) > 0) {
-        const size_t top = (size_t)cfg_int("hle_top", 0);
+    if (psprecomp::Runtime* rt = g_rt.load(std::memory_order_acquire); rt != nullptr && g_hle_top > 0) {
+        const size_t top = (size_t)g_hle_top;
         std::vector<std::pair<uint64_t, const CallSite*>> order;
         for (const auto& e : g_sites) order.emplace_back(e.second.count, &e.second);
         std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
         std::string out;
         for (size_t i = 0; i < order.size() && i < top; i++) {
             const CallSite& c = *order[i].second;
-            const auto name = g_rt->nids().resolve(c.library, c.nid);
+            const auto name = rt->nids().resolve(c.library, c.nid);
             char one[200];
             snprintf(one, sizeof(one), " %s@%08X=%llu", name ? name->c_str() : "?", c.ra, (unsigned long long)c.count);
             out += one;
@@ -508,8 +511,8 @@ void watchdog_main(void*) {
         last_report = now;
         const char* lib = g_last_library.load(std::memory_order_relaxed);
         std::string name = "?";
-        if (g_rt && lib) {
-            const auto n = g_rt->nids().resolve(std::string(lib), g_last_nid.load(std::memory_order_relaxed));
+        if (psprecomp::Runtime* rt = g_rt.load(std::memory_order_acquire); rt && lib) {
+            const auto n = rt->nids().resolve(std::string(lib), g_last_nid.load(std::memory_order_relaxed));
             if (n) name = *n;
         }
         plat::logf("[watchdog] no flip for %.1f s (flips=%llu) | last HLE import %s | %llu imports so far | guest pc 0x%08X | gl %s", (now - last_change) / 1e6,
@@ -520,10 +523,16 @@ void watchdog_main(void*) {
 }
 
 void set_runtime(void* runtime) {
-    g_rt = static_cast<psprecomp::Runtime*>(runtime);
-    g_trace_left = (uint32_t)cfg_int("trace_hle", 0);
-    // The pre-import hook is the watchdog's source of "last call" too, so it is always installed (two relaxed stores per import).
-    if (g_rt != nullptr) psprecomp::set_runtime_pre_import_hook(on_import);
+    psprecomp::Runtime* rt = static_cast<psprecomp::Runtime*>(runtime);
+    g_rt.store(rt, std::memory_order_release);
+    if (rt != nullptr) {
+        g_trace_left = (uint32_t)cfg_int("trace_hle", 0);
+        g_hle_top = (int)cfg_int("hle_top", 0);
+        // The pre-import hook is the watchdog's source of "last call" too, so it is always installed (three relaxed stores per import).
+        psprecomp::set_runtime_pre_import_hook(on_import);
+    } else {
+        psprecomp::set_runtime_pre_import_hook(nullptr);
+    }
 }
 
 void install() {

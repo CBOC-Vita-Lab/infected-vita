@@ -41,7 +41,7 @@ static int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v
 // User thread priorities: 0x10000100 is "default" (maps to 160); +-32 around it is the accepted window in Vita3K.
 static int prio_abs(int rel) { return 0x10000100 + clampi(rel, -32, 31); }
 static const int kCpu3Mask = 0x80000;   // CPU 0..2 are 0x10000 << n (SCE_KERNEL_CPU_MASK_USER_n); CPU 3 follows the same pattern
-static int g_core3_state = -1;           // -1: not probed yet, 0: no, 1: usable
+static std::atomic<int> g_core3_state{-1}; // -1: not probed yet, 0: no, 1: usable
 static bool g_core3_allowed = true;
 static bool g_core3_unlock_allowed = true;
 static SceUID g_core3_module = -1;        // infected_core3.skprx while this application has it loaded
@@ -235,6 +235,9 @@ static void log_unlock() { if (g_log_mtx_ok) sceKernelUnlockLwMutex(&g_log_mtx, 
 // buffer until the descriptor is closed, so the flush is "close and reopen for append", which is also correct on the device
 // (one sceIoClose + sceIoOpen is sub-millisecond; it is only done once per [stat] line unless log_sync is set).
 static void log_flush_locked() {
+    if (g_log_fd < 0 && g_log_path[0]) {
+        g_log_fd = sceIoOpen(g_log_path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0777);
+    }
     if (g_log_fd < 0) return;
     sceIoSyncByFd(g_log_fd, 0);
     if (g_log_path[0]) {
@@ -247,8 +250,15 @@ static void log_flush_locked() {
 // for what the writer takes from the queue).
 static void log_write_direct(const char* text, size_t len) {
     log_lock();
+    if (g_log_fd < 0 && g_log_path[0]) {
+        g_log_fd = sceIoOpen(g_log_path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0777);
+    }
     if (g_log_fd >= 0) {
-        sceIoWrite(g_log_fd, text, len);
+        if (sceIoWrite(g_log_fd, text, len) < 0 && g_log_path[0]) {
+            sceIoClose(g_log_fd);
+            g_log_fd = sceIoOpen(g_log_path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0777);
+            if (g_log_fd >= 0) sceIoWrite(g_log_fd, text, len);
+        }
         if (g_log_sync) log_flush_locked();
     }
     log_unlock();
@@ -306,9 +316,18 @@ static uint32_t log_drain() {
     return taken;
 }
 
+static std::atomic<bool> g_log_flush_req{false};
+
 static void log_writer_main(void*) {
     while (g_log_writer_run.load(std::memory_order_acquire)) {
-        if (log_drain() == 0) sceKernelDelayThread(20000);
+        const uint32_t taken = log_drain();
+        if (g_log_flush_req.exchange(false, std::memory_order_acq_rel)) {
+            log_drain();
+            log_lock();
+            log_flush_locked();
+            log_unlock();
+        }
+        if (taken == 0) sceKernelDelayThread(20000);
         else sceKernelDelayThread(2000);   // let more lines gather: one write for many
     }
 }
@@ -385,14 +404,21 @@ void logf(const char* fmt, ...) {
 }
 
 void log_flush() {
-    if (g_log_async.load()) log_drain();
+    if (g_log_async.load(std::memory_order_acquire)) log_drain();
     log_lock();
     log_flush_locked();
     log_unlock();
 }
+void log_request_flush() {
+    if (g_log_async.load(std::memory_order_acquire) && !g_log_sync) {
+        g_log_flush_req.store(true, std::memory_order_release);
+        return;
+    }
+    log_flush();
+}
 void log_set_sync(bool on) {
-    if (on && g_log_async.load()) log_drain();   // what is queued goes first; later lines are written in order by their callers
     g_log_sync = on;
+    if (on && g_log_async.load(std::memory_order_acquire)) log_drain();   // set sync first so no new lines enter the queue while draining
 }
 const char* log_path() { return g_log_path; }
 
@@ -409,31 +435,35 @@ extern "C" int vgl_hook_printf(const char* fmt, ...) {
         }
     }
     // DEBUG_GLSL_TRANSLATOR prints whole shader sources in one call (tens of KiB): probe the size, use the heap when needed.
+    static const char kPrefix[] = "[vgl] ";
+    constexpr size_t kPrefixLen = sizeof(kPrefix) - 1;
     char small[1024];
+    memcpy(small, kPrefix, kPrefixLen);
     char* buf = small;
     size_t cap = sizeof(small);
     va_list ap;
     va_start(ap, fmt);
     va_list ap2;
     va_copy(ap2, ap);
-    int n = vsnprintf(small, sizeof(small), fmt, ap);
+    int n = vsnprintf(small + kPrefixLen, sizeof(small) - kPrefixLen, fmt, ap);
     va_end(ap);
-    if (n >= (int)sizeof(small)) {
-        char* big = (char*)malloc((size_t)n + 1);
+    if (n >= (int)(sizeof(small) - kPrefixLen)) {
+        char* big = (char*)malloc(kPrefixLen + (size_t)n + 1);
         if (big) {
             buf = big;
-            cap = (size_t)n + 1;
-            vsnprintf(big, cap, fmt, ap2);
+            cap = kPrefixLen + (size_t)n + 1;
+            memcpy(big, kPrefix, kPrefixLen);
+            vsnprintf(big + kPrefixLen, cap - kPrefixLen, fmt, ap2);
         } else {
-            n = (int)sizeof(small) - 1;   // out of memory: keep the truncated head
+            n = (int)(sizeof(small) - kPrefixLen) - 1;   // out of memory: keep the truncated head
         }
     }
     va_end(ap2);
     if (n < 0) { if (buf != small) free(buf); return n; }
-    if ((size_t)n > cap - 1) n = (int)(cap - 1);
-    // vitaGL messages already end in '\n'
-    plat::log_raw("[vgl] ", 6);
-    plat::log_raw(buf, (size_t)n);
+    size_t total = kPrefixLen + (size_t)n;
+    if (total > cap - 1) total = cap - 1;
+    // Single atomic push so concurrent threads cannot interleave between "[vgl] " and the message body.
+    plat::log_raw(buf, total);
     if (buf != small) free(buf);
     return n;
 }
@@ -583,6 +613,7 @@ bool file_seek(File* f, int64_t offset) {
         return true;
     }
     SceOff p = sceIoLseek(f->fd, offset, SCE_SEEK_SET);
+    if (p < 0 && file_reopen_for_read(f)) p = sceIoLseek(f->fd, offset, SCE_SEEK_SET);
     if (p < 0) return false;
     f->phys = (int64_t)p;
     f->buf_off = f->buf_len = 0;
@@ -747,9 +778,18 @@ int clock_measure_mhz() {
     return best;
 }
 
+static int g_arm_requested = 0;
+static int g_bus_requested = 0;
+static int g_gpu_requested = 0;
+static int g_xbar_requested = 0;
+
 ClockReport clocks_set_max() {
     ClockReport c;
     c.req_arm = 444; c.req_bus = 222; c.req_gpu = 222; c.req_xbar = 166;
+    g_arm_requested = c.req_arm;
+    g_bus_requested = c.req_bus;
+    g_gpu_requested = c.req_gpu;
+    g_xbar_requested = c.req_xbar;
     c.rc_arm = scePowerSetArmClockFrequency(c.req_arm);
     c.rc_bus = scePowerSetBusClockFrequency(c.req_bus);
     c.rc_gpu = scePowerSetGpuClockFrequency(c.req_gpu);
@@ -1088,7 +1128,6 @@ int psvshell_profile_set(int mhz) {
     return 1;
 }
 
-static int g_arm_requested = 0;   // the last ARM clock the application asked for: put back after a resume
 int clock_set_arm(int mhz, int* applied_mhz) {
     g_arm_requested = mhz;
     const int rc = scePowerSetArmClockFrequency(mhz);
@@ -1143,11 +1182,17 @@ static void do_resume() {
     const uint32_t n = ++g_resumes;
     sceKernelDelayThread(300000);   // let the system settle: the pad, the card and the audio device wake up
     logf("resume %u: the console is back; re-checking the clock, core 3, the audio port and the disc image", (unsigned)n);
-    if (g_arm_requested > 0 && scePowerGetArmClockFrequency() != g_arm_requested) {
-        const int rc = scePowerSetArmClockFrequency(g_arm_requested);
-        logf("resume %u: the ARM clock was %d MHz, asked for %d again (rc=0x%08X), now %d MHz", (unsigned)n, scePowerGetArmClockFrequency(),
-             g_arm_requested, (unsigned)rc, scePowerGetArmClockFrequency());
+    if (g_arm_requested > 0) {
+        const int before = scePowerGetArmClockFrequency();
+        if (before != g_arm_requested) {
+            const int rc = scePowerSetArmClockFrequency(g_arm_requested);
+            logf("resume %u: the ARM clock was %d MHz, asked for %d again (rc=0x%08X), now %d MHz", (unsigned)n, before,
+                 g_arm_requested, (unsigned)rc, scePowerGetArmClockFrequency());
+        }
     }
+    if (g_bus_requested > 0 && scePowerGetBusClockFrequency() != g_bus_requested) scePowerSetBusClockFrequency(g_bus_requested);
+    if (g_gpu_requested > 0 && scePowerGetGpuClockFrequency() != g_gpu_requested) scePowerSetGpuClockFrequency(g_gpu_requested);
+    if (g_xbar_requested > 0 && scePowerGetGpuXbarClockFrequency() != g_xbar_requested) scePowerSetGpuXbarClockFrequency(g_xbar_requested);
     const int mhz = clock_measure_mhz();
     g_mhz_after_resume = mhz;
     logf("resume %u: the ARM core measures %d MHz (the system reports %d); core 3 %s", (unsigned)n, mhz, scePowerGetArmClockFrequency(),
@@ -1220,7 +1265,9 @@ bool init(const InitParams& p) {
 
 void shutdown() {
     audio_close();
-    core3_release();
+    // Do NOT unload infected_core3.skprx while background threads (vitaGL GC, ATRAC ahead worker, ISO cache) may still hold
+    // CPU3 affinity or another core may be executing the kernel hook trampoline: leave the ~2 KiB kernel module resident
+    // (the next start's core3_probe() reuses it cleanly, just like CapUnlocker).
     logf("platform shutdown");
     log_async_stop();   // the queue is written out before the file is closed
     log_lock();

@@ -23,6 +23,7 @@ struct Audio {
     alignas(64) std::atomic<uint32_t> head{0};   // producer index in frames (free running)
     alignas(64) std::atomic<uint32_t> tail{0};   // consumer index in frames (free running)
     std::atomic<bool> run{false};
+    std::atomic<bool> paused{false}; // true while settings menu pauses guest: emit silence without draining the sink
     std::atomic<bool> armed{false};  // set at the first audio_write; before that silence is not an underrun
     std::atomic<uint32_t> volume_q16{65536};
     int port = -1;
@@ -67,7 +68,10 @@ bool retry_on = true;   // config.txt audio_retry
 
 bool reopen_port(const char* why, int rc) {
     for (int attempt = 1; attempt <= 3; attempt++) {
-        sceAudioOutReleasePort(g.port);
+        if (g.port >= 0) {
+            sceAudioOutReleasePort(g.port);
+            g.port = -1;
+        }
         const int port = sceAudioOutOpenPort(g.type, g.grain, g.open_rate, SCE_AUDIO_OUT_MODE_STEREO);
         if (port >= 0) {
             g.port = port;
@@ -84,6 +88,10 @@ bool reopen_port(const char* why, int rc) {
 
 // After a resume the port may be dead without an error code: a silent buffer written to it shows it (a dead port answers < 0).
 void check_port_after_resume() {
+    if (g.port < 0) {
+        if (retry_on) reopen_port("the resume (no port)", -1);
+        return;
+    }
     const int rc = sceAudioOutGetRestSample(g.port);
     if (rc < 0 && retry_on) { reopen_port("the resume", rc); return; }
     logf("audio: the port answers after the resume (rest sample %d)", rc);
@@ -96,7 +104,10 @@ void pump_main(void*) {
         const uint32_t grain = (uint32_t)g.grain;
         uint32_t produced = 0;      // frames of valid audio in g.out
         uint32_t missing = 0;
-        if (!g.resample) {
+        if (g.paused.load(std::memory_order_acquire)) {
+            memset(g.out, 0, (size_t)grain * 4);
+            produced = grain;
+        } else if (!g.resample) {
             if (g.source) {
                 g.source(g.out, grain);
                 produced = grain;
@@ -237,7 +248,14 @@ bool audio_open(const AudioParams& p) {
     g.out = (int16_t*)memalign(64, (size_t)grain * 4);
     g.stg_cap = (uint32_t)grain * 2 + 16;
     g.stg = (int16_t*)memalign(64, (size_t)g.stg_cap * 4);
-    if (!g.ring || !g.out || !g.stg) { logf("audio_open: out of memory"); sceAudioOutReleasePort(port); return false; }
+    if (!g.ring || !g.out || !g.stg) {
+        logf("audio_open: out of memory");
+        free(g.ring); free(g.out); free(g.stg);
+        g.ring = g.out = g.stg = nullptr;
+        sceAudioOutReleasePort(port);
+        g.port = -1;
+        return false;
+    }
     memset(g.ring, 0, (size_t)ring_frames * 4);
     memset(g.out, 0, (size_t)grain * 4);
     memset(g.stg, 0, (size_t)g.stg_cap * 4);
@@ -259,7 +277,14 @@ bool audio_open(const AudioParams& p) {
     d.priority = p.priority;
     d.stack_bytes = 64 * 1024;
     g.th = thread_start(d);
-    if (!g.th) { g.run = false; sceAudioOutReleasePort(port); return false; }
+    if (!g.th) {
+        g.run = false;
+        free(g.ring); free(g.out); free(g.stg);
+        g.ring = g.out = g.stg = nullptr;
+        sceAudioOutReleasePort(port);
+        g.port = -1;
+        return false;
+    }
     g.open = true;
     logf("audio_open: ok port=%d src=%d dst=%d resample=%d ring=%d frames core=%d prio=%d", port, g.src_rate, g.dst_rate, (int)g.resample,
          ring_frames, d.core, p.priority);
@@ -269,10 +294,13 @@ bool audio_open(const AudioParams& p) {
 void audio_close() {
     if (!g.open) return;
     g.run = false;
+    g.paused = false;
     thread_join(g.th);
     g.th = nullptr;
-    sceAudioOutReleasePort(g.port);
-    g.port = -1;
+    if (g.port >= 0) {
+        sceAudioOutReleasePort(g.port);
+        g.port = -1;
+    }
     free(g.ring); free(g.out); free(g.stg);
     g.ring = g.out = g.stg = nullptr;
     g.open = false;
@@ -323,6 +351,7 @@ void audio_set_volume(float v) {
     if (v > 1.f) v = 1.f;
     g.volume_q16.store((uint32_t)(v * 65536.f), std::memory_order_relaxed);
 }
+void audio_set_paused(bool paused) { g.paused.store(paused, std::memory_order_release); }
 
 AudioStats audio_stats() {
     AudioStats s = g.st_static;

@@ -19,7 +19,12 @@ clone_at() {   # url dir commit
 clone_at https://github.com/Rinnegatamante/vitaGL       vitaGL        e119b3ec158067725659a25b650ebb8f537d1e8f
 # Our vitaGL patches (scripts/patches/vitagl-*.patch, in order), applied once on top of that commit.
 for patch in "$here"/scripts/patches/vitagl-*.patch; do
-  git -C vitaGL apply --check "$patch" 2>/dev/null && git -C vitaGL apply "$patch" && echo "vitaGL: applied $(basename "$patch")"
+  if git -C vitaGL apply --reverse --check "$patch" 2>/dev/null; then
+    echo "vitaGL: already applied $(basename "$patch")"
+  else
+    git -C vitaGL apply "$patch"
+    echo "vitaGL: applied $(basename "$patch")"
+  fi
 done
 clone_at https://github.com/Rinnegatamante/vitaShaRK    vitaShaRK     df24065e65098b2d1ac533760109ad4367573f28
 clone_at https://github.com/Rinnegatamante/SceShaccCgExt SceShaccCgExt 102192366c25fe7b8fec073d665494b6172605c3

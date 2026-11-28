@@ -178,11 +178,14 @@ void fix_live_records(Runtime &runtime, float ratio, bool match_by_name, float k
 void frame(Runtime &runtime, std::uint64_t flip) {
     State &s = state();
     auto &mem = runtime.memory();
+    static const float raw_override = [] {
+        const char *raw = std::getenv("INFECTED_TUNE_VIEW_RAW");
+        return raw != nullptr ? static_cast<float>(std::atof(raw)) : 0.0f;
+    }();
     if (flip >= s.next_poll) {
         s.next_poll = flip + 30u;
         const int percent = std::clamp(tuning_setting(portablekit::port::Key::PerfViewDistance, 100), 100, 200);
-        s.wanted = static_cast<float>(percent) / 100.0f;
-        if (const char *raw = std::getenv("INFECTED_TUNE_VIEW_RAW")) s.wanted = static_cast<float>(std::atof(raw));  // experiments: unclamped factor
+        s.wanted = raw_override > 0.0f ? raw_override : static_cast<float>(percent) / 100.0f;
     }
     const std::uint32_t world = mem.load32(kWorldSingleton);
     if (world != s.world) {
@@ -196,6 +199,8 @@ void frame(Runtime &runtime, std::uint64_t flip) {
         if (s.verbose) std::fprintf(stderr, "[tune] flip %llu world renderer 0x%08x\n", static_cast<unsigned long long>(flip), world);
     }
     if (world == 0u) return;
+    // At the default 100 % with nothing previously scaled, do not scan 24 MiB of guest RAM or rewrite any records.
+    if (s.wanted == 1.0f && s.applied == 1.0f && s.cells.empty()) return;
     if (flip >= s.scan_due) {
         const std::size_t before = s.cells.size();
         const auto t0 = std::chrono::steady_clock::now();
@@ -368,6 +373,8 @@ void frame(Runtime &runtime, std::uint64_t flip) {
                      s.cells.empty() ? "applies to the next mission" : "applies at the next mission, the cells of this one keep their number");
         s.percent = percent;
     }
+    // At default 100 % with no modified cells, skip scanning cells and allocating the seen map every 4 flips.
+    if (percent == 100 && s.cells.empty()) return;
 
     const std::uint32_t manager = mem.load32(kCellManager);
     if (!view::in_ram(manager)) { s.cells.clear(); return; }

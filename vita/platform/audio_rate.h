@@ -23,6 +23,7 @@ struct RateControl {
     static constexpr float kKi = 0.015f;              // ppm per frame of error, added every period (0.7 ppm/frame/s): settles in ~10 s
     static constexpr float kMaxError = 1000.0f;       // frames: a stall or a restart is a jolt, not a measurement of the clocks
     static constexpr float kMaxPpm = 6000.0f;         // 0.6 %: 10 cents of pitch, far more than two crystals differ by
+    static constexpr float kMaxIntegralPpm = 4500.0f; // prevents runaway windup while still tracking up to +-0.45 % crystal drift
 
     float target = kTargetFrames;   // the lead to settle at: the sink's cushion, which grows after underruns (set by the pump)
     float average = kTargetFrames;
@@ -48,9 +49,14 @@ struct RateControl {
             float error = average - target;
             if (error > kMaxError) error = kMaxError;
             if (error < -kMaxError) error = -kMaxError;
-            integral += error * kKi;
-            if (integral > kMaxPpm) integral = kMaxPpm;
-            if (integral < -kMaxPpm) integral = -kMaxPpm;
+            const float raw_ppm = error * kKp + integral;
+            const bool sat_hi = raw_ppm >= kMaxPpm && error > 0.0f;
+            const bool sat_lo = raw_ppm <= -kMaxPpm && error < 0.0f;
+            if (!sat_hi && !sat_lo) {
+                integral += error * kKi;
+                if (integral > kMaxIntegralPpm) integral = kMaxIntegralPpm;
+                if (integral < -kMaxIntegralPpm) integral = -kMaxIntegralPpm;
+            }
             ppm = error * kKp + integral;
             if (ppm > kMaxPpm) ppm = kMaxPpm;
             if (ppm < -kMaxPpm) ppm = -kMaxPpm;

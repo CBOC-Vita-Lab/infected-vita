@@ -35,7 +35,13 @@ bool g_composite = true;
 std::vector<uint32_t> g_art;     // the disc's own picture behind the boot screen (960x544), empty without
 int g_art_w = 0, g_art_h = 0, g_art_text_top = 0;
 
-unsigned overlay_version() { return (g_msg_on || g_boot_visible || g_hud_on) ? g_version : 0; }
+unsigned overlay_version() {
+    if (!g_mtx) return (g_msg_on || g_boot_visible || g_hud_on) ? g_version : 0;
+    plat::mutex_lock(g_mtx);
+    const unsigned v = (g_msg_on || g_boot_visible || g_hud_on) ? g_version : 0;
+    plat::mutex_unlock(g_mtx);
+    return v;
+}
 
 void text_draw(uint32_t* fb, int pitch, int fbw, int fbh, int x0, int y0, const char* s, uint32_t col, int scale) {
     int x = x0;
@@ -260,8 +266,10 @@ void hud_set(const char* line1, const char* line2) {
 }
 
 void hud_enable(bool on) {
+    if (g_mtx) plat::mutex_lock(g_mtx);
     if (g_hud_on != on) g_version++;
     g_hud_on = on;
+    if (g_mtx) plat::mutex_unlock(g_mtx);
 }
 
 void message_show(const char* title, const char* body, const char* footer) {

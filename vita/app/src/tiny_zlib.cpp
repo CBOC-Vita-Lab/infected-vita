@@ -1,5 +1,6 @@
 // tiny_zlib.cpp - uncompress() for zlib_shim/zlib.h: RFC 1950 wrapper around an RFC 1951 inflate (canonical Huffman by length counts,
 // the method of Mark Adler's puff.c).
+#include <mutex>
 #include <stdint.h>
 #include <string.h>
 
@@ -96,8 +97,8 @@ bool codes(Stream& s, const Huffman& lencode, const Huffman& distcode) {
 
 bool fixed(Stream& s) {
     static Huffman lencode, distcode;
-    static bool built = false;
-    if (!built) {
+    static std::once_flag once;
+    std::call_once(once, [] {
         uint16_t lengths[288];
         int i = 0;
         for (; i < 144; i++) lengths[i] = 8;
@@ -107,8 +108,7 @@ bool fixed(Stream& s) {
         construct(lencode, lengths, 288);
         for (i = 0; i < 30; i++) lengths[i] = 5;
         construct(distcode, lengths, 30);
-        built = true;
-    }
+    });
     return codes(s, lencode, distcode);
 }
 

@@ -126,6 +126,7 @@ void kp_power_tick(uint32_t) { plat::power_tick(500); }
 void on_resume() { portablekit::IsoImage::notify_resumed(); }
 void audio_close_dev() { plat::audio_close(); }
 void audio_gain(float g) { plat::audio_set_volume(g); }
+void audio_pause_dev(bool p) { plat::audio_set_paused(p); }
 
 }  // namespace
 
@@ -177,6 +178,7 @@ void install_platform_hooks() {
     out.write = &audio_push;
     out.close = &audio_close_dev;
     out.set_gain = &audio_gain;
+    out.set_paused = &audio_pause_dev;
     portablekit::audio::set_audio_output(out);
     plat::resume_handler_add(&on_resume);   // after a suspend the disc image is opened again before its next read
     app::hd_movie_install();   // the hardware source of the HD replacement movies (nothing is loaded until one is opened)
