@@ -8,12 +8,15 @@
 
 #include "audio/audio_sink.hpp"
 #include "gpu/ge_worker.hpp"
+#include "gpu/gl/gl_hd_textures.hpp"
+#include "gpu/hd_texture_pack.hpp"
 #include "input/pad_provider.hpp"
 #include "kernel/iso_image.hpp"
 #include "kernel/iso_read_cache.hpp"
 #include "kernel/kernel.hpp"
 #include "kernel/kernel_platform.hpp"
 #include "movie/avc_decoder.hpp"
+#include "movie/mp4_reader.hpp"
 #include "overlay/overlay_host.hpp"
 #include "settings/port_settings.hpp"
 
@@ -27,6 +30,10 @@ void kp_wait(uint64_t timeout_us) {
     // Event semantics of KernelPlatform: a signal that arrived before the wait is not lost; auto-reset event.
     if (timeout_us == 0) return;
     plat::event_wait(g_kernel_event, (int64_t)timeout_us);
+}
+void kp_sleep_us(uint64_t timeout_us) {
+    if (timeout_us == 0) return;
+    plat::sleep_us(timeout_us > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)timeout_us);
 }
 void kp_signal() { plat::event_signal(g_kernel_event); }
 
@@ -83,8 +90,8 @@ bool pad_read(portablekit::PadSample& out) {
     plat::PadState s;
     if (!plat::pad_poll(&s)) return false;
     app::settings::poll_touch();   // the top-right corner of the touch screen opens the settings menu
+    const uint64_t now = s.time_us ? s.time_us : plat::now_us();
     if ((s.buttons & kQuitCombo) == kQuitCombo || (s.buttons & plat::PAD_HOME) != 0) {
-        const uint64_t now = plat::now_us();
         if (g_combo_since_us == 0) g_combo_since_us = now;
         if ((s.buttons & plat::PAD_HOME) != 0 || now - g_combo_since_us >= 700000ull) {
             portablekit::Kernel& k = portablekit::kernel();
@@ -96,7 +103,7 @@ bool pad_read(portablekit::PadSample& out) {
     } else {
         g_combo_since_us = 0;
     }
-    out.buttons = apply_layout(s.buttons, s.ry, plat::now_us());
+    out.buttons = apply_layout(s.buttons, s.ry, now);
     out.analog_x = s.lx;
     out.analog_y = s.ly;
     out.right_x = s.rx;
@@ -123,7 +130,11 @@ int64_t audio_fill() { return portablekit::audio::AudioSink::instance().telemetr
 int64_t audio_target() { return (int64_t)portablekit::audio::AudioSink::instance().telemetry().cushion; }
 // sceKernelPowerTick of the game (movies, attract loops): the console's own timers get the tick, at most twice a second.
 void kp_power_tick(uint32_t) { plat::power_tick(500); }
-void on_resume() { portablekit::IsoImage::notify_resumed(); }
+void on_resume() {
+    portablekit::IsoImage::notify_resumed();
+    portablekit::gpu::HdPackFile::notify_resumed();
+    portablekit::movie::Mp4Reader::notify_resumed();
+}
 void audio_close_dev() { plat::audio_close(); }
 void audio_gain(float g) { plat::audio_set_volume(g); }
 void audio_pause_dev(bool p) { plat::audio_set_paused(p); }
@@ -135,6 +146,7 @@ void install_platform_hooks() {
     portablekit::KernelPlatform kp;
     kp.monotonic_us = &kp_monotonic_us;
     kp.wait_event = &kp_wait;
+    kp.sleep_us = &kp_sleep_us;
     kp.signal_event = &kp_signal;
     kp.power_tick = &kp_power_tick;   // plat::power_tick does nothing when config.txt power_tick=0
     portablekit::set_kernel_platform(kp);
@@ -172,6 +184,18 @@ void install_platform_hooks() {
     io.priority = 8;
     portablekit::set_io_thread_platform(io);
     plat::logf("io: the disc read-ahead worker will run on core %d at low priority (config.txt io_cache=0 reads the disc as before)", io.core);
+
+    portablekit::gpu::HdThreadPlatform hd;
+    hd.event_create = &gw_event_create;
+    hd.event_destroy = &gw_event_destroy;
+    hd.event_wait = &gw_event_wait;
+    hd.event_signal = &gw_event_signal;
+    hd.thread_start = &io_thread_start;
+    hd.thread_join = &gw_thread_join;
+    hd.core = plat::helper_core();
+    hd.priority = 8;
+    portablekit::gpu::set_hd_thread_platform(hd);
+    plat::logf("hdtex: the async texture loader will run on core %d at low priority", hd.core);
 
     portablekit::set_pad_provider(&pad_read);
 

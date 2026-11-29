@@ -1238,7 +1238,7 @@ void power_callbacks_start() {
     static bool started = false;
     if (started) return;
     started = true;
-    const SceUID id = sceKernelCreateThread("plat-power", power_thread_main, prio_abs(20), 0x4000, 0, SCE_KERNEL_CPU_MASK_USER_2, nullptr);
+    const SceUID id = sceKernelCreateThread("plat-power", power_thread_main, prio_abs(20), 0x10000, 0, SCE_KERNEL_CPU_MASK_USER_2, nullptr);
     if (id < 0 || sceKernelStartThread(id, 0, nullptr) < 0) logf("power: the callback thread did not start (0x%08X)", (unsigned)id);
 }
 

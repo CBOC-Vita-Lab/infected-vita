@@ -207,6 +207,7 @@ void init() {
 }
 
 void boot_title(const char* title) {
+    if (!g_mtx) return;
     plat::mutex_lock(g_mtx);
     snprintf(g_title, sizeof(g_title), "%s", title);
     g_boot_visible = true;

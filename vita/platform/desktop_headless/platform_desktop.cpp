@@ -530,6 +530,7 @@ AudioStats audio_stats() {
 // ---------------------------------------------------------------- GL (stub)
 bool gl_init(const GlParams&) { logf("GL: not available in the desktop_headless build (stub)"); return false; }
 bool gl_is_ready() { return false; }
+bool gl_is_current_thread() { return false; }
 void gl_swap() {}
 void gl_set_vsync(bool) {}
 void gl_pace_stats(PaceStats* out) { if (out) *out = PaceStats{}; }

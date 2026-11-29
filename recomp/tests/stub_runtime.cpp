@@ -6,6 +6,7 @@
 //   pk_guest_call  g_lean_entry[...] or a test abort
 //   pk_hle_call    deterministic fake: hash of the marshalled arguments (shared with the oracle side of the harness)
 //   pk_fatal       aborts the current trial (siglongjmp)
+#define LEAN_X86_HARNESS
 #include "lean_abi.h"
 #include "stub_runtime.h"
 
@@ -15,14 +16,19 @@
 #include <cstring>
 #include <sys/mman.h>
 
-psprecomp::AllegrexContext g_cpu;
+extern "C" {
+psprecomp::AllegrexContext g_cpu{};
+uint8_t g_lean_fast_ok = 0u;
+}
 
 static uint8_t* map_arena() {
     void* p = mmap(nullptr, 0x06000000u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) { std::perror("mmap"); std::exit(2); }
     return static_cast<uint8_t*>(p);
 }
-extern "C" { uint8_t* const g_ram = map_arena(); }
+static uint8_t* const g_stub_ram = map_arena();
+extern "C" { uint8_t* g_ram = g_stub_ram; }
+void stub_init_ram() { g_ram = g_stub_ram; }
 
 StubState g_stub;
 

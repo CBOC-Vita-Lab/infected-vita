@@ -375,9 +375,15 @@ template <uint32_t W, uint32_t S, uint32_t T, uint32_t D, bool DoEat = true> sta
     constexpr uint32_t L = Len(W), vd = Vd(W), vs = Vs(W);
     constexpr uint32_t op = (W >> 16u) & 31u;
 #if LEAN_HAVE_NEON
-    if constexpr (L == 4u && S == kS0 && D == kD0 && op <= 2u && Contig4(vs) && Contig4(vd)) {
+    if constexpr (L == 4u && S == kS0 && D == kD0 && (op <= 2u || op == 4u || op == 5u) && Contig4(vs) && Contig4(vd)) {
         const float32x4_t a = vld1q_f32(&V(Ix(vs, 4, 0)));
-        vst1q_f32(&V(Ix(vd, 4, 0)), op == 0u ? a : (op == 1u ? vabsq_f32(a) : vnegq_f32(a)));
+        float32x4_t out;
+        if constexpr (op == 0u) out = a;
+        else if constexpr (op == 1u) out = vabsq_f32(a);
+        else if constexpr (op == 2u) out = vnegq_f32(a);
+        else if constexpr (op == 4u) out = vminq_f32(vmaxq_f32(a, vdupq_n_f32(0.0f)), vdupq_n_f32(1.0f));
+        else out = vminq_f32(vmaxq_f32(a, vdupq_n_f32(-1.0f)), vdupq_n_f32(1.0f));
+        vst1q_f32(&V(Ix(vd, 4, 0)), out);
         if constexpr (DoEat) Eat<S, T, D>();
         return;
     }
@@ -457,6 +463,18 @@ template <uint32_t W, uint32_t S, uint32_t T, uint32_t D, bool DoEat = true> sta
     constexpr uint32_t sexp = (W >> 16u) & 31u, mode = (W >> 21u) & 31u;
     constexpr uint32_t m = mode == 16u ? 16u : mode == 17u ? 17u : mode == 18u ? 18u : 19u;
     constexpr float scale = static_cast<float>(1u << sexp);          // 2^sexp (sexp <= 31): exact
+#if LEAN_HAVE_NEON
+    if constexpr (L == 4u && m == 17u && S == kS0 && D == kD0 && Contig4(vs) && Contig4(vd)) {
+        const float32x4_t a = vld1q_f32(&V(Ix(vs, 4, 0)));
+        const float32x4_t sc = sexp == 0u ? a : vmulq_n_f32(a, scale);
+        const int32x4_t iv = vcvtq_s32_f32(sc);
+        const uint32x4_t ok = vceqq_f32(a, a);
+        const int32x4_t res = vbslq_s32(ok, iv, vdupq_n_s32(0x7FFFFFFF));
+        vst1q_f32(&V(Ix(vd, 4, 0)), vreinterpretq_f32_s32(res));
+        if constexpr (DoEat) Eat<S, T, D>();
+        return;
+    }
+#endif
     float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     Rd<vs, L>(s); Spfx<S, L>(s);
     uint32_t r[4] = {0u, 0u, 0u, 0u};
@@ -475,6 +493,16 @@ template <uint32_t W, uint32_t S, uint32_t T, uint32_t D, bool DoEat = true> sta
     constexpr uint32_t L = Len(W), vd = Vd(W), vs = Vs(W);
     constexpr uint32_t sh = (W >> 16u) & 31u;
     constexpr float scale = 1.0f / static_cast<float>(1u << sh);     // 2^-sh: exact
+#if LEAN_HAVE_NEON
+    if constexpr (L == 4u && S == kS0 && D == kD0 && Contig4(vs) && Contig4(vd)) {
+        const int32x4_t iv = vreinterpretq_s32_f32(vld1q_f32(&V(Ix(vs, 4, 0))));
+        float32x4_t fv = vcvtq_f32_s32(iv);
+        if constexpr (sh != 0u) fv = vmulq_n_f32(fv, scale);
+        vst1q_f32(&V(Ix(vd, 4, 0)), fv);
+        if constexpr (DoEat) Eat<S, T, D>();
+        return;
+    }
+#endif
     float s[4] = {0.0f, 0.0f, 0.0f, 0.0f}, r[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     Rd<vs, L>(s); Spfx<S, L>(s);
     r[0] = static_cast<float>(static_cast<int32_t>(B(s[0]))) * scale;
@@ -527,52 +555,81 @@ template <uint32_t W, uint32_t S, uint32_t T, uint32_t D, bool DoEat = true> sta
         float32x4_t out[4];
         if constexpr (ContigM4(vd)) {
             // result column a = sum over c (in order, starting from +0) of source column-vector c * target[a][c]
-            float32x4_t sv[4];
+            // Unrolled and interleaved across all 4 columns using vmulq_lane_f32 (no NEON->VFP stall, hides vadd latency).
+            float32x4_t sv0, sv1, sv2, sv3;
             if constexpr (ContigM4T(vs)) {
-                for (uint32_t c = 0; c < 4; ++c) sv[c] = vld1q_f32(&V(MIx(vs, 4, 0, c)));
+                sv0 = vld1q_f32(&V(MIx(vs, 4, 0, 0))); sv1 = vld1q_f32(&V(MIx(vs, 4, 0, 1)));
+                sv2 = vld1q_f32(&V(MIx(vs, 4, 0, 2))); sv3 = vld1q_f32(&V(MIx(vs, 4, 0, 3)));
             } else {
                 const float32x4x4_t sm = vld4q_f32(&V(MIx(vs, 4, 0, 0)));
-                for (uint32_t c = 0; c < 4; ++c) sv[c] = sm.val[c];
+                sv0 = sm.val[0]; sv1 = sm.val[1]; sv2 = sm.val[2]; sv3 = sm.val[3];
             }
-            float32x4_t tv[4];
+            float32x4_t tv0, tv1, tv2, tv3;
             if constexpr (ContigM4(vt)) {
-                for (uint32_t a = 0; a < 4; ++a) tv[a] = vld1q_f32(&V(MIx(vt, 4, a, 0)));
+                tv0 = vld1q_f32(&V(MIx(vt, 4, 0, 0))); tv1 = vld1q_f32(&V(MIx(vt, 4, 1, 0)));
+                tv2 = vld1q_f32(&V(MIx(vt, 4, 2, 0))); tv3 = vld1q_f32(&V(MIx(vt, 4, 3, 0)));
             } else {
                 const float32x4x4_t tm = vld4q_f32(&V(MIx(vt, 4, 0, 0)));
-                for (uint32_t a = 0; a < 4; ++a) tv[a] = tm.val[a];
+                tv0 = tm.val[0]; tv1 = tm.val[1]; tv2 = tm.val[2]; tv3 = tm.val[3];
             }
-            for (uint32_t a = 0; a < 4; ++a) {
-                float32x4_t acc = vaddq_f32(zero, vmulq_n_f32(sv[0], vgetq_lane_f32(tv[a], 0)));
-                acc = vaddq_f32(acc, vmulq_n_f32(sv[1], vgetq_lane_f32(tv[a], 1)));
-                acc = vaddq_f32(acc, vmulq_n_f32(sv[2], vgetq_lane_f32(tv[a], 2)));
-                acc = vaddq_f32(acc, vmulq_n_f32(sv[3], vgetq_lane_f32(tv[a], 3)));
-                out[a] = acc;
-            }
-            for (uint32_t a = 0; a < 4; ++a) vst1q_f32(&V(MIx(vd, 4, a, 0)), out[a]);
+            const float32x2_t lo0 = vget_low_f32(tv0), lo1 = vget_low_f32(tv1), lo2 = vget_low_f32(tv2), lo3 = vget_low_f32(tv3);
+            const float32x2_t hi0 = vget_high_f32(tv0), hi1 = vget_high_f32(tv1), hi2 = vget_high_f32(tv2), hi3 = vget_high_f32(tv3);
+            float32x4_t a0 = vaddq_f32(zero, vmulq_lane_f32(sv0, lo0, 0));
+            float32x4_t a1 = vaddq_f32(zero, vmulq_lane_f32(sv0, lo1, 0));
+            float32x4_t a2 = vaddq_f32(zero, vmulq_lane_f32(sv0, lo2, 0));
+            float32x4_t a3 = vaddq_f32(zero, vmulq_lane_f32(sv0, lo3, 0));
+            a0 = vaddq_f32(a0, vmulq_lane_f32(sv1, lo0, 1));
+            a1 = vaddq_f32(a1, vmulq_lane_f32(sv1, lo1, 1));
+            a2 = vaddq_f32(a2, vmulq_lane_f32(sv1, lo2, 1));
+            a3 = vaddq_f32(a3, vmulq_lane_f32(sv1, lo3, 1));
+            a0 = vaddq_f32(a0, vmulq_lane_f32(sv2, hi0, 0));
+            a1 = vaddq_f32(a1, vmulq_lane_f32(sv2, hi1, 0));
+            a2 = vaddq_f32(a2, vmulq_lane_f32(sv2, hi2, 0));
+            a3 = vaddq_f32(a3, vmulq_lane_f32(sv2, hi3, 0));
+            a0 = vaddq_f32(a0, vmulq_lane_f32(sv3, hi0, 1));
+            a1 = vaddq_f32(a1, vmulq_lane_f32(sv3, hi1, 1));
+            a2 = vaddq_f32(a2, vmulq_lane_f32(sv3, hi2, 1));
+            a3 = vaddq_f32(a3, vmulq_lane_f32(sv3, hi3, 1));
+            vst1q_f32(&V(MIx(vd, 4, 0, 0)), a0); vst1q_f32(&V(MIx(vd, 4, 1, 0)), a1);
+            vst1q_f32(&V(MIx(vd, 4, 2, 0)), a2); vst1q_f32(&V(MIx(vd, 4, 3, 0)), a3);
         } else {
             // ContigM4T(vd): result row b (contiguous across a=0..3 at MIx(vd,4,0,b)) = sum_c T_c * s[b][c]
-            float32x4_t tv[4];
+            float32x4_t tv0, tv1, tv2, tv3;
             if constexpr (ContigM4T(vt)) {
-                for (uint32_t c = 0; c < 4; ++c) tv[c] = vld1q_f32(&V(MIx(vt, 4, 0, c)));
+                tv0 = vld1q_f32(&V(MIx(vt, 4, 0, 0))); tv1 = vld1q_f32(&V(MIx(vt, 4, 0, 1)));
+                tv2 = vld1q_f32(&V(MIx(vt, 4, 0, 2))); tv3 = vld1q_f32(&V(MIx(vt, 4, 0, 3)));
             } else {
                 const float32x4x4_t tm = vld4q_f32(&V(MIx(vt, 4, 0, 0)));
-                for (uint32_t c = 0; c < 4; ++c) tv[c] = tm.val[c];
+                tv0 = tm.val[0]; tv1 = tm.val[1]; tv2 = tm.val[2]; tv3 = tm.val[3];
             }
-            float32x4_t sv[4];
+            float32x4_t sv0, sv1, sv2, sv3;
             if constexpr (ContigM4(vs)) {
-                for (uint32_t b = 0; b < 4; ++b) sv[b] = vld1q_f32(&V(MIx(vs, 4, b, 0)));
+                sv0 = vld1q_f32(&V(MIx(vs, 4, 0, 0))); sv1 = vld1q_f32(&V(MIx(vs, 4, 1, 0)));
+                sv2 = vld1q_f32(&V(MIx(vs, 4, 2, 0))); sv3 = vld1q_f32(&V(MIx(vs, 4, 3, 0)));
             } else {
                 const float32x4x4_t sm = vld4q_f32(&V(MIx(vs, 4, 0, 0)));
-                for (uint32_t b = 0; b < 4; ++b) sv[b] = sm.val[b];
+                sv0 = sm.val[0]; sv1 = sm.val[1]; sv2 = sm.val[2]; sv3 = sm.val[3];
             }
-            for (uint32_t b = 0; b < 4; ++b) {
-                float32x4_t acc = vaddq_f32(zero, vmulq_n_f32(tv[0], vgetq_lane_f32(sv[b], 0)));
-                acc = vaddq_f32(acc, vmulq_n_f32(tv[1], vgetq_lane_f32(sv[b], 1)));
-                acc = vaddq_f32(acc, vmulq_n_f32(tv[2], vgetq_lane_f32(sv[b], 2)));
-                acc = vaddq_f32(acc, vmulq_n_f32(tv[3], vgetq_lane_f32(sv[b], 3)));
-                out[b] = acc;
-            }
-            for (uint32_t b = 0; b < 4; ++b) vst1q_f32(&V(MIx(vd, 4, 0, b)), out[b]);
+            const float32x2_t lo0 = vget_low_f32(sv0), lo1 = vget_low_f32(sv1), lo2 = vget_low_f32(sv2), lo3 = vget_low_f32(sv3);
+            const float32x2_t hi0 = vget_high_f32(sv0), hi1 = vget_high_f32(sv1), hi2 = vget_high_f32(sv2), hi3 = vget_high_f32(sv3);
+            float32x4_t b0 = vaddq_f32(zero, vmulq_lane_f32(tv0, lo0, 0));
+            float32x4_t b1 = vaddq_f32(zero, vmulq_lane_f32(tv0, lo1, 0));
+            float32x4_t b2 = vaddq_f32(zero, vmulq_lane_f32(tv0, lo2, 0));
+            float32x4_t b3 = vaddq_f32(zero, vmulq_lane_f32(tv0, lo3, 0));
+            b0 = vaddq_f32(b0, vmulq_lane_f32(tv1, lo0, 1));
+            b1 = vaddq_f32(b1, vmulq_lane_f32(tv1, lo1, 1));
+            b2 = vaddq_f32(b2, vmulq_lane_f32(tv1, lo2, 1));
+            b3 = vaddq_f32(b3, vmulq_lane_f32(tv1, lo3, 1));
+            b0 = vaddq_f32(b0, vmulq_lane_f32(tv2, hi0, 0));
+            b1 = vaddq_f32(b1, vmulq_lane_f32(tv2, hi1, 0));
+            b2 = vaddq_f32(b2, vmulq_lane_f32(tv2, hi2, 0));
+            b3 = vaddq_f32(b3, vmulq_lane_f32(tv2, hi3, 0));
+            b0 = vaddq_f32(b0, vmulq_lane_f32(tv3, hi0, 1));
+            b1 = vaddq_f32(b1, vmulq_lane_f32(tv3, hi1, 1));
+            b2 = vaddq_f32(b2, vmulq_lane_f32(tv3, hi2, 1));
+            b3 = vaddq_f32(b3, vmulq_lane_f32(tv3, hi3, 1));
+            vst1q_f32(&V(MIx(vd, 4, 0, 0)), b0); vst1q_f32(&V(MIx(vd, 4, 0, 1)), b1);
+            vst1q_f32(&V(MIx(vd, 4, 0, 2)), b2); vst1q_f32(&V(MIx(vd, 4, 0, 3)), b3);
         }
         if constexpr (DoEat) Eat<S, T, D>();
         return;
@@ -597,10 +654,6 @@ template <uint32_t W, uint32_t S, uint32_t T, uint32_t D, bool DoEat = true> sta
     if constexpr (S == kS0 && T == kT0 && D == kD0) {
 #if LEAN_HAVE_NEON
         if constexpr (side == 4u && (ContigM4(vs) || ContigM4T(vs)) && Contig4(vd)) {
-            const float t0 = input_length >= 1u ? V(Ix(vt, 4, 0)) : 0.0f;
-            const float t1 = input_length >= 2u ? V(Ix(vt, 4, 1)) : 0.0f;
-            const float t2 = input_length >= 3u ? V(Ix(vt, 4, 2)) : 0.0f;
-            const float t3 = input_length >= 4u ? V(Ix(vt, 4, 3)) : 1.0f;
             float32x4_t col[4];
             if constexpr (ContigM4T(vs)) {
                 for (uint32_t c = 0; c < 4; ++c) col[c] = vld1q_f32(&V(MIx(vs, 4, 0, c)));
@@ -608,6 +661,20 @@ template <uint32_t W, uint32_t S, uint32_t T, uint32_t D, bool DoEat = true> sta
                 const float32x4x4_t cm = vld4q_f32(&V(MIx(vs, 4, 0, 0)));
                 for (uint32_t c = 0; c < 4; ++c) col[c] = cm.val[c];
             }
+            if constexpr (input_length == 4u && Contig4(vt)) {
+                const float32x4_t tv = vld1q_f32(&V(Ix(vt, 4, 0)));
+                const float32x2_t lo = vget_low_f32(tv), hi = vget_high_f32(tv);
+                float32x4_t acc = vaddq_f32(vdupq_n_f32(0.0f), vmulq_lane_f32(col[0], lo, 0));
+                acc = vaddq_f32(acc, vmulq_lane_f32(col[1], lo, 1));
+                acc = vaddq_f32(acc, vmulq_lane_f32(col[2], hi, 0));
+                acc = vaddq_f32(acc, vmulq_lane_f32(col[3], hi, 1));
+                vst1q_f32(&V(Ix(vd, 4, 0)), acc);
+                return;
+            }
+            const float t0 = input_length >= 1u ? V(Ix(vt, 4, 0)) : 0.0f;
+            const float t1 = input_length >= 2u ? V(Ix(vt, 4, 1)) : 0.0f;
+            const float t2 = input_length >= 3u ? V(Ix(vt, 4, 2)) : 0.0f;
+            const float t3 = input_length >= 4u ? V(Ix(vt, 4, 3)) : 1.0f;
             float32x4_t acc = vaddq_f32(vdupq_n_f32(0.0f), vmulq_n_f32(col[0], t0));
             acc = vaddq_f32(acc, vmulq_n_f32(col[1], t1));
             acc = vaddq_f32(acc, vmulq_n_f32(col[2], t2));

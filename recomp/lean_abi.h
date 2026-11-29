@@ -44,19 +44,39 @@ extern "C" void lean_trace(uint32_t pc, uint32_t mask, uint32_t a0, uint32_t a1,
 //
 // The runtime provides these symbols (and only these) to the generated corpus; the corpus provides
 // g_lean_entry / g_lean_entry_count (liblean_*.a).
-extern psprecomp::AllegrexContext g_cpu;            // the one live register file (VFPU state, import/regfile marshalling)
 extern "C" {
+extern psprecomp::AllegrexContext g_cpu;            // the one live register file (VFPU state, import/regfile marshalling)
+#ifdef LEAN_X86_HARNESS
+extern uint8_t* g_ram;                               // flat guest arena (non-const in test harness to match psprecomp/exec.hpp)
+#else
 extern uint8_t* const g_ram;                         // flat guest arena, 0x04200000 bytes, see LEAN_H
+#endif
 void pk_guest_call(uint32_t pc);                     // run the guest function at pc to its return, regfile convention on g_cpu
 void pk_hle_call(uint32_t stub_pc);                  // HLE import; arguments / results in g_cpu (a0..a7, sp, f12..f19 -> v0, v1, f0)
 [[noreturn]] void pk_fatal(const char* what, uint32_t pc);
 void pk_yield(void);                                 // only referenced when the profile's yield list is non-empty
 extern void (*const g_lean_entry[])();               // index (pc - 0x08804000) >> 2, nullptr = not a function start
 extern const uint32_t g_lean_entry_count;
+extern uint8_t g_lean_fast_ok;                       // 1 when g_lean_entry[] can be jumped to directly for jalr
 }
 #define PK_YIELD() pk_yield()
 
 #define LEAN_BASE 0x08804000u
+
+static LEAN_INLINE void lean_call_ind(uint32_t pc) {
+    if (LEAN_LIKELY(g_lean_fast_ok != 0u)) {
+        const uint32_t delta = (pc & 0x1FFFFFFFu) - LEAN_BASE;
+        const uint32_t idx = delta >> 2u;
+        if (LEAN_LIKELY((delta & 3u) == 0u && idx < g_lean_entry_count)) {
+            void (*const fn)() = g_lean_entry[idx];
+            if (LEAN_LIKELY(fn != nullptr)) {
+                fn();
+                return;
+            }
+        }
+    }
+    pk_guest_call(pc);
+}
 
 // ------------------------------------------------------------------------------------------------ bits and floats
 typedef uint32_t u32;
@@ -296,27 +316,40 @@ static LEAN_INLINE uint32_t lean_trunc_w(float v) {
 #endif
 }
 static LEAN_INLINE uint32_t lean_round_w(float v) {
-    if (!__builtin_isfinite(v)) return lean_nonfinite_word(v);
-    return lean_clamp_word(__builtin_floor((double)v + 0.5));
+    if (LEAN_UNLIKELY(v != v || v >= 2147483648.0f)) return 0x7FFFFFFFu;
+    if (LEAN_UNLIKELY(v <= -2147483648.0f)) return 0x80000000u;
+    const int32_t i = (int32_t)v;
+    const float frac = v - (float)i;  // exact for all |v| < 2^23; 0 for |v| >= 2^23 (already integral)
+    if (frac >= 0.5f) return (uint32_t)(i + 1);
+    if (frac < -0.5f) return (uint32_t)(i - 1);
+    return (uint32_t)i;
 }
 static LEAN_INLINE uint32_t lean_ceil_w(float v) {
-    if (!__builtin_isfinite(v)) return lean_nonfinite_word(v);
-    return lean_clamp_word(__builtin_ceil((double)v));
+    if (LEAN_UNLIKELY(v != v || v >= 2147483648.0f)) return 0x7FFFFFFFu;
+    if (LEAN_UNLIKELY(v <= -2147483648.0f)) return 0x80000000u;
+    const int32_t i = (int32_t)v;
+    return (uint32_t)(v > (float)i ? i + 1 : i);
 }
 static LEAN_INLINE uint32_t lean_floor_w(float v) {
-    if (!__builtin_isfinite(v)) return lean_nonfinite_word(v);
-    return lean_clamp_word(__builtin_floor((double)v));
+    if (LEAN_UNLIKELY(v != v || v >= 2147483648.0f)) return 0x7FFFFFFFu;
+    if (LEAN_UNLIKELY(v <= -2147483648.0f)) return 0x80000000u;
+    const int32_t i = (int32_t)v;
+    return (uint32_t)(v < (float)i ? i - 1 : i);
 }
 static LEAN_INLINE uint32_t lean_cvt_w(float v) {
-    if (!__builtin_isfinite(v)) return lean_nonfinite_word(v);
-    double c;
-    switch (g_cpu.fcr31 & 3u) {
-    case 0: c = lean_round_even((double)v); break;
-    case 1: c = __builtin_trunc((double)v); break;
-    case 2: c = __builtin_ceil((double)v); break;
-    default: c = __builtin_floor((double)v); break;
-    }
-    return lean_clamp_word(c);
+    const uint32_t rm = g_cpu.fcr31 & 3u;
+    if (rm == 1u) return lean_trunc_w(v);
+    if (rm == 2u) return lean_ceil_w(v);
+    if (rm == 3u) return lean_floor_w(v);
+    if (LEAN_UNLIKELY(v != v || v >= 2147483648.0f)) return 0x7FFFFFFFu;
+    if (LEAN_UNLIKELY(v <= -2147483648.0f)) return 0x80000000u;
+    const int32_t i = (int32_t)v;
+    const float frac = v - (float)i;
+    if (frac > 0.5f) return (uint32_t)(i + 1);
+    if (frac < -0.5f) return (uint32_t)(i - 1);
+    if (frac == 0.5f) return (uint32_t)((i & 1) ? i + 1 : i);
+    if (frac == -0.5f) return (uint32_t)((i & 1) ? i - 1 : i);
+    return (uint32_t)i;
 }
 static LEAN_INLINE float lean_cvt_s_w(uint32_t bits) { return (float)(int32_t)bits; }
 
@@ -371,7 +404,13 @@ static inline uint32_t lean_hook_strcmp(uint32_t a, uint32_t b) {
     const uint32_t safe = ra < rb ? ra : rb;
     const uint8_t* p = lean_h(a);
     const uint8_t* q = lean_h(b);
-    for (uint32_t i = 0u; i < safe; ++i) {
+    uint32_t i = 0u;
+    for (; i + 4u <= safe; i += 4u) {
+        const uint32_t wp = *(const lean_u32u*)(p + i);
+        const uint32_t wq = *(const lean_u32u*)(q + i);
+        if (wp != wq || (((wp - 0x01010101u) & ~wp & 0x80808080u) != 0u)) break;
+    }
+    for (; i < safe; ++i) {
         const uint32_t x = p[i];
         const uint32_t y = q[i];
         if (x != y || x == 0u) return x - y;

@@ -10,6 +10,9 @@
 #include <atomic>
 #include <malloc.h>
 #include <string.h>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 #include <psp2/audioout.h>
 
@@ -176,24 +179,38 @@ void pump_main(void*) {
         }
         const uint32_t vol = g.volume_q16.load(std::memory_order_relaxed);
         if (vol != 65536) {
-            for (uint32_t k = 0; k < grain * 2; k++) g.out[k] = (int16_t)(((int32_t)g.out[k] * (int32_t)vol) >> 16);
+            uint32_t k = 0;
+#if defined(__ARM_NEON)
+            const int32x4_t v_vol = vdupq_n_s32((int32_t)vol);
+            for (; k + 8 <= grain * 2; k += 8) {
+                const int16x8_t s = vld1q_s16(g.out + k);
+                const int16x4_t lo = vshrn_n_s32(vmulq_s32(vmovl_s16(vget_low_s16(s)), v_vol), 16);
+                const int16x4_t hi = vshrn_n_s32(vmulq_s32(vmovl_s16(vget_high_s16(s)), v_vol), 16);
+                vst1q_s16(g.out + k, vcombine_s16(lo, hi));
+            }
+#endif
+            for (; k < grain * 2; k++) g.out[k] = (int16_t)(((int32_t)g.out[k] * (int32_t)vol) >> 16);
         }
         if (g.resumed.exchange(false)) check_port_after_resume();
         uint64_t t0 = now_us();
         int rc = sceAudioOutOutput(g.port, g.out);
-        uint32_t dt = (uint32_t)(now_us() - t0);
+        uint64_t done = now_us();
+        uint32_t dt = (uint32_t)(done - t0);
         if (rc < 0) {
             g.out_errors.fetch_add(1, std::memory_order_relaxed);
             // Sleep or Home can take the port away: release it and open it again, then play this period once more (one retry).
             if (retry_on && reopen_port("output error", rc)) {
                 t0 = now_us();
                 rc = sceAudioOutOutput(g.port, g.out);
-                dt = (uint32_t)(now_us() - t0);
+                done = now_us();
+                dt = (uint32_t)(done - t0);
             }
-            if (rc < 0) sleep_us(5000);   // do not spin if the port went away
+            if (rc < 0) {
+                sleep_us(5000);   // do not spin if the port went away
+                done = now_us();
+            }
         }
         // the core-3 watchdog: the time between two finished periods is the period when the thread keeps up
-        const uint64_t done = now_us();
         if (last_done != 0) {
             const uint64_t gap = done - last_done;
             if (period_us > 0 && period_is_late(gap, period_us, 3, 1500000)) g.late_periods.fetch_add(1, std::memory_order_relaxed);

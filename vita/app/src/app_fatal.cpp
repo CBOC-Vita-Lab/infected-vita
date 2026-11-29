@@ -1,5 +1,6 @@
 #include "app_fatal.h"
 
+#include <atomic>
 #include <exception>
 #include <stdio.h>
 
@@ -9,12 +10,11 @@
 
 namespace app {
 namespace {
-bool g_in_fatal = false;
+std::atomic<bool> g_in_fatal{false};
 }
 
 void fatal(const char* title, const std::string& message, bool has_guest_pc, uint32_t guest_pc) {
-    if (g_in_fatal) plat::exit_process(3);   // a fault while reporting a fault: leave
-    g_in_fatal = true;
+    if (g_in_fatal.exchange(true, std::memory_order_acq_rel)) plat::exit_process(3);   // a fault while reporting a fault: leave
     std::string body = message;
     if (has_guest_pc) {
         char pc[64];
@@ -31,7 +31,7 @@ void fatal(const char* title, const std::string& message, bool has_guest_pc, uin
         plat::GlParams p;
         if (plat::gl_init(p)) ui::init();
     }
-    if (plat::gl_is_ready()) {
+    if (plat::gl_is_ready() && plat::gl_is_current_thread()) {
         ui::message_show(title, body.c_str(), wait ? "Press START to exit.  The details are in ux0:data/infected/log.txt" : "Exiting.");
         const uint64_t t0 = plat::now_us();
         for (;;) {
@@ -40,6 +40,9 @@ void fatal(const char* title, const std::string& message, bool has_guest_pc, uin
             if (plat::pad_poll(&pad) && (pad.buttons & plat::PAD_START) && wait) break;
             if (!wait && plat::now_us() - t0 > 3000000ull) break;
         }
+    } else if (plat::gl_is_ready()) {
+        plat::logf("FATAL: entered on non-GL thread (tid %d); skipping fatal UI to avoid concurrent vitaGL access", plat::thread_current_id());
+        plat::log_flush();
     } else {
         plat::logf("FATAL: no screen available; exiting");
     }

@@ -11,6 +11,7 @@
 //     the entry sp), the VFPU registers / control, fcr31 (without the condition bit).
 // Trials in which the oracle cannot finish (unmapped access, budget, unsupported op, jalr to non-code) are skipped.
 // A trial where the oracle finishes and lean aborts, crashes or times out is a MISMATCH.
+#define LEAN_X86_HARNESS
 #include "lean_abi.h"
 #include "stub_runtime.h"
 
@@ -152,7 +153,7 @@ static void protect_vram() { mprotect(g_ram + kVramOff, kVramBytes, PROT_READ); 
 static void special_compare_reset(std::vector<std::string>* out) {
     const bool vdiff = std::memcmp(g_ivram, g_ram + kVramOff, kVramBytes) != 0;
     if (vdiff && out) out->push_back("vram differs");
-    if (out && std::memcmp(g_ivram + kVramBytes, g_ram + kScratchOff, kScratchBytes) != 0) out->push_back("scratchpad differs");
+    if (out && std::memcmp(g_side[0].lo + kScratchOff, g_ram + kScratchOff, kScratchBytes) != 0) out->push_back("scratchpad differs");
     if (vdiff || g_vram_dirty) {
         std::memset(g_ivram, 0, kVramBytes);
         mprotect(g_ram + kVramOff, kVramBytes, PROT_READ | PROT_WRITE);
@@ -161,7 +162,6 @@ static void special_compare_reset(std::vector<std::string>* out) {
     mprotect(g_ram + 0x02000000u, 0x02000000u, PROT_NONE);
     mprotect(g_ram + kVramOff + kVramBytes, 0x06000000u - kVramOff - kVramBytes, PROT_NONE);
     }
-    std::memset(g_ivram + kVramBytes, 0, kScratchBytes);
 }
 
 // Install the trial's initial memory: pristine image everywhere, the trial window over the arena/stack.
@@ -694,6 +694,7 @@ int main(int argc, char** argv) {
     for (auto& r : kRows) { g_entries.push_back(r.addr); g_entry_set.insert(r.addr); }
 
     psprecomp::Runtime rt(kRamSize);
+    stub_init_ram(); // keep lean arena separate from oracle rt.memory()
     g_rt = &rt;
     rt.register_function(kSentinel, &noop_fn, "sentinel");
     for (auto& s : kStubs) rt.register_function(s.stub, &noop_fn, "stub");
@@ -703,7 +704,7 @@ int main(int argc, char** argv) {
     std::memcpy(g_base + 0x804000, image.data(), image.size());
     std::memcpy(g_ip, g_base, kRamSize);
     std::memcpy(g_ram, g_base, kRamSize);
-    g_ivram = const_cast<uint8_t*>(rt.memory().vram_bytes().data());
+    g_ivram = rt.memory().arena() + psprecomp::GuestMemory::kArenaVramOffset;
     setup_side(g_side[0], g_ip);
     setup_side(g_side[1], g_ram);
     protect_vram();

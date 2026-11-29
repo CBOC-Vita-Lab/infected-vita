@@ -185,6 +185,10 @@ class FuncGen:
                     loc = self.frame_ref(key)
                     if k in ('Lwl', 'Lwr'): setr(rt, 'lean_lw_p(%s)' % loc)
                     else: A('lean_sw_p(%s, %s);' % (loc, self.R(rt)))
+                elif rs not in (0, 28) and not self.E.no_alias:
+                    loc = self.alias_ptr(out, rs, lr_off)
+                    if k in ('Lwl', 'Lwr'): setr(rt, 'lean_lw_p(%s)' % loc)
+                    else: A('lean_sw_p(%s, %s);' % (loc, self.R(rt)))
                 else:
                     a = self.addr(rs, lr_off)
                     if k in ('Lwl', 'Lwr'): setr(rt, 'lean_ulw(%s)' % a)
@@ -387,7 +391,7 @@ class FuncGen:
             regs = regs_in(ms)
             lines += self.marshal_to_cpu(regs)
             lines.append('g_cpu.gpr[29] = %s;' % self.R(SP))
-            lines.append('pk_guest_call(jt);')
+            lines.append('lean_call_ind(jt);')
             self.needs_jt = True
             for r in (V0, V1, F0):
                 lines.append('%s = %s;' % (self.Wr(r), cpu_ref(r)))
@@ -589,8 +593,15 @@ class FuncGen:
             n = nodes[nid]
             k = n.kind
             L_ = []
-            # alias state: inherited from the single predecessor when it was emitted earlier, empty at joins / loop headers
-            self.al = dict(self.alias_out[n.pred[0]]) if len(n.pred) == 1 and n.pred[0] in self.alias_out else {}
+            # alias state: inherited from predecessor(s) when ALL predecessors have already been emitted (forward joins keep live aliases)
+            if len(n.pred) == 1 and n.pred[0] in self.alias_out:
+                self.al = dict(self.alias_out[n.pred[0]])
+            elif len(n.pred) > 1 and all(p in self.alias_out for p in n.pred):
+                common = set(self.alias_out[n.pred[0]].keys())
+                for p in n.pred[1:]: common &= self.alias_out[p].keys()
+                self.al = {r: 'b%d' % r for r in common}
+            else:
+                self.al = {}
             if k in ('n', 'slot'):
                 if not self.is_dead(nid):
                     L_ += self.lower(nid, n)

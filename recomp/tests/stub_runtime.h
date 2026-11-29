@@ -25,3 +25,4 @@ struct StubState {
     int depth = 0;
 };
 extern StubState g_stub;
+void stub_init_ram();

@@ -338,6 +338,13 @@ func (g *FuncGen) lower(nid int, n *Node) []string {
 				} else {
 					A(fmt.Sprintf("lean_sw_p(%s, %s);", loc, g.R(rt)))
 				}
+			} else if rs != 0 && rs != 28 && !g.E.NoAlias {
+				loc := g.aliasPtr(&out, rs, uint32(lrOff))
+				if k == KLwl || k == KLwr {
+					setr(rt, fmt.Sprintf("lean_lw_p(%s)", loc))
+				} else {
+					A(fmt.Sprintf("lean_sw_p(%s, %s);", loc, g.R(rt)))
+				}
 			} else {
 				a := g.addr(rs, uint32(lrOff))
 				if k == KLwl || k == KLwr {
@@ -776,7 +783,7 @@ func (g *FuncGen) callLines(nd *Node, tail bool) []string {
 		ms = ms.Or(mdv.And(after.reg()).And(outEnc))
 		lines = append(lines, g.marshalToCPU(ms.Regs())...)
 		lines = append(lines, fmt.Sprintf("g_cpu.gpr[29] = %s;", g.R(SP)))
-		lines = append(lines, "pk_guest_call(jt);")
+		lines = append(lines, "lean_call_ind(jt);")
 		g.needsJt = true
 		for _, r := range []int{V0, V1, F0} {
 			lines = append(lines, fmt.Sprintf("%s = %s;", g.Wr(r), cpuRef(r)))
@@ -1129,10 +1136,23 @@ func (g *FuncGen) Gen() ([]string, error) {
 		n := nodes[nid]
 		k := n.Kind
 		var L_ []string
-		// alias state: inherited from the single predecessor when it was emitted earlier, empty at joins / loop headers
+		// alias state: inherited from predecessor(s) when ALL predecessors have already been emitted (forward joins keep live aliases)
 		g.al = 0
 		if len(n.Pred) == 1 && g.aliasSet[n.Pred[0]] {
 			g.al = g.aliasOut[n.Pred[0]]
+		} else if len(n.Pred) > 1 {
+			allSet := true
+			common := ^uint32(0)
+			for _, p := range n.Pred {
+				if !g.aliasSet[p] {
+					allSet = false
+					break
+				}
+				common &= g.aliasOut[p]
+			}
+			if allSet {
+				g.al = common
+			}
 		}
 		switch k {
 		case NN, NSlot:

@@ -406,6 +406,7 @@ struct GlParams {
 // Desktop twin: always false ("GL not available in the headless build").
 bool gl_init(const GlParams& p);
 bool gl_is_ready();
+bool gl_is_current_thread();                   // true when gl_is_ready() and the caller is the thread that called gl_init()
 void gl_swap();                                // vglSwapBuffers(GL_FALSE); returns after the frame is queued (see VITAGL_NOTES.md section 4)
 void gl_set_vsync(bool on);
 // Present pacing. Every gl_swap() is timed against the display's vblank counter: how many vblanks passed since the swap before.
