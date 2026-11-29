@@ -34,15 +34,24 @@ It adds the optional HD packs too (choose `texpack_2x.bin` and, if you like, `te
 
 Other computers (32-bit or ARM Windows, ARM Linux) can't build the game. Build it on another machine (next section) and choose the finished `infected.vpk` in the installer.
 
-## Another way: `infected-build`
+## Another way: `infected-build` (direct to VitaShell over Wi-Fi or USB)
 
-The release page has the same builder for each system, `Infected-Vita-builder-<your system>.tar.gz`. Unpack it and run `infected-build Infected.iso`
-(on Windows, drag the `.iso` onto `infected-build.exe`). It writes `infected.vpk` next to the ISO, and every system makes the byte-identical game.
+The release page has the standalone builder for each system, `Infected-Vita-builder-<your system>.tar.gz` (nothing else to install). Unpack it and:
 
-1. **Install the app.** Copy `infected.vpk` to the Vita (USB or FTP), open it in VitaShell and press **CROSS**. An **Infected** bubble appears on the home screen.
-2. **Add your game.** Copy your Infected ISO into **`ux0:data/infected/`**. Any file name that ends in `.iso` works.
-   (If the folder is not there yet, start the app once. It makes the folder and tells you what is missing.)
-3. **Play.** Open the bubble.
+* **Double-click (interactive):** double-click `infected-build` (or `Install-Infected-macOS.command` on Mac / `Install-Infected-Windows.bat` on Windows), drag your `Infected.iso` into the window, and when the build finishes type the IP shown by VitaShell (`SELECT` → FTP) or drag your Vita USB drive. It uploads `infected.vpk` to `ux0:/infected.vpk` and copies `Infected.iso` to `ux0:/data/infected/` (skipping the ISO if it's already there).
+* **One-command Wi-Fi install (VitaShell FTP):**
+  ```sh
+  ./infected-build --vita 192.168.1.50 Infected.iso
+  ```
+* **One-command USB install (VitaShell USB):**
+  ```sh
+  ./infected-build --usb /Volumes/VITA Infected.iso
+  ```
+* **Fast test build (`--fast`) / VPK-only update (`--skip-iso`):** add `--fast` to skip LTO (~3× faster build; full LTO is the default for maximum 60 fps performance), or `--skip-iso` when `Infected.iso` is already in `ux0:data/infected/`. You can also send an already-built VPK straight to VitaShell with `./infected-build --vita 192.168.1.50 infected.vpk`.
+
+Then on your Vita:
+1. **Install the app.** In VitaShell, open `ux0:/infected.vpk` and press **CROSS**. An **Infected** bubble appears on the home screen.
+2. **Play.** Open the bubble (`Infected.iso` is already in `ux0:data/infected/`).
 
 Developers who want to build everything by hand: [`docs/BUILDING.md`](docs/BUILDING.md) (the manual route, for developers).
 

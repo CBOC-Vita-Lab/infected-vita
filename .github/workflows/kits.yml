@@ -289,6 +289,11 @@ jobs:
           if [ -f "$src" ]; then
             cp "$src" "$T/kit/infected-build${{ matrix.exe }}"; chmod 755 "$T/kit/infected-build${{ matrix.exe }}"
             ls -l "$T/kit/infected-build${{ matrix.exe }}"
+            case "${{ matrix.os }}" in
+              windows) cp builder/kit/launchers/Install-Infected-Windows.bat "$T/kit/" ;;
+              mac)     cp builder/kit/launchers/Install-Infected-macOS.command "$T/kit/"; chmod 755 "$T/kit/Install-Infected-macOS.command" ;;
+              linux)   cp builder/kit/launchers/Install-Infected-Linux.sh "$T/kit/"; chmod 755 "$T/kit/Install-Infected-Linux.sh" ;;
+            esac
           else
             echo "::warning title=No infected-build::the ${{ matrix.name }} kit is built without the infected-build program (builder/cmd/infected-build is absent on this branch)"
           fi

@@ -22,13 +22,18 @@ For players: [`docs/BUILDING.md`](../docs/BUILDING.md), "The easy way". This pag
 ## Using it by hand
 
 ```
-infected-build [--out DIR] [--jobs N] [--work DIR] [--progress] [--keep] [--kit DIR] [--verify] Infected.iso
+infected-build [--out DIR] [--vita IP[:PORT] | --usb DIR] [--skip-iso] [--fast] [--jobs N] [--work DIR] [--progress] [--keep] [--kit DIR] [--verify] Infected.iso
+infected-build --vita IP[:PORT] infected.vpk                  (send an existing VPK straight to VitaShell FTP)
 infected-build --gen DIR [--out DIR] [--work DIR] ...        (no disc: build from C++ that is already generated)
 ```
 
 | | |
 | --- | --- |
 | `--out DIR` | where `infected.vpk` goes (default: the folder of the .iso) |
+| `--vita IP[:PORT]` | upload `infected.vpk` (`ux0:/infected.vpk`) and the `.iso` (`ux0:/data/infected/`, skipped if same size exists) directly to VitaShell FTP (default port `1337`) |
+| `--usb DIR` | copy `infected.vpk` and the `.iso` directly to a VitaShell USB drive root |
+| `--skip-iso` | with `--vita` or `--usb`, only transfer `infected.vpk` |
+| `--fast` | skip LTO for ~3× quicker local builds (default full LTO gives the highest FPS on Vita) |
 | `--jobs N` | parallel compiles and LTO partitions (default `min(CPUs, free RAM / 1.5 GB)`, at least 1) |
 | `--work DIR` | work folder (default: a new short folder in the temporary folder). Only what the builder made in it is deleted. |
 | `--progress` | machine-readable output on stdout, see below |

@@ -37,14 +37,30 @@ const (
 
 // Options is what the command line asks for.
 type Options struct {
-	ISO     string
-	OutDir  string // default: the folder of the ISO
-	WorkDir string // default: a new folder in the temporary folder
-	KitDir  string // default: the folder of this program
-	GenDir  string // build from this folder of already generated C++ (lean_*.cpp, lean_table.cpp, lean_decls.h) instead of from a disc
-	Jobs    int    // 0: automatic
-	Keep    bool
-	Verify  bool // check the SHA-256 of every kit file
+	ISO      string
+	OutDir   string // default: the folder of the ISO
+	WorkDir  string // default: a new folder in the temporary folder
+	KitDir   string // default: the folder of this program
+	GenDir   string // build from this folder of already generated C++ (lean_*.cpp, lean_table.cpp, lean_decls.h) instead of from a disc
+	Jobs     int    // 0: automatic
+	Keep     bool
+	Verify   bool   // check the SHA-256 of every kit file
+	Fast     bool   // skip LTO for much faster builds (~2-3x quicker; full LTO default is faster on the Vita)
+	VitaAddr string // VitaShell FTP IP[:PORT] (default port 1337) to deploy infected.vpk + ISO directly
+	USBDir   string // mounted VitaShell USB drive root to copy infected.vpk + ISO directly
+	SkipISO  bool   // with --vita or --usb, only send infected.vpk (ISO already on the Vita)
+}
+
+// stripLTOArgs removes LTO flags when --fast is requested so GCC compiles and links plain ARM objects.
+func stripLTOArgs(args []string) []string {
+	out := make([]string, 0, len(args))
+	for _, a := range args {
+		if a == "-flto" || strings.HasPrefix(a, "-flto=") || strings.HasPrefix(a, "-flto-partition=") {
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
 }
 
 // Builder runs the whole pipeline.
@@ -500,7 +516,11 @@ func (b *Builder) compile(ctx context.Context) error {
 				stem := strings.TrimSuffix(filepath.Base(src), ".cpp")
 				v := b.vars()
 				v["stem"] = stem
-				args, err := v.ExpandArgs(b.kit.Compile.Args, nil)
+				compileArgs := b.kit.Compile.Args
+				if b.Opt.Fast {
+					compileArgs = stripLTOArgs(compileArgs)
+				}
+				args, err := v.ExpandArgs(compileArgs, nil)
 				if err == nil {
 					err = r.Run("compile "+stem, cwd, cxx, args)
 				}
@@ -576,6 +596,10 @@ func (b *Builder) runLink(ctx context.Context, padObject, elf string) error {
 	raw, err := b.kit.LinkArgs()
 	if err != nil {
 		return err
+	}
+	if b.Opt.Fast {
+		raw = stripLTOArgs(raw)
+		b.log.Printf("== fast build mode (--fast): LTO disabled")
 	}
 	v := b.vars()
 	v["lean"] = filepath.Join(b.work, "liblean_vita_lto.a")

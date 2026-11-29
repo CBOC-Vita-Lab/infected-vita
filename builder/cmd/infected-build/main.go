@@ -19,23 +19,28 @@ import (
 	"time"
 )
 
-const version = "1.1"
+const version = "1.2"
 
 const usageText = `Usage: infected-build [options] Infected.iso
+       infected-build --vita IP[:PORT] infected.vpk
 
 Builds infected.vpk, the Infected package for the PS Vita, from your own Infected disc image
 (the US version, ULUS-10054). The builder kit must be in the same folder as this program.
 
 Options:
-  --out DIR     where to put infected.vpk (default: the folder of the .iso)
-  --jobs N      how many compiler processes to run at once (default: as many as the CPUs and free memory allow)
-  --work DIR    folder for the temporary files (default: a new folder in the temporary folder; about 700 MB are needed)
-  --progress    print machine-readable progress lines (@step, @progress, @done) instead of text for people
-  --keep        keep the temporary files (build log, objects, eboot.bin) when finished
-  --gen DIR     skip the disc: build from C++ that was already generated (lean_*.cpp, lean_table.cpp, lean_decls.h in DIR)
-  --kit DIR     use the builder kit in DIR (default: the folder of this program)
-  --verify      check every kit file against its checksum first
-  --version     print the version
+  --out DIR         where to put infected.vpk (default: the folder of the .iso)
+  --vita IP[:PORT]  send infected.vpk (and the .iso if missing) straight to VitaShell FTP (default port: 1337)
+  --usb DIR         copy infected.vpk (and the .iso if missing) straight to a VitaShell USB drive
+  --skip-iso        with --vita or --usb, only transfer infected.vpk (skip copying the .iso)
+  --fast            skip LTO for a ~3x faster build (default full LTO gives the highest FPS on Vita)
+  --jobs N          how many compiler processes to run at once (default: as many as the CPUs and free memory allow)
+  --work DIR        folder for the temporary files (default: a new folder in the temporary folder; about 700 MB are needed)
+  --progress        print machine-readable progress lines (@step, @progress, @done) instead of text for people
+  --keep            keep the temporary files (build log, objects, eboot.bin) when finished
+  --gen DIR         skip the disc: build from C++ that was already generated (lean_*.cpp, lean_table.cpp, lean_decls.h in DIR)
+  --kit DIR         use the builder kit in DIR (default: the folder of this program)
+  --verify          check every kit file against its checksum first
+  --version         print the version
 `
 
 // cliOptions are Options plus the flags that are not about the build.
@@ -109,6 +114,22 @@ func parseArgs(args []string) (cliOptions, error) {
 				return o, userErrorf("The option --jobs needs a number from 1 up, not %q.", v)
 			}
 			o.Jobs = n
+		case "vita":
+			v, err := value(&i, a, inline, hasInline)
+			if err != nil {
+				return o, err
+			}
+			o.VitaAddr = v
+		case "usb":
+			v, err := value(&i, a, inline, hasInline)
+			if err != nil {
+				return o, err
+			}
+			o.USBDir = v
+		case "skip-iso":
+			o.SkipISO = true
+		case "fast":
+			o.Fast = true
 		case "progress":
 			o.Progress = true
 		case "keep":
@@ -128,6 +149,9 @@ func parseArgs(args []string) (cliOptions, error) {
 	}
 	if len(files) == 1 {
 		o.ISO = files[0]
+	}
+	if o.VitaAddr != "" && o.USBDir != "" {
+		return o, userErrorf("Use either --vita (Wi-Fi FTP) or --usb (USB folder), not both.")
 	}
 	return o, nil
 }
@@ -179,8 +203,47 @@ func realMain(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	} else {
 		self = argv[0]
 	}
-	code := runBuild(o, self, stdout, stderr)
+	code, vpkPath := runBuild(o, self, stdout, stderr)
+	if code == 0 && interactive && o.VitaAddr == "" && o.USBDir == "" && vpkPath != "" {
+		offerInteractiveDeploy(stdin, stdout, stderr, vpkPath, o.ISO)
+	}
 	return pause(stdin, stdout, interactive, code)
+}
+
+func offerInteractiveDeploy(stdin io.Reader, stdout, stderr io.Writer, vpkPath, isoPath string) {
+	fmt.Fprintln(stdout, "\nWant to send it straight to your Vita now?")
+	fmt.Fprintln(stdout, "  - Wi-Fi (VitaShell FTP): open VitaShell, press SELECT, and type the IP (e.g. 192.168.1.50)")
+	fmt.Fprintln(stdout, "  - USB (VitaShell USB):   drag your Vita's USB drive folder here")
+	fmt.Fprint(stdout, "  - Or press Enter to finish: ")
+	line, err := bufio.NewReader(stdin).ReadString('\n')
+	if err != nil && strings.TrimSpace(line) == "" {
+		return
+	}
+	target := cleanDroppedPath(line)
+	if target == "" {
+		return
+	}
+	tty := false
+	if f, ok := stdout.(*os.File); ok {
+		tty = isTerminal(f)
+	}
+	rep := NewReporter(stdout, false, tty, 1)
+	rep.Step("Sending to your PS Vita")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var derr error
+	if looksLikeVitaAddr(target) {
+		derr = deployFTP(ctx, target, vpkPath, isoPath, false, rep)
+	} else {
+		derr = deployUSB(ctx, target, vpkPath, isoPath, false, rep)
+	}
+	if derr != nil {
+		rep.Abort()
+		fmt.Fprintln(stderr, derr)
+		return
+	}
+	rep.Abort()
+	fmt.Fprintln(stdout, "Transfer finished.")
 }
 
 // pause keeps a window that was opened by a double-click on screen until Enter is pressed.
@@ -219,8 +282,8 @@ func cleanDroppedPath(s string) string {
 	return strings.TrimSpace(s)
 }
 
-// runBuild runs the build with signal handling and prints the outcome. It returns the exit status.
-func runBuild(o cliOptions, self string, stdout, stderr io.Writer) int {
+// runBuild runs the build (or direct VPK deploy) with signal handling and prints the outcome. It returns the exit status and VPK path.
+func runBuild(o cliOptions, self string, stdout, stderr io.Writer) (int, string) {
 	killChildrenWithMe()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -232,9 +295,21 @@ func runBuild(o cliOptions, self string, stdout, stderr io.Writer) int {
 	if f, ok := stdout.(*os.File); ok {
 		tty = isTerminal(f)
 	}
+	deployOnly := o.GenDir == "" && strings.EqualFold(filepath.Ext(o.ISO), ".vpk")
+	if deployOnly && o.VitaAddr == "" && o.USBDir == "" {
+		fmt.Fprintln(stderr, "To send an existing .vpk to your Vita, pass --vita IP or --usb DIR.")
+		return 2, ""
+	}
 	steps := stepCount
-	if o.GenDir != "" {
-		steps-- // no disc to read, no translation: one step takes their place
+	if deployOnly {
+		steps = 1
+	} else {
+		if o.GenDir != "" {
+			steps-- // no disc to read, no translation: one step takes their place
+		}
+		if o.VitaAddr != "" || o.USBDir != "" {
+			steps++
+		}
 	}
 	rep := NewReporter(stdout, o.Progress, tty, steps)
 	b := &Builder{Opt: o.Options, Rep: rep, Self: self}
@@ -247,7 +322,25 @@ func runBuild(o cliOptions, self string, stdout, stderr io.Writer) int {
 	}
 	done := make(chan result, 1)
 	go func() {
-		vpk, err := b.Run(ctx)
+		var vpk string
+		var err error
+		if deployOnly {
+			vpk, err = filepath.Abs(o.ISO)
+		} else {
+			vpk, err = b.Run(ctx)
+		}
+		if err == nil && (o.VitaAddr != "" || o.USBDir != "") {
+			rep.Step("Sending to your PS Vita")
+			isoForDeploy := o.ISO
+			if deployOnly || o.GenDir != "" {
+				isoForDeploy = ""
+			}
+			if o.VitaAddr != "" {
+				err = deployFTP(ctx, o.VitaAddr, vpk, isoForDeploy, o.SkipISO, rep)
+			} else {
+				err = deployUSB(ctx, o.USBDir, vpk, isoForDeploy, o.SkipISO, rep)
+			}
+		}
 		done <- result{vpk, err}
 	}()
 	var res result
@@ -261,18 +354,18 @@ func runBuild(o cliOptions, self string, stdout, stderr io.Writer) int {
 		}
 		rep.Abort()
 		fmt.Fprintln(stderr, "Cancelled.")
-		return 130
+		return 130, ""
 	}
 	if res.err != nil {
 		rep.Abort()
 		if errors.Is(res.err, context.Canceled) {
 			fmt.Fprintln(stderr, "Cancelled.")
-			return 130
+			return 130, ""
 		}
 		msg := strings.ReplaceAll(res.err.Error(), " Details: {log}", "")
 		fmt.Fprintln(stderr, msg)
-		return 1
+		return 1, ""
 	}
 	rep.Done(res.vpk)
-	return 0
+	return 0, res.vpk
 }

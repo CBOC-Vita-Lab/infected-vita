@@ -434,9 +434,22 @@ def cmd_pack(a):
     bits), symlinks kept, owner root, time fixed: the same kit gives the same bytes."""
     root = os.path.abspath(a.kit)
     if a.exe:
-        name = 'infected-build.exe' if json.load(open(os.path.join(root, 'kit.json'))).get('os') == 'windows' else 'infected-build'
+        kit_os = json.load(open(os.path.join(root, 'kit.json'))).get('os')
+        name = 'infected-build.exe' if kit_os == 'windows' else 'infected-build'
         shutil.copyfile(a.exe, os.path.join(root, name))
         os.chmod(os.path.join(root, name), 0o755)
+        launchers = {
+            'windows': 'Install-Infected-Windows.bat',
+            'mac': 'Install-Infected-macOS.command',
+            'linux': 'Install-Infected-Linux.sh',
+        }
+        lname = launchers.get(kit_os)
+        if lname:
+            lsrc = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'launchers', lname)
+            if os.path.isfile(lsrc):
+                ldst = os.path.join(root, lname)
+                shutil.copyfile(lsrc, ldst)
+                os.chmod(ldst, 0o755 if kit_os != 'windows' else 0o644)
     entries = []
     for dp, dn, fn in os.walk(root):
         dn.sort()

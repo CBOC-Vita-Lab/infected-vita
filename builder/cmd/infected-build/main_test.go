@@ -41,6 +41,21 @@ func TestParseArgs(t *testing.T) {
 	if o, _ := parseArgs([]string{"--help"}); !o.Help {
 		t.Error("--help")
 	}
+	o, err = parseArgs([]string{"--vita", "192.168.1.50", "--skip-iso", "--fast", "Infected.iso"})
+	if err != nil || o.VitaAddr != "192.168.1.50" || !o.SkipISO || !o.Fast || o.ISO != "Infected.iso" {
+		t.Fatalf("vita/fast parse: %+v %v", o, err)
+	}
+	o, err = parseArgs([]string{"--usb=/Volumes/VITA", "infected.vpk"})
+	if err != nil || o.USBDir != "/Volumes/VITA" || o.ISO != "infected.vpk" {
+		t.Fatalf("usb parse: %+v %v", o, err)
+	}
+	if _, err := parseArgs([]string{"--vita", "192.168.1.50", "--usb", "/Volumes/VITA", "Infected.iso"}); err == nil {
+		t.Error("both --vita and --usb should error")
+	}
+	stripped := stripLTOArgs([]string{"-O2", "-flto", "-flto=4", "-flto-partition=balanced", "-fno-rtti"})
+	if strings.Join(stripped, " ") != "-O2 -fno-rtti" {
+		t.Fatalf("stripLTOArgs: %q", stripped)
+	}
 }
 
 func TestDefaultJobs(t *testing.T) {
