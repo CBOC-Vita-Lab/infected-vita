@@ -1,0 +1,523 @@
+From fd4ab42c40fb61a4079403bde1ee82eb726ebb77 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 21:00:05 -0500
+Subject: [PATCH] stability: Vita suspend/resume file reopen and native HD
+ texture loader
+
+---
+ host/gpu/gl/gl_hd_textures.cpp    | 112 ++++++++++++++++++++++++++++--
+ host/gpu/gl/gl_hd_textures.hpp    |  16 +++++
+ host/gpu/hd_texture_pack.cpp      |  28 +++++++-
+ host/gpu/hd_texture_pack.hpp      |  11 +++
+ host/kernel/iso_read_cache.cpp    |  22 +++++-
+ host/movie/mp4_reader.cpp         |  35 ++++++++--
+ host/movie/mp4_reader.hpp         |   8 +++
+ host/save_data/savedata_store.cpp |  12 ++++
+ 8 files changed, 228 insertions(+), 16 deletions(-)
+
+diff --git a/host/gpu/gl/gl_hd_textures.cpp b/host/gpu/gl/gl_hd_textures.cpp
+index 6bd4928..38eaeb5 100644
+--- a/host/gpu/gl/gl_hd_textures.cpp
++++ b/host/gpu/gl/gl_hd_textures.cpp
+@@ -34,6 +34,8 @@ extern "C" int sceGxmTransferFinish(void);   // libSceGxm: waits for every pendi
+ namespace portablekit::gpu {
+ namespace {
+ 
++HdThreadPlatform g_hd_thread_platform{};
++
+ using Clock = std::chrono::steady_clock;
+ 
+ std::uint64_t nanoseconds_since(Clock::time_point start) {
+@@ -112,6 +114,9 @@ void decode_dxt_level(HdFormat format, const std::uint8_t *data, std::uint32_t w
+ 
+ } // namespace
+ 
++void set_hd_thread_platform(const HdThreadPlatform &platform) { g_hd_thread_platform = platform; }
++HdThreadPlatform hd_thread_platform() { return g_hd_thread_platform; }
++
+ // ---- the loader thread (HdConfig::async_load) ---------------------------------------------------------------------
+ // The GL thread asks for a record's blob and goes on drawing the original; the loader reads it through a handle of its
+ // own and leaves it for the GL thread, which uploads it at the texture's next draw (GlHdTextures::ready, upload). Only
+@@ -145,6 +150,7 @@ struct GlHdTextures::Loader {
+ 
+     const HdPackFile &pack;
+     std::FILE *file{};
++    std::uint64_t seen_resume_epoch{};
+     std::mutex mutex;
+     std::condition_variable wake;
+     std::deque<Job> queue;                            // asked, not done yet
+@@ -154,21 +160,68 @@ struct GlHdTextures::Loader {
+     std::size_t done_bytes{};
+     std::atomic<std::uint32_t> done_count{0u};        // done.size(), read without the lock
+     bool stopping{};
++    HdThreadPlatform platform_;
++    void *wake_event_{};
++    void *platform_thread_{};
+     std::thread thread;
+ 
+-    explicit Loader(const HdPackFile &source) : pack(source), file(source.open_reader()) {
+-        if (file != nullptr) thread = std::thread([this] { run(); });
++    static void thread_entry(void *arg) { static_cast<Loader *>(arg)->run(); }
++
++    void signal_wake() noexcept {
++        if (wake_event_ != nullptr) platform_.event_signal(wake_event_);
++        else wake.notify_one();
++    }
++
++    explicit Loader(const HdPackFile &source)
++        : pack(source), file(source.open_reader()), seen_resume_epoch(HdPackFile::resume_epoch()),
++          platform_(g_hd_thread_platform) {
++        if (file == nullptr) return;
++        const bool custom_thread = platform_.thread_start != nullptr && platform_.thread_join != nullptr;
++        const bool custom_events = platform_.event_create != nullptr && platform_.event_destroy != nullptr &&
++                                   platform_.event_wait != nullptr && platform_.event_signal != nullptr;
++        if (custom_thread) {
++            if (!custom_events) {
++                std::fclose(file);
++                file = nullptr;
++                return;
++            }
++            wake_event_ = platform_.event_create();
++            if (wake_event_ == nullptr) {
++                std::fclose(file);
++                file = nullptr;
++                return;
++            }
++            platform_thread_ = platform_.thread_start(&Loader::thread_entry, this, "hd-tex-load",
++                                                      platform_.core, platform_.priority, 256u * 1024u);
++            if (platform_thread_ == nullptr) {
++                platform_.event_destroy(wake_event_);
++                wake_event_ = nullptr;
++                std::fclose(file);
++                file = nullptr;
++            }
++        } else {
++            thread = std::thread([this] { run(); });
++        }
+     }
+     ~Loader() {
+         {
+             const std::lock_guard<std::mutex> lock(mutex);
+             stopping = true;
+         }
+-        wake.notify_all();
++        if (wake_event_ != nullptr) platform_.event_signal(wake_event_);
++        else wake.notify_all();
++        if (platform_thread_ != nullptr) {
++            platform_.thread_join(platform_thread_);
++            platform_thread_ = nullptr;
++        }
+         if (thread.joinable()) thread.join();
++        if (wake_event_ != nullptr) {
++            platform_.event_destroy(wake_event_);
++            wake_event_ = nullptr;
++        }
+         if (file != nullptr) std::fclose(file);
+     }
+-    [[nodiscard]] bool running() const noexcept { return file != nullptr; }
++    [[nodiscard]] bool running() const noexcept { return platform_thread_ != nullptr || thread.joinable(); }
+ 
+     void request(Job job) {
+         {
+@@ -176,7 +229,7 @@ struct GlHdTextures::Loader {
+             if (!asked.insert(job.key).second) return;
+             queue.push_back(std::move(job));
+         }
+-        wake.notify_one();
++        signal_wake();
+     }
+     [[nodiscard]] bool has(std::uint64_t key) {
+         if (done_count.load(std::memory_order_acquire) == 0u) return false;
+@@ -561,13 +614,21 @@ void GlHdTextures::Loader::run() {
+         Job job;
+         {
+             std::unique_lock<std::mutex> lock(mutex);
+-            wake.wait(lock, [this] { return stopping || !queue.empty(); });
++            while (!stopping && queue.empty()) {
++                if (wake_event_ != nullptr) {
++                    lock.unlock();
++                    platform_.event_wait(wake_event_, 100000u);
++                    lock.lock();
++                } else {
++                    wake.wait(lock);
++                }
++            }
+             if (stopping) return;
+             job = std::move(queue.front());
+             queue.pop_front();
+         }
+         Read read;
+-        read.ok = pack.read_blob_with(file, job.record, read.blob);
++        read.ok = pack.read_blob_retry(file, seen_resume_epoch, job.record, read.blob);
+         if (read.ok && job.recolour) {
+             read.ok = false;
+             build_recolour(job, read);
+@@ -597,6 +658,26 @@ bool GlHdTextures::upload_recoloured(std::uint32_t texture, const std::vector<st
+     else glBindTexture(GL_TEXTURE_2D, texture);
+     std::uint64_t gpu_bytes = 0u;
+     std::uint32_t levels = 0u, w = width, h = height;
++#if defined(__vita__)
++    // vitaGL regenerates levels 1..level on every glTexImage2D(level > 0) call (O(N^2) GPU downscales).
++    // Upload level 0 once and let SGX543 generate the mip chain in a single pass.
++    const std::size_t base_texels = static_cast<std::size_t>(w) * h;
++    if (base_texels > 0u && base_texels <= chain.size()) {
++        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(w), static_cast<GLsizei>(h), 0, GL_RGBA, GL_UNSIGNED_BYTE,
++                     chain.data());
++        gpu_bytes = base_texels * 4u;
++        levels = 1u;
++        if (chain.size() > base_texels && (w > 1u || h > 1u)) {
++            glGenerateMipmap(GL_TEXTURE_2D);
++            while (w > 1u || h > 1u) {
++                w = std::max(w / 2u, 1u);
++                h = std::max(h / 2u, 1u);
++                gpu_bytes += static_cast<std::uint64_t>(w) * h * 4u;
++                ++levels;
++            }
++        }
++    }
++#else
+     std::size_t offset = 0u;
+     for (;;) {
+         const std::size_t texels = static_cast<std::size_t>(w) * h;
+@@ -610,6 +691,7 @@ bool GlHdTextures::upload_recoloured(std::uint32_t texture, const std::vector<st
+         w = std::max(w / 2u, 1u);
+         h = std::max(h / 2u, 1u);
+     }
++#endif
+     if (levels == 0u) return false;
+     ++stats_.recolour_hits;
+     ++stats_.hits;
+@@ -812,6 +894,21 @@ bool GlHdTextures::try_recolour(std::uint32_t texture, const GuestMemory &memory
+     else glBindTexture(GL_TEXTURE_2D, texture);
+     std::uint64_t gpu_bytes = 0u;
+     std::uint32_t levels = 0u, w = width, h = height;
++#if defined(__vita__)
++    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(w), static_cast<GLsizei>(h), 0,
++                 GL_RGBA, GL_UNSIGNED_BYTE, level.data());
++    gpu_bytes = static_cast<std::uint64_t>(w) * h * 4u;
++    levels = 1u;
++    if (w > 1u || h > 1u) {
++        glGenerateMipmap(GL_TEXTURE_2D);
++        while (w > 1u || h > 1u) {
++            w = std::max(w / 2u, 1u);
++            h = std::max(h / 2u, 1u);
++            gpu_bytes += static_cast<std::uint64_t>(w) * h * 4u;
++            ++levels;
++        }
++    }
++#else
+     for (;;) {
+         glTexImage2D(GL_TEXTURE_2D, static_cast<GLint>(levels), GL_RGBA, static_cast<GLsizei>(w), static_cast<GLsizei>(h), 0,
+                      GL_RGBA, GL_UNSIGNED_BYTE, level.data());
+@@ -823,6 +920,7 @@ bool GlHdTextures::try_recolour(std::uint32_t texture, const GuestMemory &memory
+         w = std::max(w / 2u, 1u);
+         h = std::max(h / 2u, 1u);
+     }
++#endif
+     stats_.blob_bytes += record.size;
+     ++stats_.recolour_hits;
+     ++stats_.hits;
+diff --git a/host/gpu/gl/gl_hd_textures.hpp b/host/gpu/gl/gl_hd_textures.hpp
+index e14b29c..74df001 100644
+--- a/host/gpu/gl/gl_hd_textures.hpp
++++ b/host/gpu/gl/gl_hd_textures.hpp
+@@ -15,6 +15,22 @@ namespace portablekit::gpu {
+ 
+ struct DrawCall;
+ 
++// Starts and wakes the HD texture async loader thread. Default is std::thread + std::condition_variable;
++// the Vita port binds sceKernelCreateThread + SceKernelEventFlag pinned to the helper core so it never
++// preempts Core 0/1 or invokes std::condition_variable on a Vita native thread.
++struct HdThreadPlatform {
++    void *(*event_create)() = nullptr;
++    void (*event_destroy)(void *event) = nullptr;
++    void (*event_wait)(void *event, std::uint64_t timeout_us) = nullptr;
++    void (*event_signal)(void *event) = nullptr;
++    void *(*thread_start)(void (*fn)(void *), void *arg, const char *name, int core, int priority, std::size_t stack_bytes) = nullptr;
++    void (*thread_join)(void *thread) = nullptr;
++    int core = -1;
++    int priority = 0;
++};
++void set_hd_thread_platform(const HdThreadPlatform &platform);
++[[nodiscard]] HdThreadPlatform hd_thread_platform();
++
+ // What the renderer's texture cache entry remembers about a texture's replacement.
+ struct HdTextureInfo {
+     std::uint64_t key{};        // the replacement key (0 until computed, or when the texture cannot be keyed)
+diff --git a/host/gpu/hd_texture_pack.cpp b/host/gpu/hd_texture_pack.cpp
+index b52bf35..a670065 100644
+--- a/host/gpu/hd_texture_pack.cpp
++++ b/host/gpu/hd_texture_pack.cpp
+@@ -126,6 +126,7 @@ bool HdPackFile::open(const std::filesystem::path &path, std::string &error) {
+     }
+     std::setvbuf(file_, nullptr, _IONBF, 0);   // every read is one large read (see read_blob)
+     path_ = path;
++    seen_resume_epoch_ = resume_epoch();
+     std::fseek(file_, 0, SEEK_END);
+     file_size_ = static_cast<std::uint64_t>(std::ftell(file_));
+     std::fseek(file_, 0, SEEK_SET);
+@@ -192,18 +193,28 @@ bool HdPackFile::find(std::uint64_t key, HdRecord &record) const {
+ }
+ 
+ bool HdPackFile::read_blob(const HdRecord &record, std::vector<std::uint8_t> &out) {
+-    if (file_ == nullptr || !read_blob_with(file_, record, out)) return false;
++    if (file_ == nullptr) return false;
++    if (!read_blob_retry(file_, seen_resume_epoch_, record, out)) return false;
+     bytes_read_ += record.size;
+     return true;
+ }
+ 
+ std::FILE *HdPackFile::open_reader() const {
+-    if (file_ == nullptr) return nullptr;
++    if (path_.empty()) return nullptr;
+     std::FILE *reader = std::fopen(path_.string().c_str(), "rb");
+     if (reader != nullptr) std::setvbuf(reader, nullptr, _IONBF, 0);
+     return reader;
+ }
+ 
++bool HdPackFile::reopen_reader(std::FILE *&file) const {
++    if (file != nullptr) {
++        std::fclose(file);
++        file = nullptr;
++    }
++    file = open_reader();
++    return file != nullptr;
++}
++
+ bool HdPackFile::read_blob_with(std::FILE *file, const HdRecord &record, std::vector<std::uint8_t> &out) const {
+     if (file == nullptr) return false;
+     out.resize(record.size);
+@@ -211,6 +222,19 @@ bool HdPackFile::read_blob_with(std::FILE *file, const HdRecord &record, std::ve
+            std::fread(out.data(), 1, record.size, file) == record.size;
+ }
+ 
++bool HdPackFile::read_blob_retry(std::FILE *&file, std::uint64_t &seen_resume_epoch, const HdRecord &record,
++                                 std::vector<std::uint8_t> &out) const {
++    const std::uint64_t epoch = resume_epoch();
++    if (epoch != seen_resume_epoch || file == nullptr) {
++        seen_resume_epoch = epoch;
++        if (!reopen_reader(file)) return false;
++    }
++    if (read_blob_with(file, record, out)) return true;
++    // One retry after reopening (handles stale file descriptors after suspend/resume or card re-seat).
++    seen_resume_epoch = resume_epoch();
++    return reopen_reader(file) && read_blob_with(file, record, out);
++}
++
+ // ---- recolour records ----------------------------------------------------------------------------
+ 
+ bool hd_unpackbits(const std::uint8_t *in, std::size_t in_size, std::uint8_t *out, std::size_t out_size) {
+diff --git a/host/gpu/hd_texture_pack.hpp b/host/gpu/hd_texture_pack.hpp
+index da6c095..3369a04 100644
+--- a/host/gpu/hd_texture_pack.hpp
++++ b/host/gpu/hd_texture_pack.hpp
+@@ -2,6 +2,7 @@
+ 
+ #include "ge_state.hpp"
+ 
++#include <atomic>
+ #include <cstdint>
+ #include <cstdio>
+ #include <filesystem>
+@@ -83,11 +84,21 @@ public:
+     bool read_blob(const HdRecord &record, std::vector<std::uint8_t> &out);
+     // The same through another handle of the pack (open_reader), for a thread that reads blobs beside this one.
+     [[nodiscard]] std::FILE *open_reader() const;
++    bool reopen_reader(std::FILE *&file) const;
+     bool read_blob_with(std::FILE *file, const HdRecord &record, std::vector<std::uint8_t> &out) const;
++    // Reads a blob through `file`, reopening `file` once on suspend/resume or read failure.
++    bool read_blob_retry(std::FILE *&file, std::uint64_t &seen_resume_epoch, const HdRecord &record,
++                         std::vector<std::uint8_t> &out) const;
+     [[nodiscard]] std::uint64_t bytes_read() const noexcept { return bytes_read_; }
+ 
++    // Suspend/resume notification: bumps an epoch so open handles reopen before their next read.
++    static void notify_resumed() noexcept { resume_epoch_.fetch_add(1u, std::memory_order_release); }
++    [[nodiscard]] static std::uint64_t resume_epoch() noexcept { return resume_epoch_.load(std::memory_order_acquire); }
++
+ private:
++    static inline std::atomic<std::uint64_t> resume_epoch_{0u};
+     std::FILE *file_{};
++    std::uint64_t seen_resume_epoch_{};
+     std::filesystem::path path_;
+     std::uint32_t scale_{};
+     std::uint64_t index_offset_{};
+diff --git a/host/kernel/iso_read_cache.cpp b/host/kernel/iso_read_cache.cpp
+index 6fd3e62..9a7f7b5 100644
+--- a/host/kernel/iso_read_cache.cpp
++++ b/host/kernel/iso_read_cache.cpp
+@@ -41,14 +41,30 @@ IsoReadCache::IsoReadCache(std::unique_ptr<BlockSource> source, std::uint64_t si
+     capacity_blocks_ = std::max<std::size_t>(8u, config_.capacity_bytes / std::max<std::size_t>(config_.block_bytes, 1u));
+     if (!config_.worker) return;
+     platform_ = g_platform;
+-    if (platform_.thread_start == nullptr || platform_.thread_join == nullptr) {
++    const bool custom_thread = platform_.thread_start != nullptr && platform_.thread_join != nullptr;
++    const bool custom_events = platform_.event_create != nullptr && platform_.event_destroy != nullptr &&
++                               platform_.event_wait != nullptr && platform_.event_signal != nullptr;
++    if (!custom_thread) {
+         platform_.thread_start = &default_start;
+         platform_.thread_join = &default_join;
+     }
+-    if (platform_.event_create != nullptr && platform_.event_destroy != nullptr &&
+-        platform_.event_wait != nullptr && platform_.event_signal != nullptr) {
++    if (custom_events) {
+         work_event_ = platform_.event_create();
+         changed_event_ = platform_.event_create();
++        if (work_event_ == nullptr || changed_event_ == nullptr) {
++            if (work_event_ != nullptr) {
++                platform_.event_destroy(work_event_);
++                work_event_ = nullptr;
++            }
++            if (changed_event_ != nullptr) {
++                platform_.event_destroy(changed_event_);
++                changed_event_ = nullptr;
++            }
++            return;
++        }
++    } else if (custom_thread) {
++        // Never run std::condition_variable on a platform-created (sceKernelCreateThread) worker.
++        return;
+     }
+     thread_ = platform_.thread_start(&IsoReadCache::worker_main, this, "iso-readahead", platform_.core, platform_.priority, 128u * 1024u);
+ }
+diff --git a/host/movie/mp4_reader.cpp b/host/movie/mp4_reader.cpp
+index 05022b2..27ee839 100644
+--- a/host/movie/mp4_reader.cpp
++++ b/host/movie/mp4_reader.cpp
+@@ -64,16 +64,33 @@ bool find_box(View in, std::uint32_t type, View &out) {
+ void Mp4Reader::close() {
+     if (file_ != nullptr) std::fclose(file_);
+     file_ = nullptr;
++    path_.clear();
+     samples_.clear();
+     parameter_sets_.clear();
+     width_ = height_ = timescale_ = profile_ = level_ = 0u;
+ }
+ 
++bool Mp4Reader::reopen_file() {
++    if (file_ != nullptr) {
++        std::fclose(file_);
++        file_ = nullptr;
++    }
++    if (path_.empty()) return false;
++    file_ = std::fopen(path_.c_str(), "rb");
++    seen_resume_epoch_ = resume_epoch_.load(std::memory_order_acquire);
++    return file_ != nullptr;
++}
++
+ bool Mp4Reader::open(const std::string &path) {
+     close();
+     error_.clear();
++    path_ = path;
++    seen_resume_epoch_ = resume_epoch_.load(std::memory_order_acquire);
+     file_ = std::fopen(path.c_str(), "rb");
+-    if (file_ == nullptr) return fail("cannot open the file");
++    if (file_ == nullptr) {
++        path_.clear();
++        return fail("cannot open the file");
++    }
+     // The top level: skip to the moov box (the tool writes it first, faststart; a file that has it last works too).
+     std::vector<std::uint8_t> moov;
+     std::uint64_t position = 0u;
+@@ -288,11 +305,21 @@ std::size_t Mp4Reader::longest_gop() const noexcept {
+ 
+ bool Mp4Reader::read_annex_b(std::size_t index, std::vector<std::uint8_t> &out) {
+     out.clear();
+-    if (file_ == nullptr || index >= samples_.size()) return false;
++    if (index >= samples_.size()) return false;
++    if (resume_epoch_.load(std::memory_order_acquire) != seen_resume_epoch_ || file_ == nullptr) {
++        if (!reopen_file()) return false;
++    }
+     const Sample &sample = samples_[index];
+-    if (sample.offset > static_cast<std::uint64_t>(LONG_MAX) || std::fseek(file_, static_cast<long>(sample.offset), SEEK_SET) != 0) return false;
++    if (sample.offset > static_cast<std::uint64_t>(LONG_MAX)) return false;
+     scratch_.resize(sample.size);
+-    if (sample.size != 0u && std::fread(scratch_.data(), 1, sample.size, file_) != sample.size) return false;
++    const auto try_read = [&]() -> bool {
++        if (std::fseek(file_, static_cast<long>(sample.offset), SEEK_SET) != 0) return false;
++        return sample.size == 0u || std::fread(scratch_.data(), 1, sample.size, file_) == sample.size;
++    };
++    if (!try_read()) {
++        // Stale descriptor after suspend/resume: reopen once and retry.
++        if (!reopen_file() || !try_read()) return false;
++    }
+     if (sample.sync) out = parameter_sets_;
+     std::size_t pos = 0;
+     while (pos + nal_length_size_ <= scratch_.size()) {
+diff --git a/host/movie/mp4_reader.hpp b/host/movie/mp4_reader.hpp
+index ffb79a6..8112eda 100644
+--- a/host/movie/mp4_reader.hpp
++++ b/host/movie/mp4_reader.hpp
+@@ -12,6 +12,7 @@
+ //
+ // File access is plain stdio (a ux0: path works on the Vita).
+ 
++#include <atomic>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstdio>
+@@ -58,6 +59,9 @@ public:
+     // Sample `index` as Annex B (start codes), with the SPS and PPS in front of a sync sample.
+     bool read_annex_b(std::size_t index, std::vector<std::uint8_t> &out);
+ 
++    // Suspend/resume notification: forces the open MP4 handle to reopen before its next read.
++    static void notify_resumed() noexcept { resume_epoch_.fetch_add(1u, std::memory_order_release); }
++
+ private:
+     struct Sample {
+         std::uint64_t offset{};
+@@ -68,12 +72,16 @@ private:
+     };
+ 
+     bool parse(const std::vector<std::uint8_t> &moov);
++    bool reopen_file();
+     bool fail(const char *text) {
+         error_ = text;
+         return false;
+     }
+ 
++    static inline std::atomic<std::uint64_t> resume_epoch_{0u};
+     std::FILE *file_{};
++    std::string path_;
++    std::uint64_t seen_resume_epoch_{};
+     std::string error_;
+     std::uint32_t width_{}, height_{}, timescale_{}, profile_{}, level_{};
+     std::uint32_t nal_length_size_{4u};
+diff --git a/host/save_data/savedata_store.cpp b/host/save_data/savedata_store.cpp
+index 1972257..cacb9c0 100644
+--- a/host/save_data/savedata_store.cpp
++++ b/host/save_data/savedata_store.cpp
+@@ -6,10 +6,14 @@
+ #include "file_replace.hpp"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <chrono>
+ #include <cstring>
+ #include <fstream>
+ #include <random>
++#if defined(__vita__)
++#include <psp2/kernel/processmgr.h>
++#endif
+ 
+ namespace portablekit::savedata {
+ namespace {
+@@ -83,8 +87,16 @@ std::optional<Block> listed_hash(const ParamSfo &sfo, const std::string &name) {
+ }
+ 
+ Block random_block() {
++#if defined(__vita__)
++    // Avoid std::random_device on vitasdk (can throw/terminate without /dev/urandom under -fno-exceptions).
++    static std::atomic<std::uint64_t> counter{0u};
++    const std::uint64_t t = static_cast<std::uint64_t>(sceKernelGetProcessTimeWide());
++    const std::uint64_t seq = counter.fetch_add(1u, std::memory_order_relaxed);
++    std::mt19937_64 engine(t ^ (seq * 0x9E3779B97F4A7C15ull) ^ reinterpret_cast<std::uintptr_t>(&t));
++#else
+     std::random_device device;
+     std::mt19937_64 engine(device() ^ static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()));
++#endif
+     Block block{};
+     for (auto &b : block) b = static_cast<std::uint8_t>(engine());
+     return block;
+-- 
+2.54.0
+

@@ -1,0 +1,1028 @@
+From 52bfa01213dc09d2b0da1ab463dbac1f0b0276ae Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 21:00:05 -0500
+Subject: [PATCH] gl: FP16 shaders, direct-to-display, selective 2x MSAA, and
+ AutoAa tuning
+
+---
+ host/gpu/gl/gl_post.inc         | 103 ++++++++++++-------
+ host/gpu/gl/gl_renderer.cpp     | 163 ++++++++++++++++++++++--------
+ host/gpu/gl/gl_renderer.hpp     |   5 +
+ host/gpu/gl/gl_shaders.cpp      | 173 +++++++++++++++++++-------------
+ host/overlay/overlay_host.cpp   |  10 +-
+ host/overlay/overlay_menu.hpp   |   7 ++
+ host/settings/port_settings.cpp |  17 +++-
+ host/settings/port_settings.hpp |   2 +
+ 8 files changed, 332 insertions(+), 148 deletions(-)
+
+diff --git a/host/gpu/gl/gl_post.inc b/host/gpu/gl/gl_post.inc
+index 92660ed..9a29226 100644
+--- a/host/gpu/gl/gl_post.inc
++++ b/host/gpu/gl/gl_post.inc
+@@ -35,14 +35,21 @@
+         return static_cast<float>(display_scale());
+     }
+ 
++    [[nodiscard]] std::uint32_t active_msaa_samples() const {
++        if (settings.msaa_override >= 0) return static_cast<std::uint32_t>(settings.msaa_override);
++        return glp::caps().per_fbo_msaa ? port::msaa_samples_live() : port::msaa_samples();
++    }
++
+     [[nodiscard]] bool auto_uses_msaa() const {
+-        return settings.use_port_options && port::antialiasing_auto() && port::msaa_samples() == 0u &&
+-               settings.auto_prefer_msaa && glp::caps().per_fbo_msaa;
++        return settings.use_port_options && settings.msaa_override < 0 && port::antialiasing_auto() &&
++               active_msaa_samples() == 0u && settings.auto_prefer_msaa && glp::caps().per_fbo_msaa;
+     }
+ 
+     [[nodiscard]] int desired_target_msaa() const {
+-        if (!settings.use_port_options || !glp::caps().per_fbo_msaa) return 0;
+-        const std::uint32_t explicit_msaa = port::msaa_samples();
++        if (!glp::caps().per_fbo_msaa) return 0;
++        if (settings.msaa_override >= 0) return settings.msaa_override;
++        if (!settings.use_port_options) return 0;
++        const std::uint32_t explicit_msaa = active_msaa_samples();
+         if (explicit_msaa != 0u) return static_cast<int>(explicit_msaa);
+         if (auto_uses_msaa()) {
+             if (settings.aa_auto == 2u) return 2;
+@@ -54,6 +61,7 @@
+     void reattach_target_msaa_all() {
+         if (!glp::caps().per_fbo_msaa) return;
+         const int want = desired_target_msaa();
++        bool changed = false;
+         for (auto &entry : targets) {
+             Target &t = *entry.second;
+             if (t.fbo == 0u || t.unusable || t.scene_twin || t.stride < 512u || t.msaa_samples == want) continue;
+@@ -63,6 +71,11 @@
+             glp::attach_color_multisample(t.color, want);
+             t.msaa_samples = want;
+             scene_fresh = true;
++            changed = true;
++        }
++        if (changed && cache.fbo != 0u) {
++            glBindFramebuffer(GL_FRAMEBUFFER, 0u);
++            cache.fbo = 0u;
+         }
+     }
+ 
+@@ -80,14 +93,16 @@
+         next.smooth = port::texture_filter_smooth();
+         next.mips = port::mipmaps();
+         // Auto manages either selective 2x hardware MSAA (when supported & preferred) or FXAA, never stacked on explicit MSAA.
+-        const bool automatic = port::antialiasing_auto();
++        const bool automatic = port::antialiasing_auto() && settings.msaa_override < 0;
+         const bool use_msaa = auto_uses_msaa();
++        const std::uint32_t explicit_msaa = active_msaa_samples();
+         const std::uint64_t cap_us = port::frame_cap_period_us();
+-        next.aa_auto = automatic && port::msaa_samples() == 0u && settings.aa_auto == 1u;
++        next.aa_auto = automatic && explicit_msaa == 0u && settings.aa_auto == 1u;
+         if (next.aa_auto && (!opt.aa_auto || cap_us != aa_budget_cap_us)) auto_aa_start(cap_us);
+         const int target_msaa = desired_target_msaa();
+-        const bool auto_may_fxaa = automatic && !use_msaa && port::msaa_samples() == 0u;
+-        next.fxaa = port::fxaa() || (auto_may_fxaa && (settings.aa_auto == 2u || (next.aa_auto && auto_aa.on())));
++        const bool auto_may_fxaa = automatic && !use_msaa && explicit_msaa == 0u;
++        next.fxaa = (settings.msaa_override < 0 && port::fxaa()) ||
++                    (auto_may_fxaa && (settings.aa_auto == 2u || (next.aa_auto && auto_aa.on())));
+         // The menu's value: "Auto (on)" / "Auto (off)" once something is known; plain "Auto" otherwise.
+         const bool auto_active_now = target_msaa > 0 || next.fxaa;
+         port::set_auto_antialiasing_state(!automatic ? -1 : (auto_active_now ? 1 : ((settings.aa_auto == 0u || aa_state_known) ? 0 : -1)));
+@@ -130,8 +145,10 @@
+         // Scale frame budget and blame/idle thresholds to the active frame cap (60 fps/uncapped vs 30 fps) unless overridden.
+         if (settings.aa_auto_budget_ms == 0u && (cap_us == 0u || cap_us <= 20'000u)) {
+             config.budget_us = 16'683u;
+-            config.lag_blame_us = 7'000;
+-            config.swap_blame_us = 4'000u;
++            // Per-FBO 2x hardware MSAA on Vita SGX543MP4+ runs at ~82% GPU load (lower than 85% downscale); only
++            // disengage it on sustained heavy GPU lag, not single-frame loading or Core-2 GE-walker stalls.
++            config.lag_blame_us = auto_uses_msaa() ? 30'000 : 7'000;
++            config.swap_blame_us = auto_uses_msaa() ? 10'000u : 4'000u;
+             config.need_idle_us = 1'500u;
+             config.max_need_idle_us = 5'000u;
+             config.res_need_idle_us = 2'000u;
+@@ -146,7 +163,9 @@
+         }
+         if (settings.aa_auto_min_frames != 0u) config.min_scene_frames = settings.aa_auto_min_frames;
+         // The resolution rung: only when the display is at its full size already (display_scale_percent is a smaller one chosen at the start).
+-        config.scale_rung = settings.scene_scale == 1u && settings.display_scale_percent == 0u && ssaa_scale == 0u;
++        // Skip the 85% downscale rung when per-FBO hardware MSAA is active: live Vita profiling showed the extra 85%->100% upscale FBO scene
++        // actually raises GPU load (88% vs 82%) and skips more frames than rendering at native 960x544 with 2x MSAA.
++        config.scale_rung = settings.scene_scale == 1u && settings.display_scale_percent == 0u && ssaa_scale == 0u && !auto_uses_msaa();
+         if (settings.scene_scale_retry_s != 0u) config.res_retry_us = static_cast<std::uint64_t>(settings.scene_scale_retry_s) * 1'000'000u;
+         if (settings.scene_scale_need_idle_us != 0u) config.res_need_idle_us = settings.scene_scale_need_idle_us;
+         auto_aa = AutoAa(config);
+@@ -194,8 +213,12 @@
+         port::set_auto_antialiasing_state(auto_aa.on() ? 1 : 0);
+         if (event == AutoAa::Event::None) return;
+         const char *aa_kind = msaa_mode ? "2x msaa" : "fxaa";
+-        if (msaa_mode && (event == AutoAa::Event::TurnedOff || event == AutoAa::Event::TurnedOn))
++        if (msaa_mode && (event == AutoAa::Event::TurnedOff || event == AutoAa::Event::TurnedOn)) {
+             reattach_target_msaa_all();
++            // Do not let the one-time FBO reattach stall immediately trigger the reverse transition on the next frame.
++            aa_have_last = false;
++            aa_load_primed = false;
++        }
+         char line[256];
+         if (event == AutoAa::Event::ScaledDown || event == AutoAa::Event::ScaledUp) {
+             if (event == AutoAa::Event::ScaledDown)
+@@ -259,12 +282,10 @@
+     }
+ 
+     // Draws `source` over the whole of the bound framebuffer, `width` x `height` pixels, through `program`. No depth
+-    // (unless write_depth_zero initializes depth to 0), no blend, no scissor; the caller binds the destination.
++    // (unless write_depth_zero initializes depth to 0), no blend; scissor stays enabled and matches the viewport so
++    // vitaGL never emits extra full-screen stencil mask quads on Display FBO 0.
+     void fullscreen_pass(Program &program, GLuint source, GLenum filter, std::int32_t width, std::int32_t height,
+                          const float *inv_size, bool flip_y, bool write_depth_zero = false) {
+-        client_arrays();
+-        glDisableVertexAttribArray(1u);
+-        glDisableVertexAttribArray(3u);
+         use_program(program);
+         bind_texture(source);
+         set_sampler(source, filter, filter, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
+@@ -283,31 +304,21 @@
+         }
+         glDisable(GL_BLEND);
+         glDisable(GL_CULL_FACE);
+-        glDisable(GL_SCISSOR_TEST);
+         cache.blend = 0;
+         cache.cull = 0;
+         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+         cache.color_mask = 15;
+         glViewport(0, 0, width, height);
+         cache.viewport[0] = -1;
+-        static const float quad[] = {-1.0f, -1.0f, 0.0f, 0.0f, 1.0f, -1.0f, 1.0f, 0.0f,
+-                                     -1.0f, 1.0f,  0.0f, 1.0f, 1.0f, 1.0f,  1.0f, 1.0f};
+-        static const float quad_flipped[] = {-1.0f, -1.0f, 0.0f, 1.0f, 1.0f, -1.0f, 1.0f, 1.0f,
+-                                             -1.0f, 1.0f,  0.0f, 0.0f, 1.0f, 1.0f,  1.0f, 0.0f};
+-        const float *vertices = flip_y ? quad_flipped : quad;
+-        glVertexAttribPointer(0u, 2, GL_FLOAT, GL_FALSE, 16, vertices);
+-        glVertexAttribPointer(2u, 2, GL_FLOAT, GL_FALSE, 16, vertices + 2);
++        apply_scissor(0, 0, width, height);
+         if (program.location[glsl::kUTexture] != -1) glUniform1i(program.location[glsl::kUTexture], 0);
+         if (inv_size != nullptr) uniform<glsl::kUInvSize>(program, inv_size);
+-        if (!settings.null_draw) timed_draw([] { glDrawArrays(GL_TRIANGLE_STRIP, 0, 4); });
++        draw_fullscreen_quad(flip_y);
+         if (write_depth_zero) {
+             glDepthRangef(0.0f, 1.0f);
+             glDisable(GL_DEPTH_TEST);
+             cache.depth_test = 0;
+         }
+-        glEnableVertexAttribArray(1u);
+-        glEnableVertexAttribArray(3u);
+-        glEnable(GL_SCISSOR_TEST);
+         ++st().gl_draws;
+         ++st().post_passes;
+         check("post pass");
+@@ -327,6 +338,7 @@
+ 
+     [[nodiscard]] bool can_direct_display(const Target &target) const {
+         if (!settings.direct_display || !glp::has_window() || settings.writeback != 0u || ssaa_scale != 0u) return false;
++        if (overlay_wanted() || overlay::open_pending()) return false;
+         if (ss_phase == SsPhase::Active || target.scene_twin || target.stride < 512u) return false;
+         return target.width == glp::caps().window_width && target.height == glp::caps().window_height;
+     }
+@@ -351,7 +363,7 @@
+                                   static_cast<float>(target.width), static_cast<float>(target.height)};
+             fullscreen_pass(*fxaa_prog, target.color, GL_LINEAR, window_w, window_h, inv, glp::caps().window_flip_y, true);
+         } else {
+-            blit(target.color, 0, 0, window_w, window_h, glp::caps().window_flip_y, true);
++            blit(target.color, 0, 0, window_w, window_h, glp::caps().window_flip_y, true, true);
+         }
+         direct_display_active = true;
+         direct_display_target = target.address;
+@@ -559,15 +571,35 @@
+         return true;
+     }
+ 
+-    // Enlarges the twin into the display target and puts the display target back. `early`: the frame was no 3D picture after all.
+-    void scene_scale_end(bool early) {
++    // Enlarges the twin into Display FBO 0 directly when direct_display is active (avoiding a double 960x544 blit
++    // through Target A), or into the display target otherwise, and puts the display target back.
++    void scene_scale_end(bool early, bool allow_direct = true) {
+         if (ss_phase != SsPhase::Active) return;
+         flush();
+         const auto found = targets.find(ss_key);
+         Target &twin = *found->second;
+         Target &display = *ss_parked;
+-        bind_target(display, "scene scale: enlarge");
+-        blit(twin.color, 0, 0, static_cast<std::int32_t>(display.width), static_cast<std::int32_t>(display.height), false, true);
++        const bool direct = allow_direct && !early && !direct_display_active && settings.direct_display &&
++                            glp::has_window() && settings.writeback == 0u && ssaa_scale == 0u &&
++                            !overlay_wanted() && !overlay::open_pending() && display.stride >= 512u &&
++                            display.width == glp::caps().window_width && display.height == glp::caps().window_height;
++        if (direct) {
++            if (cache.fbo != 0u) {
++                glBindFramebuffer(GL_FRAMEBUFFER, 0u);
++                cache.fbo = 0u;
++                ++st().target_switches;
++                ++gt.switches;
++                scene_fresh = true;
++            }
++            blit(twin.color, 0, 0, static_cast<std::int32_t>(display.width), static_cast<std::int32_t>(display.height),
++                 glp::caps().window_flip_y, true, false);
++            direct_display_active = true;
++            direct_display_target = display.address;
++            fxaa_done = true;
++        } else {
++            bind_target(display, "scene scale: enlarge");
++            blit(twin.color, 0, 0, static_cast<std::int32_t>(display.width), static_cast<std::int32_t>(display.height), false, true, false);
++        }
+         ++display.draw_serial;
+         display.guest_words.clear();
+         ss_twin = std::move(found->second);
+@@ -794,11 +826,12 @@
+             cache = Cache{};
+             return;
+         }
++        const bool one_to_one = static_cast<std::int32_t>(target.width) == window_w && static_cast<std::int32_t>(target.height) == window_h;
+         if (!resolve && !counter && !menu) {
+             if (window) {
+                 glBindFramebuffer(GL_FRAMEBUFFER, 0u);
+                 cache.fbo = 0u;
+-                blit(target.color, 0, 0, window_w, window_h, glp::caps().window_flip_y);
++                blit(target.color, 0, 0, window_w, window_h, glp::caps().window_flip_y, false, one_to_one);
+                 timed_swap();
+                 // The platform may have drawn on top (other program and bindings): forget the cached state. Scissor is never cached (always on).
+                 glEnable(GL_SCISSOR_TEST);
+@@ -810,7 +843,7 @@
+             // The overlay goes straight onto the window, over the blit: no copy of the picture.
+             glBindFramebuffer(GL_FRAMEBUFFER, 0u);
+             cache.fbo = 0u;
+-            blit(target.color, 0, 0, window_w, window_h, glp::caps().window_flip_y);
++            blit(target.color, 0, 0, window_w, window_h, glp::caps().window_flip_y, false, one_to_one);
+             draw_overlays(window_w, window_h, glp::caps().window_flip_y, counter, menu);
+             timed_swap();
+             // The platform may have drawn on top (other program and bindings): forget the cached state. Scissor is never cached (always on).
+diff --git a/host/gpu/gl/gl_renderer.cpp b/host/gpu/gl/gl_renderer.cpp
+index 15b98b2..0fcf79b 100644
+--- a/host/gpu/gl/gl_renderer.cpp
++++ b/host/gpu/gl/gl_renderer.cpp
+@@ -336,6 +336,7 @@ struct TextureEntry {
+ 
+ struct Sampler {
+     GLenum min_filter{}, mag_filter{}, wrap_s{}, wrap_t{};
++    int lod_bias{0};
+ };
+ 
+ // What a draw samples, once resolved.
+@@ -867,6 +868,16 @@ struct GlRenderer::Impl {
+             sampler.min_filter = min_filter;
+             ++st().texture_param_changes;
+         }
++#ifdef GL_TEXTURE_LOD_BIAS
++        const bool uses_mips = min_filter == GL_LINEAR_MIPMAP_NEAREST || min_filter == GL_LINEAR_MIPMAP_LINEAR ||
++                               min_filter == GL_NEAREST_MIPMAP_NEAREST || min_filter == GL_NEAREST_MIPMAP_LINEAR;
++        const int want_bias = uses_mips ? settings.lod_bias : 0;
++        if (sampler.lod_bias != want_bias) {
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, want_bias);
++            sampler.lod_bias = want_bias;
++            ++st().texture_param_changes;
++        }
++#endif
+         if (sampler.mag_filter != mag_filter) {
+             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, static_cast<GLint>(mag_filter));
+             sampler.mag_filter = mag_filter;
+@@ -1285,9 +1296,13 @@ struct GlRenderer::Impl {
+             Impl &impl;
+             const TextureEntry &entry;
+             bool create;
+-            Clock::time_point start{Clock::now()};
++            bool timing;
++            Clock::time_point start{};
++            Scope(Impl &i, const TextureEntry &e, bool c) : impl(i), entry(e), create(c), timing(i.settings.timing != 0u) {
++                if (timing) start = Clock::now();
++            }
+             ~Scope() {
+-                if (impl.settings.timing == 0u) return;
++                if (!timing) return;
+                 const std::uint64_t us = micros_since(start);
+                 impl.gt.texture_us += us;
+                 ++impl.gt.textures;
+@@ -2008,10 +2023,69 @@ struct GlRenderer::Impl {
+     // Dedicated VAOs per scratch vertex stride (0: full 40B, 1: lit 36B, 2: unlit 24B) so switching between layouts
+     // never calls glVertexAttribPointer or bumps vitaGL's cur_vao->vertex_layout_version. Default VAO 0 stays for client arrays.
+     GLuint scratch_vao[3]{};
++    // Static fullscreen quad VBO+VAO for blit() and fullscreen_pass(): never mutates VAO 0 attrib enables or circular pool.
++    GLuint quad_vao{}, quad_vbo{};
+     GLuint bound_vao{0u};
+     bool scratch_bound{false};
+     std::uint32_t scratch_stride{0};   // the vertex stride the bound scratch attributes were set for (non-VAO fallback)
+ 
++    void apply_scissor(std::int32_t x, std::int32_t y, std::int32_t width, std::int32_t height) {
++        const std::int32_t sc[4] = {x, y, width, height};
++        if (!same_words(cache.scissor, sc, 4u)) {
++            glScissor(x, y, width, height);
++            std::memcpy(cache.scissor, sc, sizeof(cache.scissor));
++            ++st().scissor_changes;
++        }
++    }
++
++    void draw_fullscreen_quad(bool flip_y) {
++        static const float kQuadVertices[32] = {
++            -1.0f, -1.0f, 0.0f, 0.0f,  1.0f, -1.0f, 1.0f, 0.0f,
++            -1.0f,  1.0f, 0.0f, 1.0f,  1.0f,  1.0f, 1.0f, 1.0f,
++            -1.0f, -1.0f, 0.0f, 1.0f,  1.0f, -1.0f, 1.0f, 1.0f,
++            -1.0f,  1.0f, 0.0f, 0.0f,  1.0f,  1.0f, 1.0f, 0.0f,
++        };
++        if (glp::has_vao()) {
++            if (quad_vao == 0u) {
++                quad_vao = glp::gen_vao();
++                if (quad_vao != 0u) {
++                    glGenBuffers(1, &quad_vbo);
++                    glp::bind_vao(quad_vao);
++                    bound_vao = quad_vao;
++                    scratch_bound = false;
++                    glBindBuffer(GL_ARRAY_BUFFER, quad_vbo);
++                    glBufferData(GL_ARRAY_BUFFER, sizeof(kQuadVertices), kQuadVertices, GL_STATIC_DRAW);
++                    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0u);
++                    glEnableVertexAttribArray(0u);
++                    glDisableVertexAttribArray(1u);
++                    glEnableVertexAttribArray(2u);
++                    glDisableVertexAttribArray(3u);
++                    glVertexAttribPointer(0u, 2, GL_FLOAT, GL_FALSE, 16, reinterpret_cast<const void *>(0u));
++                    glVertexAttribPointer(2u, 2, GL_FLOAT, GL_FALSE, 16, reinterpret_cast<const void *>(8u));
++                }
++            }
++            if (quad_vao != 0u) {
++                if (bound_vao != quad_vao) {
++                    glp::bind_vao(quad_vao);
++                    bound_vao = quad_vao;
++                }
++                scratch_bound = false;
++                const GLint first = flip_y ? 4 : 0;
++                if (!settings.null_draw) timed_draw([first] { glDrawArrays(GL_TRIANGLE_STRIP, first, 4); });
++                return;
++            }
++        }
++        client_arrays();
++        glDisableVertexAttribArray(1u);
++        glDisableVertexAttribArray(3u);
++        const float *vertices = flip_y ? (kQuadVertices + 16) : kQuadVertices;
++        glVertexAttribPointer(0u, 2, GL_FLOAT, GL_FALSE, 16, vertices);
++        glVertexAttribPointer(2u, 2, GL_FLOAT, GL_FALSE, 16, vertices + 2);
++        if (!settings.null_draw) timed_draw([] { glDrawArrays(GL_TRIANGLE_STRIP, 0, 4); });
++        glEnableVertexAttribArray(1u);
++        glEnableVertexAttribArray(3u);
++    }
++
+     void client_arrays() {
+         if (bound_vao != 0u) {
+             glp::bind_vao(0u);
+@@ -2864,6 +2938,13 @@ struct GlRenderer::Impl {
+             ++st().target_samples;
+             out.from_target = true;
+             out.opaque = texture.format == TextureFormat::Rgba5650;
++            if (&from == &drawn && call.through && !fxaa_done && drawn.stride >= 512u && scene_draws >= kFxaaMinDraws &&
++                !direct_display_active && can_direct_display(drawn)) {
++                // Transition to Display FBO 0 BEFORE the feedback-copy check so sampling Target A avoids a synchronous
++                // glCopyTexSubImage2D stall.
++                composite_seen = true;
++                begin_direct_display(drawn, opt.fxaa);
++            }
+             if (&from == &drawn && !(direct_display_active && drawn.address == direct_display_target)) {
+                 // The draw reads the picture it is drawing into: read a copy of it as it stands.
+                 flush();
+@@ -3355,7 +3436,6 @@ struct GlRenderer::Impl {
+             }
+             state.matrix_serial_low = static_cast<std::uint32_t>(memo_serial);
+             state.matrix_serial_high = static_cast<std::uint32_t>(memo_serial >> 32u);
+-            std::memcpy(state.transform, memo_transform.data(), sizeof(state.transform));
+             if (fogged) {
+                 state.view_z[0] = memo_view_world[2];
+                 state.view_z[1] = memo_view_world[6];
+@@ -3366,7 +3446,6 @@ struct GlRenderer::Impl {
+             }
+         }
+         if (lit) {
+-            std::memcpy(state.world, call.world.data(), sizeof(state.world));
+             const std::uint32_t update = call.lighting.material_update;
+             state.flags[0] = call.has_vertex_color ? 1.0f : 0.0f;
+             state.flags[1] = (update & 1u) != 0u ? 1.0f : 0.0f;
+@@ -3386,13 +3465,17 @@ struct GlRenderer::Impl {
+             if (settings.merge_break_stats) count_merge_break(state);
+             flush();
+         }
+-        if (!environment_valid || ((lit || fogged) && environment_version != call.environment_version))
++        if (!environment_valid || ((lit || fogged) && (call.environment_version == 0u || environment_version != call.environment_version)))
+             if (lit || fogged) refresh_environment(call);
+-        if (lit && material_version != call.material_version) refresh_material(call);
++        if (lit && (call.material_version == 0u || material_version != call.material_version)) refresh_material(call);
+ 
+         const bool use_material_color = !call.has_vertex_color && !call.lighting_enabled;
+         const bool was_open = batch_open;
+-        batch_state = state;
++        if (!merge) {
++            if (!through) std::memcpy(state.transform, memo_transform.data(), sizeof(state.transform));
++            if (lit) std::memcpy(state.world, call.world.data(), sizeof(state.world));
++            batch_state = state;
++        }
+         batch_open = true;
+         const std::size_t before_indices = batch_indices.size();
+         if (!append(call, use_material_color, rect_clamp, sharpen ? picture_rect : nullptr)) {
+@@ -3400,8 +3483,7 @@ struct GlRenderer::Impl {
+             ++st().skipped_draws;
+             return;
+         }
+-        // append() may have flushed (the batch was full) and started again; the state is the same.
+-        batch_state = state;
++        // append() may have flushed (the batch was full) and started again; batch_state still holds the same state.
+         batch_open = true;
+         (void)before_indices;
+         if (merge && batch_indices.size() > 0u) ++st().merged;
+@@ -3410,7 +3492,7 @@ struct GlRenderer::Impl {
+             perf::count_gl_event(perf::GlEvent::BlendElided);
+             if (settings.alpha_census) {
+                 float box[4];
+-                if (draw_bounds(call, through, target, state.transform, box)) {
++                if (draw_bounds(call, through, target, batch_state.transform, box)) {
+                     const auto pixels = static_cast<std::uint64_t>((box[2] - box[0]) * (box[3] - box[1]));
+                     st().blend_elided_px += pixels;
+                     perf::count_gl_event(perf::GlEvent::BlendElidedKpx, pixels / 1000u);
+@@ -3420,7 +3502,7 @@ struct GlRenderer::Impl {
+         if (settings.alpha_census) {
+             const bool opaque_draw = !alpha_test && !blend.enable && state.depth_test != 0u && state.depth_write != 0u &&
+                                      state.color_mask == 15u && !call.stencil.enabled;
+-            census_note(call, alpha_test, opaque_draw, through, target, state.transform);
++            census_note(call, alpha_test, opaque_draw, through, target, batch_state.transform);
+         }
+         ++target.draw_serial;
+         ++target.draws;
+@@ -3443,16 +3525,18 @@ struct GlRenderer::Impl {
+ 
+     // Reads a target's whole colour buffer as RGBA, top row first.
+     bool read_pixels(Target &target, std::vector<std::uint8_t> &rgba) {
+-        const Clock::time_point timing_start = Clock::now();
++        const bool timing = settings.timing != 0u;
++        const Clock::time_point timing_start = timing ? Clock::now() : Clock::time_point{};
+         struct Scope {
+             Impl &impl;
++            bool timing;
+             Clock::time_point start;
+             ~Scope() {
+-                if (impl.settings.timing == 0u) return;
++                if (!timing) return;
+                 impl.gt.readback_us += micros_since(start);
+                 ++impl.gt.readbacks;
+             }
+-        } timing_scope{*this, timing_start};
++        } timing_scope{*this, timing, timing_start};
+         resolve_picture(target);
+         flush();
+         bind_target(target, "readback");
+@@ -3464,17 +3548,12 @@ struct GlRenderer::Impl {
+     }
+ 
+     void blit(GLuint texture, std::int32_t x, std::int32_t y, std::int32_t width, std::int32_t height, bool flip_y = false,
+-              bool write_depth_zero = false) {
++              bool write_depth_zero = false, bool nearest = false) {
+         if (blit_program.id == 0u) return;
+-        client_arrays();
+-        glDisableVertexAttribArray(1u);
+-        glDisableVertexAttribArray(3u);
+         use_program(blit_program);
+-        if (cache.fbo != 0u) {
+-            // The caller binds the destination.
+-        }
+         bind_texture(texture);
+-        set_sampler(texture, GL_LINEAR, GL_LINEAR, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
++        const GLenum filter = nearest ? GL_NEAREST : GL_LINEAR;
++        set_sampler(texture, filter, filter, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
+         if (write_depth_zero) {
+             // Depth test on with ALWAYS and a collapsed range: every fragment writes depth 0 (the clear value of a new target).
+             glEnable(GL_DEPTH_TEST);
+@@ -3491,30 +3570,20 @@ struct GlRenderer::Impl {
+         }
+         glDisable(GL_BLEND);
+         glDisable(GL_CULL_FACE);
+-        glDisable(GL_SCISSOR_TEST);
+         cache.blend = 0;
+         cache.cull = 0;
+         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+         cache.color_mask = 15;
+         glViewport(x, y, width, height);
+         cache.viewport[0] = -1;
+-        static const float quad[] = {-1.0f, -1.0f, 0.0f, 0.0f, 1.0f, -1.0f, 1.0f, 0.0f,
+-                                     -1.0f, 1.0f,  0.0f, 1.0f, 1.0f, 1.0f,  1.0f, 1.0f};
+-        static const float quad_flipped[] = {-1.0f, -1.0f, 0.0f, 1.0f, 1.0f, -1.0f, 1.0f, 1.0f,
+-                                             -1.0f, 1.0f,  0.0f, 0.0f, 1.0f, 1.0f,  1.0f, 0.0f};
+-        const float *vertices = flip_y ? quad_flipped : quad;
+-        glVertexAttribPointer(0u, 2, GL_FLOAT, GL_FALSE, 16, vertices);
+-        glVertexAttribPointer(2u, 2, GL_FLOAT, GL_FALSE, 16, vertices + 2);
++        apply_scissor(x, y, width, height);
+         glUniform1i(blit_texture, 0);
+-        if (!settings.null_draw) timed_draw([] { glDrawArrays(GL_TRIANGLE_STRIP, 0, 4); });
++        draw_fullscreen_quad(flip_y);
+         if (write_depth_zero) {
+             glDepthRangef(0.0f, 1.0f);
+             glDisable(GL_DEPTH_TEST);
+             cache.depth_test = 0;
+         }
+-        glEnableVertexAttribArray(1u);
+-        glEnableVertexAttribArray(3u);
+-        glEnable(GL_SCISSOR_TEST);
+         ++st().gl_draws;
+     }
+ 
+@@ -3775,6 +3844,8 @@ bool apply_gl_setting(GlSettings &settings, const std::string &name, const std::
+     else if (name == "auto_prefer_msaa") settings.auto_prefer_msaa = flag;
+     else if (name == "trilinear") settings.trilinear = flag;
+     else if (name == "shader_fp16") settings.shader_fp16 = flag;
++    else if (name == "lod_bias") settings.lod_bias = std::atoi(value.c_str());
++    else if (name == "msaa_override") settings.msaa_override = std::atoi(value.c_str());
+     else return false;
+     return true;
+ }
+@@ -3784,7 +3855,8 @@ const std::vector<std::string> &gl_setting_names() {
+         "display_scale", "display_scale_percent", "offscreen_scale", "no_blend_color", "through_depth", "texture_check_interval",
+         "writeback", "texture_budget_mb", "stats_every", "timing", "gpu_timing", "scratch_buffers", "texture_always_validate", "merge", "null_draw", "fill_test", "specialize", "alpha_elide", "alpha_elide_range", "blend_elide", "alpha_census", "target_precreate", "warm_check", "vgl_gc_pause_ms", "scene_depth_trim", "scene_mask_skip", "fxaa_quality", "aa_auto", "scene_scale", "scene_scale_percent", "scene_scale_retry_s", "scene_scale_need_idle_us", "aa_auto_retry_s", "aa_auto_need_idle_us", "aa_auto_budget_ms", "aa_auto_min_frames", "test_slow_ms", "test_slow_from", "test_slow_frames", "skip_invisible", "ui_upscale", "ui_upscale_budget_us", "ui_upscale_max_us", "prewarm", "variant_dir", "compact_vertices", "vgl_skip_redundant", "depth_bits", "target_textures",
+         "use_glclear", "quad_clear", "rect_clamp", "cull", "lighting", "fog", "alpha_test", "blend", "depth_test", "flip_winding",
+-        "trace", "trace_targets", "draw_first", "draw_last", "direct_display", "auto_prefer_msaa", "trilinear", "shader_fp16"};
++        "trace", "trace_targets", "draw_first", "draw_last", "direct_display", "auto_prefer_msaa", "trilinear", "shader_fp16",
++        "lod_bias", "msaa_override"};
+     return names;
+ }
+ 
+@@ -3829,7 +3901,8 @@ bool GlRenderer::initialize(const RendererConfig &, std::string &error) {
+                   << " vgl_skip_redundant=" << g.vgl_skip_redundant << " scratch_buffers=" << g.scratch_buffers
+                   << " merge=" << g.merge_draws << " ui_upscale=" << g.ui_upscale << " prewarm=" << g.prewarm
+                   << " direct_display=" << g.direct_display << " auto_prefer_msaa=" << g.auto_prefer_msaa
+-                  << " trilinear=" << g.trilinear << " shader_fp16=" << g.shader_fp16 << " per_fbo_msaa=" << caps.per_fbo_msaa
++                  << " trilinear=" << g.trilinear << " shader_fp16=" << g.shader_fp16 << " lod_bias=" << g.lod_bias
++                  << " msaa_override=" << g.msaa_override << " per_fbo_msaa=" << caps.per_fbo_msaa
+                   << " fxaa_quality=" << (g.fxaa_quality == 0u ? "fast" : "high") << " aa_auto=" << g.aa_auto << " scene_scale=" << g.scene_scale << "/" << g.scene_scale_percent << "%\n";
+     }
+     // MSAA is the Vita's: with per_fbo_msaa (HAVE_ACCURATE_MSAA=1) selective 2x/4x hardware MSAA runs on the 3D scene
+@@ -3867,6 +3940,14 @@ void GlRenderer::shutdown() {
+         glp::delete_vao(v);
+         v = 0u;
+     }
++    if (impl.quad_vao != 0u) {
++        glp::delete_vao(impl.quad_vao);
++        impl.quad_vao = 0u;
++    }
++    if (impl.quad_vbo != 0u) {
++        glDeleteBuffers(1, &impl.quad_vbo);
++        impl.quad_vbo = 0u;
++    }
+     impl.release_idle_cpu_pictures(true);
+     impl.canvas.destroy();
+     glp::destroy_context();
+@@ -3893,8 +3974,6 @@ void GlRenderer::begin_display_list() {
+     }
+     ++impl.list_serial;
+     impl.target_verdicts.clear();
+-    impl.environment_valid = false;
+-    impl.memo_valid = false;
+ }
+ 
+ void GlRenderer::submit(const DrawCall &call, const GuestMemory &memory) { impl_->submit(call, memory); }
+@@ -3918,7 +3997,9 @@ void GlRenderer::prepare_draw(DrawCall &call) const {
+     const std::size_t count = call.indices.empty() ? vertex_total : call.indices.size();
+     if (vertex_total == 0u || vertex_total > 65535u || count < 3u) return;
+     thread_local std::vector<std::uint16_t> list;
+-    if (!triangle_indices(call.primitive, count, call.indices, vertex_total, list) || list.empty()) return;
++    // GeState::draw_primitive() guarantees rebased indices < vertex_count and unindexed count == vertex_count.
++    const bool trusted = call.indices.empty() ? (count <= vertex_total) : (call.index_address != 0u);
++    if (!triangle_indices(call.primitive, count, call.indices, vertex_total, list, trusted) || list.empty()) return;
+     call.indices.swap(list);
+     call.primitive = PrimitiveType::Triangles;
+ }
+@@ -3927,7 +4008,7 @@ void GlRenderer::write_back_frame(GuestMemory &memory) {
+     Impl &impl = *impl_;
+     if (!impl.ready || !impl.has_presented || impl.settings.writeback == 0u) return;
+     if (++impl.writeback_frames % impl.settings.writeback != 0u) return;
+-    impl.scene_scale_end(false);
++    impl.scene_scale_end(false, false);
+     Target *target = impl.find_target(impl.presented);
+     if (target != nullptr) impl.store_target(*target, memory);
+ }
+@@ -3935,7 +4016,7 @@ void GlRenderer::write_back_frame(GuestMemory &memory) {
+ void GlRenderer::read_back_framebuffer(std::uint32_t source, GuestMemory &memory) {
+     Impl &impl = *impl_;
+     if (!impl.ready) return;
+-    impl.scene_scale_end(false);
++    impl.scene_scale_end(false, false);
+     const std::uint32_t wanted = GuestMemory::canonical(source);
+     for (auto &entry : impl.targets) {
+         Target &target = *entry.second;
+diff --git a/host/gpu/gl/gl_renderer.hpp b/host/gpu/gl/gl_renderer.hpp
+index 528b66d..e2bb2ce 100644
+--- a/host/gpu/gl/gl_renderer.hpp
++++ b/host/gpu/gl/gl_renderer.hpp
+@@ -214,12 +214,17 @@ struct GlSettings {
+     bool trilinear{false};
+     // Emit native Cg FP16 (half/half3/half4) colour/texenv/fog/alpha/FXAA math for SGX543MP4+ USSE2 (positions & UVs stay FP32).
+     bool shader_fp16{true};
++    // Hardware negative mipmap LOD bias for sharper 3D/HD textures with bilinear mip filtering (0 GPU cost on SGX543).
++    int lod_bias{-2};
+ #else
+     bool direct_display{false};
+     bool auto_prefer_msaa{false};
+     bool trilinear{true};
+     bool shader_fp16{false};
++    int lod_bias{0};
+ #endif
++    // Explicit per-FBO MSAA override (-1 = follow port settings, 0/2/4 = force sample count from config.txt gl_msaa).
++    int msaa_override{-1};
+ };
+ 
+ // Sets one field of GlSettings from a name and a number or on/off word ("1", "0", "on", "off");
+diff --git a/host/gpu/gl/gl_shaders.cpp b/host/gpu/gl/gl_shaders.cpp
+index 59cbf4d..dd0fbbf 100644
+--- a/host/gpu/gl/gl_shaders.cpp
++++ b/host/gpu/gl/gl_shaders.cpp
+@@ -97,10 +97,12 @@ const char *const kLightTerm = R"GLSL(
+         float scale = 1.0;
+         if (type > 0.5) {
+             to_light -= world_position;
+-            float light_distance = length(to_light);
++            float d2 = dot(to_light, to_light);
++            float inv_d = inversesqrt(max(d2, 1e-20));
++            float light_distance = d2 * inv_d;
+             vec3 k = u_light_attenuation[@I@].xyz;
+-            scale = clamp(1.0 / max(k.x + k.y * light_distance + k.z * light_distance * light_distance, 1e-20), 0.0, 1.0);
+-            to_light = light_distance > 0.0 ? (to_light / light_distance) : vec3(0.0, 0.0, 1.0);
++            scale = clamp(1.0 / max(k.x + k.y * light_distance + k.z * d2, 1e-20), 0.0, 1.0);
++            to_light = d2 > 0.0 ? (to_light * inv_d) : vec3(0.0, 0.0, 1.0);
+         }
+         if (type > 1.5) {
+             float angle = dot(u_light_direction[@I@].xyz, -to_light);
+@@ -125,10 +127,12 @@ const char *const kLightTerm = R"GLSL(
+ // pre-normalized on the CPU in refresh_environment().
+ const char *const kLightTermPoint = R"GLSL(
+         to_light -= world_position;
+-        float light_distance = length(to_light);
++        float d2 = dot(to_light, to_light);
++        float inv_d = inversesqrt(max(d2, 1e-20));
++        float light_distance = d2 * inv_d;
+         vec3 k = u_light_attenuation[@I@].xyz;
+-        scale = clamp(1.0 / max(k.x + k.y * light_distance + k.z * light_distance * light_distance, 1e-20), 0.0, 1.0);
+-        to_light = light_distance > 0.0 ? (to_light / light_distance) : vec3(0.0, 0.0, 1.0);
++        scale = clamp(1.0 / max(k.x + k.y * light_distance + k.z * d2, 1e-20), 0.0, 1.0);
++        to_light = d2 > 0.0 ? (to_light * inv_d) : vec3(0.0, 0.0, 1.0);
+ )GLSL";
+ const char *const kLightTermSpot = R"GLSL(
+         float angle = dot(u_light_direction[@I@].xyz, -to_light);
+@@ -194,7 +198,7 @@ varying vec3 v_world;
+ varying vec3 v_normal;
+ #endif
+ #ifdef FOG
+-varying float v_fog;
++varying HFLOAT v_fog;
+ #endif
+ uniform vec2 u_flip;
+ #ifdef THROUGH
+@@ -247,7 +251,8 @@ void main() {
+ #ifdef FOG
+     // Fog runs linearly from 1 (clear) to 0 (fogged) with view-space z,
+     // which is negative in front of the camera: (z + end) * scale.
+-    v_fog = (dot(u_view_z, vec4(a_position.xyz, 1.0)) + u_fog.x) * u_fog.y;
++    // Clamped to [-256, 256] so large triangles crossing the fog plane stay linear across [0, 1] without FP16 overflow.
++    v_fog = HFLOAT(clamp((dot(u_view_z, vec4(a_position.xyz, 1.0)) + u_fog.x) * u_fog.y, -256.0, 256.0));
+ #endif
+     vec4 clip_position = u_transform * vec4(a_position.xyz, 1.0);
+     clip_position.xy *= u_flip;
+@@ -275,20 +280,20 @@ varying vec3 v_world;
+ varying vec3 v_normal;
+ #endif
+ #ifdef FOG
+-varying float v_fog;
+-uniform vec4 u_fog_color;
++varying HFLOAT v_fog;
++uniform HVEC4 u_fog_color;
+ #endif
+ #ifdef TEXTURE
+ uniform sampler2D u_texture;
+ uniform vec4 u_texenv;
+ #endif
+ #ifdef ALPHATEST
+-uniform vec4 u_alpha;
++uniform HVEC4 u_alpha;
+ #endif
+ #ifdef SHARPEN
+ uniform vec4 u_inv_size;
+ #endif
+-uniform vec4 u_blend;
++uniform HVEC4 u_blend;
+ )GLSL";
+ 
+ const char *const kFragmentBody = R"GLSL(
+@@ -302,6 +307,32 @@ void main() {
+     light_eval(v_world, pixel_normal, vec4(v_color), pixel_color, pixel_specular);
+     color = HVEC4(pixel_color);
+ #endif
++#if defined(ALPHATEST) && defined(SPECIALIZED) && (!defined(TEXTURE) || !defined(TEXALPHA) || defined(TEXENV_DECAL))
++    // Alpha is already final before texture fetch: discard immediately so TBDR punch-through skips texture2D + ALU.
++    HFLOAT a_lo = u_alpha.z;
++    HFLOAT a_hi = u_alpha.w;
++#ifdef ATEST_NEVER
++    discard;
++#endif
++#ifdef ATEST_EQUAL
++    if (color.a < a_lo || color.a >= a_hi) discard;
++#endif
++#ifdef ATEST_NOTEQUAL
++    if (color.a >= a_lo && color.a < a_hi) discard;
++#endif
++#ifdef ATEST_LESS
++    if (color.a >= a_lo) discard;
++#endif
++#ifdef ATEST_LEQUAL
++    if (color.a >= a_hi) discard;
++#endif
++#ifdef ATEST_GREATER
++    if (color.a < a_hi) discard;
++#endif
++#ifdef ATEST_GEQUAL
++    if (color.a < a_lo) discard;
++#endif
++#endif
+ #ifdef TEXTURE
+ #ifdef SHARPEN
+     HVEC4 texel = HVEC4(bicubic_sample(clamp(v_texcoord, v_rect.xy, v_rect.zw)));
+@@ -318,9 +349,40 @@ void main() {
+ #ifdef TEXRGB
+     texel.a = HFLOAT(1.0);
+ #endif
++#if defined(ALPHATEST) && defined(TEXALPHA) && !defined(TEXENV_DECAL)
++    // Compute final alpha and discard BEFORE RGB texenv, specular, and fog for earliest TBDR punch-through exit.
++#ifdef TEXENV_REPLACE
++    color.a = texel.a;
++#else
++    color.a *= texel.a;
++#endif
++    HFLOAT a_lo = u_alpha.z;
++    HFLOAT a_hi = u_alpha.w;
++#ifdef ATEST_NEVER
++    discard;
++#endif
++#ifdef ATEST_EQUAL
++    if (color.a < a_lo || color.a >= a_hi) discard;
++#endif
++#ifdef ATEST_NOTEQUAL
++    if (color.a >= a_lo && color.a < a_hi) discard;
++#endif
++#ifdef ATEST_LESS
++    if (color.a >= a_lo) discard;
++#endif
++#ifdef ATEST_LEQUAL
++    if (color.a >= a_hi) discard;
++#endif
++#ifdef ATEST_GREATER
++    if (color.a < a_hi) discard;
++#endif
++#ifdef ATEST_GEQUAL
++    if (color.a < a_lo) discard;
++#endif
++#endif
+ #ifdef TEXENV_MODULATE
+     color.rgb *= texel.rgb;
+-#ifdef TEXALPHA
++#if defined(TEXALPHA) && !defined(ALPHATEST)
+     color.a *= texel.a;
+ #endif
+ #endif
+@@ -333,19 +395,19 @@ void main() {
+ #endif
+ #ifdef TEXENV_BLEND
+     color.rgb = mix(color.rgb, texel.rgb, texel.rgb);
+-#ifdef TEXALPHA
++#if defined(TEXALPHA) && !defined(ALPHATEST)
+     color.a *= texel.a;
+ #endif
+ #endif
+ #ifdef TEXENV_REPLACE
+     color.rgb = texel.rgb;
+-#ifdef TEXALPHA
++#if defined(TEXALPHA) && !defined(ALPHATEST)
+     color.a = texel.a;
+ #endif
+ #endif
+ #ifdef TEXENV_ADD
+     color.rgb = min(color.rgb + texel.rgb, HVEC3(1.0, 1.0, 1.0));
+-#ifdef TEXALPHA
++#if defined(TEXALPHA) && !defined(ALPHATEST)
+     color.a *= texel.a;
+ #endif
+ #endif
+@@ -378,51 +440,23 @@ void main() {
+     color.rgb = min(color.rgb + HVEC3(pixel_specular), HVEC3(1.0, 1.0, 1.0));
+ #endif
+ #ifdef FOG
+-    color.rgb = mix(HVEC3(u_fog_color.rgb), color.rgb, HFLOAT(clamp(v_fog, 0.0, 1.0)));
+-#endif
+-#ifdef ALPHATEST
+-    // The GE's alpha test on the 8-bit alpha: 0 never, 1 always, 2 equal, 3 not equal,
+-    // 4 less, 5 less or equal, 6 greater, 7 greater or equal.
+-    // u_alpha.z = (ref - 0.5) / 255.0, u_alpha.w = (ref + 0.5) / 255.0: bit-exact to
+-    // floor(color.a * 255.0 + 0.5) for all 256 8-bit alpha values in both FP32 and IEEE binary16.
+-    HFLOAT a_lo = HFLOAT(u_alpha.z);
+-    HFLOAT a_hi = HFLOAT(u_alpha.w);
+-#ifdef SPECIALIZED
+-    // One comparison compiled in (ATEST_*); "always" has no discard at all, so the GPU keeps its early depth rejection.
+-#ifdef ATEST_NEVER
+-    discard;
+-#endif
+-#ifdef ATEST_EQUAL
+-    if (color.a < a_lo || color.a >= a_hi) discard;
++    color.rgb = mix(u_fog_color.rgb, color.rgb, clamp(v_fog, HFLOAT(0.0), HFLOAT(1.0)));
+ #endif
+-#ifdef ATEST_NOTEQUAL
+-    if (color.a >= a_lo && color.a < a_hi) discard;
+-#endif
+-#ifdef ATEST_LESS
+-    if (color.a >= a_lo) discard;
+-#endif
+-#ifdef ATEST_LEQUAL
+-    if (color.a >= a_hi) discard;
+-#endif
+-#ifdef ATEST_GREATER
+-    if (color.a < a_hi) discard;
+-#endif
+-#ifdef ATEST_GEQUAL
+-    if (color.a < a_lo) discard;
+-#endif
+-#else
+-    float test = u_alpha.x;
++#if defined(ALPHATEST) && !defined(SPECIALIZED)
++    // Non-specialized fallback alpha test (specialized shaders already discarded as early as possible above).
++    HFLOAT a_lo = u_alpha.z;
++    HFLOAT a_hi = u_alpha.w;
++    HFLOAT test = u_alpha.x;
+     bool passed = true;
+-    if (test < 0.5) passed = false;
+-    else if (test < 1.5) passed = true;
+-    else if (test < 2.5) passed = (color.a >= a_lo && color.a < a_hi);
+-    else if (test < 3.5) passed = (color.a < a_lo || color.a >= a_hi);
+-    else if (test < 4.5) passed = color.a < a_lo;
+-    else if (test < 5.5) passed = color.a < a_hi;
+-    else if (test < 6.5) passed = color.a >= a_hi;
++    if (test < HFLOAT(0.5)) passed = false;
++    else if (test < HFLOAT(1.5)) passed = true;
++    else if (test < HFLOAT(2.5)) passed = (color.a >= a_lo && color.a < a_hi);
++    else if (test < HFLOAT(3.5)) passed = (color.a < a_lo || color.a >= a_hi);
++    else if (test < HFLOAT(4.5)) passed = color.a < a_lo;
++    else if (test < HFLOAT(5.5)) passed = color.a < a_hi;
++    else if (test < HFLOAT(6.5)) passed = color.a >= a_hi;
+     else passed = color.a >= a_lo;
+     if (!passed) discard;
+-#endif
+ #endif
+     // Blend factors the hardware cannot give (a doubled source alpha, a fixed
+     // colour without glBlendColor) scale the source here, and the blend unit
+@@ -435,20 +469,20 @@ void main() {
+     color.rgb *= clamp(HFLOAT(1.0) - (color.a + color.a), HFLOAT(0.0), HFLOAT(1.0));
+ #endif
+ #ifdef BLENDFIX_FIXED
+-    color.rgb *= HVEC3(u_blend.yzw);
++    color.rgb *= u_blend.yzw;
+ #endif
+ #ifdef BLENDFIX_FIXED2
+-    color.rgb *= HVEC3(u_blend.yzw);
+-    color.a = HFLOAT(u_blend.y);
++    color.rgb *= u_blend.yzw;
++    color.a = u_blend.y;
+ #endif
+ #else
+-    if (u_blend.x > 0.5) {
+-        if (u_blend.x < 1.5) color.rgb *= clamp(color.a + color.a, HFLOAT(0.0), HFLOAT(1.0));
+-        else if (u_blend.x < 2.5) color.rgb *= clamp(HFLOAT(1.0) - (color.a + color.a), HFLOAT(0.0), HFLOAT(1.0));
+-        else if (u_blend.x < 3.5) color.rgb *= HVEC3(u_blend.yzw);
++    if (u_blend.x > HFLOAT(0.5)) {
++        if (u_blend.x < HFLOAT(1.5)) color.rgb *= clamp(color.a + color.a, HFLOAT(0.0), HFLOAT(1.0));
++        else if (u_blend.x < HFLOAT(2.5)) color.rgb *= clamp(HFLOAT(1.0) - (color.a + color.a), HFLOAT(0.0), HFLOAT(1.0));
++        else if (u_blend.x < HFLOAT(3.5)) color.rgb *= u_blend.yzw;
+         else {                       // a fixed colour on both sides, one the complement of the other:
+-            color.rgb *= HVEC3(u_blend.yzw);  // the source is scaled by it and the blend unit weighs the
+-            color.a = HFLOAT(u_blend.y);      // destination by the rest, through the alpha it is given
++            color.rgb *= u_blend.yzw;         // the source is scaled by it and the blend unit weighs the
++            color.a = u_blend.y;              // destination by the rest, through the alpha it is given
+         }
+     }
+ #endif
+@@ -694,7 +728,8 @@ std::string blit_vertex_source() {
+ }
+ 
+ std::string blit_fragment_source(bool fp16) {
+-    return std::string("#version 100\n") + fp16_defines(fp16) +
++    (void)fp16;
++    return "#version 100\n"
+            "#ifdef GL_FRAGMENT_PRECISION_HIGH\n"
+            "precision highp float;\n"
+            "#else\n"
+@@ -702,7 +737,7 @@ std::string blit_fragment_source(bool fp16) {
+            "#endif\n"
+            "varying vec2 v_texcoord;\n"
+            "uniform sampler2D u_texture;\n"
+-           "void main() { gl_FragColor = vec4(HVEC4(texture2D(u_texture, v_texcoord))); }\n";
++           "void main() { gl_FragColor = texture2D(u_texture, v_texcoord); }\n";
+ }
+ 
+ namespace {
+@@ -808,7 +843,7 @@ void main() {
+     HFLOAT l_se = luma_of(rgb_se);
+     HFLOAT l_min = min(l_m, min(min(l_nw, l_ne), min(l_sw, l_se)));
+     HFLOAT l_max = max(l_m, max(max(l_nw, l_ne), max(l_sw, l_se)));
+-    if ((l_max - l_min) < max(HFLOAT(FXAA_EDGE_MIN), HFLOAT(l_max * FXAA_EDGE_SHARE))) {
++    if ((l_max - l_min) < max(HFLOAT(FXAA_EDGE_MIN), l_max * HFLOAT(FXAA_EDGE_SHARE))) {
+         gl_FragColor = vec4(centre);
+     } else {
+         // One texel in uv units, from the neighbours' own coordinates.
+diff --git a/host/overlay/overlay_host.cpp b/host/overlay/overlay_host.cpp
+index cc46072..5906a97 100644
+--- a/host/overlay/overlay_host.cpp
++++ b/host/overlay/overlay_host.cpp
+@@ -85,18 +85,24 @@ std::uint32_t pad_for_game(std::uint32_t buttons, std::uint64_t now_us) {
+         if (trace) std::fprintf(stderr, "[menu] chord held long enough at %llu us; the menu opens at the next flip\n",
+                                 static_cast<unsigned long long>(now_us));
+         g_open_pending.store(true, std::memory_order_release);
++        overlay::set_open_pending(true);
+     }
+     return menu().filter_for_game(buttons);
+ }
+ 
+ bool open_requested() {
+     if (!g_attached) return false;
+-    if (menu().take_open_request()) g_open_pending.store(true, std::memory_order_release);
+-    return g_open_pending.load(std::memory_order_acquire);
++    if (menu().take_open_request()) {
++        g_open_pending.store(true, std::memory_order_release);
++        overlay::set_open_pending(true);
++    }
++    if (g_open_pending.load(std::memory_order_acquire)) return true;
++    return false;
+ }
+ 
+ bool run_modal(gpu::Renderer &renderer, const ModalHost &host) {
+     g_open_pending.store(false, std::memory_order_release);
++    overlay::set_open_pending(false);
+     overlay::Menu &m = menu();
+     const auto device = [&host]() -> std::uint32_t { return host.device_buttons ? host.device_buttons() : 0u; };
+ 
+diff --git a/host/overlay/overlay_menu.hpp b/host/overlay/overlay_menu.hpp
+index 16717ca..c6723e5 100644
+--- a/host/overlay/overlay_menu.hpp
++++ b/host/overlay/overlay_menu.hpp
+@@ -123,4 +123,11 @@ private:
+     std::vector<Step> steps_;
+ };
+ 
++inline std::atomic<bool> &open_pending_flag() noexcept {
++    static std::atomic<bool> flag{false};
++    return flag;
++}
++inline void set_open_pending(bool v) noexcept { open_pending_flag().store(v, std::memory_order_release); }
++[[nodiscard]] inline bool open_pending() noexcept { return open_pending_flag().load(std::memory_order_acquire); }
++
+ } // namespace portablekit::overlay
+diff --git a/host/settings/port_settings.cpp b/host/settings/port_settings.cpp
+index c38ca1c..3fdb0fa 100644
+--- a/host/settings/port_settings.cpp
++++ b/host/settings/port_settings.cpp
+@@ -35,7 +35,13 @@ const KeyInfo kTable[kKeyCount] = {
+      {"on", "off"}, {"On", "Off"}, {L, N}, 0, false},
+     {Key::GfxAntialiasing, "gfx.antialiasing", Page::Graphics, "Anti-aliasing",
+      "Auto: 2x MSAA or FXAA while it fits.", 5, 1,
+-     {"auto", "off", "fxaa", "msaa2", "msaa4"}, {"Auto", "Off", "FXAA", "MSAA 2x", "MSAA 4x"}, {L, N, M, M, H}, 0x18, false},
++     {"auto", "off", "fxaa", "msaa2", "msaa4"}, {"Auto", "Off", "FXAA", "MSAA 2x", "MSAA 4x"}, {L, N, M, M, H},
++#if defined(__vita__)
++     0,
++#else
++     0x18,
++#endif
++     false},
+     {Key::GfxPixelLighting, "gfx.pixel_lighting", Page::Graphics, "Pixel lighting",
+      "Lights characters per pixel, not per vertex.", 2, 0,
+      {"off", "on"}, {"Off", "On"}, {N, H}, 0, false},
+@@ -586,6 +592,15 @@ std::uint32_t msaa_samples() noexcept {
+     return 0u;
+ }
+ 
++std::uint32_t msaa_samples_live() noexcept {
++    switch (static_cast<Antialiasing>(settings().index(Key::GfxAntialiasing))) {
++    case Antialiasing::Msaa2: return 2u;
++    case Antialiasing::Msaa4: return 4u;
++    default: break;
++    }
++    return 0u;
++}
++
+ std::uint64_t frame_cap_period_us() noexcept {
+     switch (frame_cap()) {
+     case FrameCap::Fps60: return 16'683u;
+diff --git a/host/settings/port_settings.hpp b/host/settings/port_settings.hpp
+index b6ee1f0..3f5fc76 100644
+--- a/host/settings/port_settings.hpp
++++ b/host/settings/port_settings.hpp
+@@ -254,6 +254,8 @@ void set_cpu_clock_reason(const char *tag, const char *help) noexcept;
+ // vitaGL fixes it when it is initialised; a change in the overlay shows as "restart needed" and is applied by the next
+ // start. A platform that creates the GL context early (the Vita's start-up screen) calls this after Settings::init().
+ [[nodiscard]] std::uint32_t msaa_samples() noexcept;
++// Live MSAA sample count (reads current selection rather than startup value; used when per-FBO MSAA can switch live).
++[[nodiscard]] std::uint32_t msaa_samples_live() noexcept;
+ [[nodiscard]] inline bool pixel_lighting() { return settings().index(Key::GfxPixelLighting) != 0u; }
+ // 1 or 2: the scale of the off-screen glow and blur targets.
+ [[nodiscard]] inline std::uint32_t effects_scale() { return settings().index(Key::GfxEffectsScale) == 0u ? 1u : 2u; }
+-- 
+2.54.0
+

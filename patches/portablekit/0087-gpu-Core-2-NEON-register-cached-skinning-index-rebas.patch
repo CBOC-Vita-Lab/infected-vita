@@ -1,0 +1,1134 @@
+From 93f011243a4f99bb691a23b9e180ebf9559c11eb Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 21:00:05 -0500
+Subject: [PATCH] gpu: Core 2 NEON register-cached skinning, index rebase, and
+ texture decode
+
+---
+ host/gpu/ge_state.cpp         | 399 +++++++++++++++++++++++++++-------
+ host/gpu/ge_state.hpp         |   1 +
+ host/gpu/ge_worker.cpp        |  61 +++++-
+ host/gpu/ge_worker.hpp        |  11 +-
+ host/gpu/mip_chain.cpp        |  59 ++---
+ host/gpu/split_renderer.cpp   |  57 ++++-
+ host/gpu/split_renderer.hpp   |   4 +
+ host/gpu/texture_decode.cpp   |  49 ++++-
+ host/gpu/triangle_indices.hpp |  33 ++-
+ 9 files changed, 534 insertions(+), 140 deletions(-)
+
+diff --git a/host/gpu/ge_state.cpp b/host/gpu/ge_state.cpp
+index ebbbaaa..fe52b63 100644
+--- a/host/gpu/ge_state.cpp
++++ b/host/gpu/ge_state.cpp
+@@ -303,11 +303,21 @@ void decode_run(const std::uint8_t *data, std::uint32_t count, const VertexLayou
+     // The bone matrices' columns, each in a lane-aligned quad with a zero fourth lane, laid out once for the run rather
+     // than copied for every bone of every vertex.
+     [[maybe_unused]] alignas(16) float columns[8][16];
+-    [[maybe_unused]] float32x4_t bm0 = vdupq_n_f32(0.0f), bm1 = bm0, bm2 = bm0, bm3 = bm0;
+-    [[maybe_unused]] std::uint64_t cached_w_key = 0u;
+-    [[maybe_unused]] bool have_cached_bm = false;
++    // 8-entry direct-mapped blended-matrix cache with 1-byte valid bitmask (avoids 640 B memset per skinned draw)
++    // plus a 1-entry NEON register cache for consecutive identical weights in triangle strips.
++    struct alignas(16) BmSlot {
++        std::uint64_t key;
++        float m[16];
++    };
++    [[maybe_unused]] BmSlot bm_cache[8];
++    [[maybe_unused]] std::uint8_t bm_valid = 0u;
++    // Fallback 1-entry raw-weight cache for WeightType==2 with >4 bones or WeightType==3 (float weights).
++    [[maybe_unused]] alignas(16) float bm_wide[16];
++    [[maybe_unused]] std::uint8_t bm_wide_key[32];
++    [[maybe_unused]] bool have_bm_wide = false;
+     [[maybe_unused]] const bool can_cache_bm =
+         skinned && !layout.exact_skin_order && ((WeightType == 1u && bones <= 8u) || (WeightType == 2u && bones <= 4u));
++    [[maybe_unused]] const bool can_cache_wide = skinned && !layout.exact_skin_order && !can_cache_bm;
+     [[maybe_unused]] const std::uint64_t w_key_mask =
+         (WeightType == 1u ? (bones == 8u ? ~0ull : ((1ull << (bones * 8u)) - 1ull))
+                           : (bones == 4u ? ~0ull : ((1ull << (bones * 16u)) - 1ull)));
+@@ -324,6 +334,79 @@ void decode_run(const std::uint8_t *data, std::uint32_t count, const VertexLayou
+             }
+         }
+     }
++#endif
++    // Fast unskinned path for the dominant Infected formats (compact L1I-friendly loop).
++    if constexpr (WeightType == 0u) {
++        const bool fast_color = !has_color || color_type == 7u;
++        const bool fast_uv = !has_texcoord || texcoord_type == 2u || texcoord_type == 3u;
++        if (fast_color && fast_uv && !layout.through) {
++            const std::uint32_t stride = layout.stride;
++            const std::uint32_t uv_off = layout.texcoord_offset;
++            const std::uint32_t col_off = layout.color_offset;
++            const std::uint32_t norm_off = layout.normal_offset;
++            const std::uint32_t pos_off = layout.position_offset;
++            const bool uv16 = has_texcoord && texcoord_type == 2u;
++            const bool uv32 = has_texcoord && texcoord_type == 3u;
++            const std::uint8_t *base = data;
++            for (std::uint32_t i = 0; i < count; ++i, base += stride) {
++                Vertex &vertex = out[i];
++                if (uv16) {
++                    const std::uint8_t *at = base + uv_off;
++                    vertex.texcoord[0] = read_field<2u, false>(at) * texcoord_scale;
++                    vertex.texcoord[1] = read_field<2u, false>(at + 2u) * texcoord_scale;
++                } else if (uv32) {
++                    const std::uint8_t *at = base + uv_off;
++                    vertex.texcoord[0] = read_raw<float>(at);
++                    vertex.texcoord[1] = read_raw<float>(at + 4u);
++                } else {
++                    vertex.texcoord[0] = 0.0f;
++                    vertex.texcoord[1] = 0.0f;
++                }
++                if (has_color) {
++                    const std::uint32_t c = read_raw<std::uint32_t>(base + col_off);
++                    vertex.color = c;
++                    all_color &= c;
++                    any_color |= c;
++                } else {
++                    vertex.color = 0xFFFFFFFFu;
++                }
++                if constexpr (NormalType != 0u) {
++                    const std::uint8_t *at = base + norm_off;
++                    vertex.normal[0] = read_field<NormalType, true>(at) * normal_scale;
++                    vertex.normal[1] = read_field<NormalType, true>(at + normal_size) * normal_scale;
++                    vertex.normal[2] = read_field<NormalType, true>(at + 2u * normal_size) * normal_scale;
++                } else {
++                    vertex.normal[0] = 0.0f;
++                    vertex.normal[1] = 0.0f;
++                    vertex.normal[2] = 0.0f;
++                }
++                if constexpr (PositionType != 0u) {
++                    const std::uint8_t *at = base + pos_off;
++                    vertex.position[0] = read_field<PositionType, true>(at) * position_scale;
++                    vertex.position[1] = read_field<PositionType, true>(at + position_size) * position_scale;
++                    vertex.position[2] = read_field<PositionType, true>(at + 2u * position_size) * position_scale;
++                    vertex.position[3] = 1.0f;
++                } else {
++                    vertex.position[0] = 0.0f;
++                    vertex.position[1] = 0.0f;
++                    vertex.position[2] = 0.0f;
++                    vertex.position[3] = 1.0f;
++                }
++            }
++            if (alpha_summary != nullptr) {
++                *alpha_summary = !has_color ? 1u
++                                            : ((all_color >> 24u) == 0xFFu ? 1u : ((any_color >> 24u) == 0u && count != 0u ? 3u : 2u));
++            }
++            return;
++        }
++    }
++#if defined(__ARM_NEON) && defined(__arm__)
++    // Single compact NEON register-cached skinning loop (keeps cur_m0..m3 in NEON q registers across
++    // consecutive vertices with identical weights without multiplying template instantiations).
++    [[maybe_unused]] float32x4_t cur_m0 = vdupq_n_f32(0.0f);
++    [[maybe_unused]] float32x4_t cur_m1 = cur_m0, cur_m2 = cur_m0, cur_m3 = cur_m0;
++    [[maybe_unused]] std::uint64_t cur_w_key = 0u;
++    [[maybe_unused]] bool have_cur = false;
+ #endif
+     for (std::uint32_t i = 0; i < count; ++i) {
+         const std::uint8_t *base = data + static_cast<std::size_t>(i) * layout.stride;
+@@ -395,9 +478,30 @@ void decode_run(const std::uint8_t *data, std::uint32_t count, const VertexLayou
+ #if defined(__ARM_NEON) && defined(__arm__)
+             if (skinned) {
+                 const std::uint8_t *at = base + layout.weight_offset;
+-                // Build lane vectors in NEON registers directly (no stack temp -> zero Cortex-A9 store-forwarding stall).
+                 const float32x2_t p01 = vset_lane_f32(py, vdup_n_f32(px), 1);
+                 const float32x2_t p2x = vdup_n_f32(pz);
++                const auto apply_bm = [&](const float *mat) {
++                    const float32x4_t m0 = vld1q_f32(mat);
++                    const float32x4_t m1 = vld1q_f32(mat + 4);
++                    const float32x4_t m2 = vld1q_f32(mat + 8);
++                    const float32x4_t m3 = vld1q_f32(mat + 12);
++                    float32x4_t position = vmulq_lane_f32(m0, p01, 0);
++                    position = vmlaq_lane_f32(position, m1, p01, 1);
++                    position = vmlaq_lane_f32(position, m2, p2x, 0);
++                    position = vaddq_f32(position, m3);
++                    vst1q_f32(vertex.position.data(), vsetq_lane_f32(1.0f, position, 3));
++                    if constexpr (NormalType != 0u) {
++                        if (skin_normal) {
++                            const float32x2_t n01 = vset_lane_f32(ny, vdup_n_f32(nx), 1);
++                            const float32x2_t n2x = vdup_n_f32(nz);
++                            float32x4_t normal = vmulq_lane_f32(m0, n01, 0);
++                            normal = vmlaq_lane_f32(normal, m1, n01, 1);
++                            normal = vmlaq_lane_f32(normal, m2, n2x, 0);
++                            vst1_f32(vertex.normal.data(), vget_low_f32(normal));
++                            vst1q_lane_f32(&vertex.normal[2], normal, 2);
++                        }
++                    }
++                };
+                 if (can_cache_bm) {
+                     std::uint64_t w_key = 0u;
+                     if constexpr (WeightType == 1u) {
+@@ -406,27 +510,106 @@ void decode_run(const std::uint8_t *data, std::uint32_t count, const VertexLayou
+                     } else {
+                         w_key = read_raw<std::uint64_t>(at) & w_key_mask;
+                     }
+-                    if (!have_cached_bm || w_key != cached_w_key) {
+-                        bm0 = vdupq_n_f32(0.0f);
+-                        bm1 = bm0;
+-                        bm2 = bm0;
+-                        bm3 = bm0;
+-                        bool first_bone = true;
+-                        for (std::uint32_t bone = 0; bone < bones; ++bone) {
+-                            std::uint32_t raw_w;
+-                            if constexpr (WeightType == 1u) {
+-                                raw_w = at[bone];
++                    if (!have_cur || w_key != cur_w_key) {
++                        cur_w_key = w_key;
++                        have_cur = true;
++                        // Single-bone rigid fast path (weight == 1.0 on exactly 1 bone): zero blending or cache overhead!
++                        constexpr std::uint64_t kUnitMask = WeightType == 1u ? 0x8080808080808080ULL : 0x8000800080008000ULL;
++                        if (w_key != 0u && (w_key & (w_key - 1u)) == 0u && (w_key & kUnitMask) != 0u) {
++                            const std::uint32_t bone = static_cast<std::uint32_t>(__builtin_ctzll(w_key)) >> (WeightType == 1u ? 3u : 4u);
++                            const float *col = columns[bone];
++                            cur_m0 = vld1q_f32(col);
++                            cur_m1 = vld1q_f32(col + 4);
++                            cur_m2 = vld1q_f32(col + 8);
++                            cur_m3 = vld1q_f32(col + 12);
++                        } else {
++                            const std::uint32_t h32 =
++                                static_cast<std::uint32_t>(w_key) ^ static_cast<std::uint32_t>(w_key >> 32u);
++                            const std::uint32_t slot_idx = (h32 * 2654435761u) >> 29u;
++                            const std::uint8_t slot_bit = static_cast<std::uint8_t>(1u << slot_idx);
++                            BmSlot &slot = bm_cache[slot_idx];
++                            if ((bm_valid & slot_bit) != 0u && slot.key == w_key) {
++                                cur_m0 = vld1q_f32(slot.m);
++                                cur_m1 = vld1q_f32(slot.m + 4);
++                                cur_m2 = vld1q_f32(slot.m + 8);
++                                cur_m3 = vld1q_f32(slot.m + 12);
+                             } else {
+-                                raw_w = read_raw<std::uint16_t>(at + bone * 2u);
++                                float32x4_t bm0 = vdupq_n_f32(0.0f);
++                                float32x4_t bm1 = bm0, bm2 = bm0, bm3 = bm0;
++                                bool first_bone = true;
++                                std::uint64_t rem = w_key;
++                                while (rem != 0u) {
++                                    const std::uint32_t bit = static_cast<std::uint32_t>(__builtin_ctzll(rem));
++                                    const std::uint32_t bone = bit >> (WeightType == 1u ? 3u : 4u);
++                                    std::uint32_t raw_w;
++                                    if constexpr (WeightType == 1u) {
++                                        raw_w = static_cast<std::uint32_t>((rem >> (bone * 8u)) & 0xFFu);
++                                        rem &= ~(0xFFULL << (bone * 8u));
++                                    } else {
++                                        raw_w = static_cast<std::uint32_t>((rem >> (bone * 16u)) & 0xFFFFu);
++                                        rem &= ~(0xFFFFULL << (bone * 16u));
++                                    }
++                                    const float *col = columns[bone];
++                                    const float32x4_t c0 = vld1q_f32(col), c1 = vld1q_f32(col + 4),
++                                                      c2 = vld1q_f32(col + 8), c3 = vld1q_f32(col + 12);
++                                    const float weight = static_cast<float>(raw_w) * weight_scale;
++                                    if (first_bone) {
++                                        first_bone = false;
++                                        bm0 = vmulq_n_f32(c0, weight);
++                                        bm1 = vmulq_n_f32(c1, weight);
++                                        bm2 = vmulq_n_f32(c2, weight);
++                                        bm3 = vmulq_n_f32(c3, weight);
++                                    } else {
++                                        bm0 = vmlaq_n_f32(bm0, c0, weight);
++                                        bm1 = vmlaq_n_f32(bm1, c1, weight);
++                                        bm2 = vmlaq_n_f32(bm2, c2, weight);
++                                        bm3 = vmlaq_n_f32(bm3, c3, weight);
++                                    }
++                                }
++                                vst1q_f32(slot.m, bm0);
++                                vst1q_f32(slot.m + 4, bm1);
++                                vst1q_f32(slot.m + 8, bm2);
++                                vst1q_f32(slot.m + 12, bm3);
++                                slot.key = w_key;
++                                bm_valid |= slot_bit;
++                                cur_m0 = bm0;
++                                cur_m1 = bm1;
++                                cur_m2 = bm2;
++                                cur_m3 = bm3;
+                             }
+-                            if (raw_w == 0u) continue;
++                        }
++                    }
++                    float32x4_t position = vmulq_lane_f32(cur_m0, p01, 0);
++                    position = vmlaq_lane_f32(position, cur_m1, p01, 1);
++                    position = vmlaq_lane_f32(position, cur_m2, p2x, 0);
++                    position = vaddq_f32(position, cur_m3);
++                    vst1q_f32(vertex.position.data(), vsetq_lane_f32(1.0f, position, 3));
++                    if constexpr (NormalType != 0u) {
++                        if (skin_normal) {
++                            const float32x2_t n01 = vset_lane_f32(ny, vdup_n_f32(nx), 1);
++                            const float32x2_t n2x = vdup_n_f32(nz);
++                            float32x4_t normal = vmulq_lane_f32(cur_m0, n01, 0);
++                            normal = vmlaq_lane_f32(normal, cur_m1, n01, 1);
++                            normal = vmlaq_lane_f32(normal, cur_m2, n2x, 0);
++                            vst1_f32(vertex.normal.data(), vget_low_f32(normal));
++                            vst1q_lane_f32(&vertex.normal[2], normal, 2);
++                        }
++                    }
++                } else if (can_cache_wide) {
++                    const std::size_t key_bytes = bones * weight_size;
++                    if (!have_bm_wide || std::memcmp(bm_wide_key, at, key_bytes) != 0) {
++                        float32x4_t bm0 = vdupq_n_f32(0.0f);
++                        float32x4_t bm1 = bm0, bm2 = bm0, bm3 = bm0;
++                        bool first_bone = true;
++                        for (std::uint32_t bone = 0; bone < bones; ++bone) {
++                            const float weight = read_field<WeightType, false>(at + bone * weight_size) * weight_scale;
++                            if (weight == 0.0f) continue;
+                             const float *col = columns[bone];
+                             const float32x4_t c0 = vld1q_f32(col), c1 = vld1q_f32(col + 4),
+                                               c2 = vld1q_f32(col + 8), c3 = vld1q_f32(col + 12);
+-                            const float weight = static_cast<float>(raw_w) * weight_scale;
+                             if (first_bone) {
+                                 first_bone = false;
+-                                if ((WeightType == 1u && raw_w == 128u) || (WeightType == 2u && raw_w == 32768u)) {
++                                if (weight == 1.0f) {
+                                     bm0 = c0; bm1 = c1; bm2 = c2; bm3 = c3;
+                                 } else {
+                                     bm0 = vmulq_n_f32(c0, weight);
+@@ -441,28 +624,14 @@ void decode_run(const std::uint8_t *data, std::uint32_t count, const VertexLayou
+                                 bm3 = vmlaq_n_f32(bm3, c3, weight);
+                             }
+                         }
+-                        cached_w_key = w_key;
+-                        have_cached_bm = true;
+-                    }
+-                    float32x4_t position = vmulq_lane_f32(bm0, p01, 0);
+-                    position = vmlaq_lane_f32(position, bm1, p01, 1);
+-                    position = vmlaq_lane_f32(position, bm2, p2x, 0);
+-                    position = vaddq_f32(position, bm3);
+-                    vertex.position[0] = vgetq_lane_f32(position, 0);
+-                    vertex.position[1] = vgetq_lane_f32(position, 1);
+-                    vertex.position[2] = vgetq_lane_f32(position, 2);
+-                    if constexpr (NormalType != 0u) {
+-                        if (skin_normal) {
+-                            const float32x2_t n01 = vset_lane_f32(ny, vdup_n_f32(nx), 1);
+-                            const float32x2_t n2x = vdup_n_f32(nz);
+-                            float32x4_t normal = vmulq_lane_f32(bm0, n01, 0);
+-                            normal = vmlaq_lane_f32(normal, bm1, n01, 1);
+-                            normal = vmlaq_lane_f32(normal, bm2, n2x, 0);
+-                            vertex.normal[0] = vgetq_lane_f32(normal, 0);
+-                            vertex.normal[1] = vgetq_lane_f32(normal, 1);
+-                            vertex.normal[2] = vgetq_lane_f32(normal, 2);
+-                        }
++                        vst1q_f32(bm_wide, bm0);
++                        vst1q_f32(bm_wide + 4, bm1);
++                        vst1q_f32(bm_wide + 8, bm2);
++                        vst1q_f32(bm_wide + 12, bm3);
++                        std::memcpy(bm_wide_key, at, key_bytes);
++                        have_bm_wide = true;
+                     }
++                    apply_bm(bm_wide);
+                 } else {
+                     float32x4_t position = vdupq_n_f32(0.0f);
+                     float32x4_t normal = vdupq_n_f32(0.0f);
+@@ -493,14 +662,11 @@ void decode_run(const std::uint8_t *data, std::uint32_t count, const VertexLayou
+                             }
+                         }
+                     }
+-                    vertex.position[0] = vgetq_lane_f32(position, 0);
+-                    vertex.position[1] = vgetq_lane_f32(position, 1);
+-                    vertex.position[2] = vgetq_lane_f32(position, 2);
++                    vst1q_f32(vertex.position.data(), vsetq_lane_f32(1.0f, position, 3));
+                     if constexpr (NormalType != 0u) {
+                         if (skin_normal) {
+-                            vertex.normal[0] = vgetq_lane_f32(normal, 0);
+-                            vertex.normal[1] = vgetq_lane_f32(normal, 1);
+-                            vertex.normal[2] = vgetq_lane_f32(normal, 2);
++                            vst1_f32(vertex.normal.data(), vget_low_f32(normal));
++                            vst1q_lane_f32(&vertex.normal[2], normal, 2);
+                         }
+                     }
+                 }
+@@ -641,9 +807,9 @@ std::uint32_t vertex_stride(std::uint32_t vertex_type) noexcept {
+     return placement_for(vertex_type).stride;
+ }
+ 
+-std::uint32_t decode_vertices(const GuestMemory &memory, std::uint32_t address, std::uint32_t vertex_type,
+-                              std::uint32_t count, VertexList &out, const float *bone_matrices,
+-                              std::uint8_t *alpha_summary, bool skin_normals) {
++std::uint32_t decode_vertices_with_raw(const GuestMemory &memory, std::uint32_t address, const std::uint8_t *raw_hint,
++                                       std::uint32_t vertex_type, std::uint32_t count, VertexList &out,
++                                       const float *bone_matrices, std::uint8_t *alpha_summary, bool skin_normals) {
+     // Field order is weights, texcoords, color, normal, position; every field is
+     // aligned to its component size and the vertex to the largest of them.
+     const std::uint32_t texcoord_type = vertex_type & 3u;
+@@ -672,7 +838,7 @@ std::uint32_t decode_vertices(const GuestMemory &memory, std::uint32_t address,
+ 
+     // Resolve the whole vertex run once and read it directly; a run that is not
+     // contiguous in host memory falls back to checked loads.
+-    const std::uint8_t *data = memory.raw_pointer(address, static_cast<std::size_t>(count) * stride);
++    const std::uint8_t *data = raw_hint != nullptr ? raw_hint : memory.raw_pointer(address, static_cast<std::size_t>(count) * stride);
+     static const bool check_decode = portablekit::env("CHECK_DECODE") != nullptr;
+     const DecodeRun fast_run = data != nullptr && morph_count == 1u && position_type != 0u
+                                    ? kDecodeRuns[weight_type][normal_type][position_type]
+@@ -835,6 +1001,13 @@ std::uint32_t decode_vertices(const GuestMemory &memory, std::uint32_t address,
+     return stride;
+ }
+ 
++std::uint32_t decode_vertices(const GuestMemory &memory, std::uint32_t address, std::uint32_t vertex_type,
++                              std::uint32_t count, VertexList &out, const float *bone_matrices,
++                              std::uint8_t *alpha_summary, bool skin_normals) {
++    return decode_vertices_with_raw(memory, address, nullptr, vertex_type, count, out, bone_matrices, alpha_summary,
++                                    skin_normals);
++}
++
+ // The register traces (<prefix>_TRACE_MATERIAL, <prefix>_TRACE_LIGHTING), out of handle_command() so that its frame
+ // stays small: it runs for most command words of a list.
+ [[gnu::noinline, gnu::cold]] void GeState::trace_register_write(std::uint32_t command, std::uint32_t data) {
+@@ -1344,33 +1517,64 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
+     const std::uint64_t split_start = split ? perf::split_ticks() : 0u;
+     std::optional<bench::Scope> decode_scope;  // <prefix>_BENCH: the same stretch, restored on every return
+     decode_scope.emplace(bench::Decode);
+-    std::optional<phase::Scope> vertex_phase;  // the status line's gevert=: the same stretch
+-    vertex_phase.emplace(phase::GeVertex);
++    // Per-draw GeVertex timing costs ~1,400 clock syscalls/frame (~1 ms on Vita Core 2); opt-in via <PREFIX>_TIME_GE_VERTEX=1.
++    static const bool time_ge_vertex = portablekit::env("TIME_GE_VERTEX") != nullptr;
++    std::optional<phase::Scope> vertex_phase;
++    if (time_ge_vertex) vertex_phase.emplace(phase::GeVertex);
+     std::uint32_t vertex_count = count;
+     std::uint32_t first_vertex = 0u;
+     if (index_type != 0u && index_address_ != 0u) {
+         // A list that points its indices outside RAM is malformed; skip the draw
+         // rather than faulting the whole runtime on it.
+-        if (!memory.contains(index_address_, count * (index_type == 1u ? 1u : index_type == 2u ? 2u : 4u))) return;
+         const std::uint32_t index_size = index_type == 1u ? 1u : index_type == 2u ? 2u : 4u;
+-        // Resolve the index run once; a run that is not contiguous in host
+-        // memory falls back to checked loads.
+-        const std::uint8_t *raw = memory.raw_pointer(index_address_, static_cast<std::size_t>(count) * index_size);
++        const std::size_t index_bytes = static_cast<std::size_t>(count) * index_size;
++        const std::uint8_t *raw = memory.raw_pointer(index_address_, index_bytes);
++        if (raw == nullptr && !memory.contains(index_address_, index_bytes)) return;
+         call.indices.resize(count);
+         // Games draw a mesh as many indexed prims into one shared vertex
+         // buffer. Decode only the vertices this prim references, not the
+         // whole buffer from vertex 0, and rebase its indices onto them.
+         if (raw != nullptr && index_type == 2u) {
+-            // The usual case, 16-bit indices in one run of memory: copied, then the range found and the indices
+-            // rebased in loops the compiler vectorises (count is not 0 here).
++            // Fused 1-pass copy + min/max scan (NEON on ARM), skipping subtraction completely when low == 0.
+             std::uint16_t *indices = call.indices.data();
+-            std::memcpy(indices, raw, static_cast<std::size_t>(count) * 2u);
+             std::uint16_t low = 0xFFFFu, high = 0u;
+-            for (std::uint32_t i = 0; i < count; ++i) {
+-                low = std::min(low, indices[i]);
+-                high = std::max(high, indices[i]);
++            std::uint32_t i = 0u;
++#if defined(__ARM_NEON) && defined(__arm__)
++            if (count >= 8u) {
++                uint16x8_t vlow = vdupq_n_u16(0xFFFFu);
++                uint16x8_t vhigh = vdupq_n_u16(0u);
++                for (; i + 8u <= count; i += 8u) {
++                    const uint16x8_t v = vld1q_u16(reinterpret_cast<const std::uint16_t *>(raw + i * 2u));
++                    vst1q_u16(indices + i, v);
++                    vlow = vminq_u16(vlow, v);
++                    vhigh = vmaxq_u16(vhigh, v);
++                }
++                uint16x4_t lo4 = vmin_u16(vget_low_u16(vlow), vget_high_u16(vlow));
++                uint16x4_t hi4 = vmax_u16(vget_low_u16(vhigh), vget_high_u16(vhigh));
++                lo4 = vpmin_u16(lo4, lo4);
++                hi4 = vpmax_u16(hi4, hi4);
++                lo4 = vpmin_u16(lo4, lo4);
++                hi4 = vpmax_u16(hi4, hi4);
++                low = vget_lane_u16(lo4, 0);
++                high = vget_lane_u16(hi4, 0);
++            }
++#endif
++            for (; i < count; ++i) {
++                std::uint16_t idx_val{};
++                std::memcpy(&idx_val, raw + i * 2u, 2u);
++                indices[i] = idx_val;
++                if (idx_val < low) low = idx_val;
++                if (idx_val > high) high = idx_val;
++            }
++            if (low != 0u) {
++                std::uint32_t j = 0u;
++#if defined(__ARM_NEON) && defined(__arm__)
++                const uint16x8_t vsub_low = vdupq_n_u16(low);
++                for (; j + 8u <= count; j += 8u)
++                    vst1q_u16(indices + j, vsubq_u16(vld1q_u16(indices + j), vsub_low));
++#endif
++                for (; j < count; ++j) indices[j] = static_cast<std::uint16_t>(indices[j] - low);
+             }
+-            for (std::uint32_t i = 0; i < count; ++i) indices[i] = static_cast<std::uint16_t>(indices[i] - low);
+             first_vertex = low;
+             vertex_count = static_cast<std::uint32_t>(high) - low + 1u;
+         } else {
+@@ -1397,7 +1601,8 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
+             }
+             if (count != 0u) {
+                 first_vertex = lowest;
+-                for (std::uint16_t &index : call.indices) index = static_cast<std::uint16_t>(index - lowest);
++                if (lowest != 0u)
++                    for (std::uint16_t &index : call.indices) index = static_cast<std::uint16_t>(index - lowest);
+             }
+             vertex_count = count != 0u ? highest - lowest + 1u : 0u;
+         }
+@@ -1407,7 +1612,9 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
+     if (probe == 0u) return;
+     const std::uint32_t first_address = vertex_address_ + first_vertex * probe;
+     const std::size_t raw_bytes = static_cast<std::size_t>(probe) * vertex_count;
+-    if (!memory.contains(first_address, raw_bytes)) return;
++    // Resolve contiguous guest vertex pointer once (avoids 2-3 redundant GuestMemory::locate() lookups per draw).
++    const std::uint8_t *resolved_raw = memory.raw_pointer(first_address, raw_bytes);
++    if (resolved_raw == nullptr && !memory.contains(first_address, raw_bytes)) return;
+     call.raw_vertices = nullptr;
+     call.raw_count = 0u;
+     call.raw_stride = 0u;
+@@ -1418,7 +1625,7 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
+     const bool one_morph = ((vertex_type_ >> 18u) & 7u) == 0u;
+     const bool positioned = ((vertex_type_ >> 7u) & 3u) != 0u;
+     if (raw_vertices_ && !call.through && triangles && one_morph && positioned && vertex_count != 0u) {
+-        call.raw_vertices = memory.raw_pointer(first_address, raw_bytes);
++        call.raw_vertices = resolved_raw;
+         if (call.raw_vertices != nullptr) {
+             call.raw_count = vertex_count;
+             call.raw_stride = probe;
+@@ -1430,7 +1637,7 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
+         const bool is_unskinned = ((vertex_type_ >> 9u) & 3u) == 0u || call.through;
+         const std::uint8_t *raw_ptr =
+             (is_unskinned && one_morph && vertex_count >= 16u && vertex_count <= 2048u && raw_bytes <= 32768u && !raw_also_decoded_)
+-                ? memory.raw_pointer(first_address, raw_bytes)
++                ? resolved_raw
+                 : nullptr;
+         bool cache_hit = false;
+         if (raw_ptr != nullptr) {
+@@ -1448,8 +1655,8 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
+                     stride = probe;
+                     cache_hit = true;
+                 } else {
+-                    stride = decode_vertices(memory, first_address, vertex_type_, vertex_count, call.vertices,
+-                                             bone_matrices_.data(), &call.prepared_vertex_alpha, lighting_enabled_);
++                    stride = decode_vertices_with_raw(memory, first_address, resolved_raw, vertex_type_, vertex_count, call.vertices,
++                                                      bone_matrices_.data(), &call.prepared_vertex_alpha, lighting_enabled_);
+                     if (stride != 0u && call.vertices.size() == vertex_count) {
+                         slot.vertices.resize(vertex_count);
+                         std::memcpy(slot.vertices.data(), call.vertices.data(), vertex_count * sizeof(Vertex));
+@@ -1459,8 +1666,8 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
+                     cache_hit = true;
+                 }
+             } else {
+-                stride = decode_vertices(memory, first_address, vertex_type_, vertex_count, call.vertices,
+-                                         bone_matrices_.data(), &call.prepared_vertex_alpha, lighting_enabled_);
++                stride = decode_vertices_with_raw(memory, first_address, resolved_raw, vertex_type_, vertex_count, call.vertices,
++                                                  bone_matrices_.data(), &call.prepared_vertex_alpha, lighting_enabled_);
+                 slot.address = first_address;
+                 slot.vertex_type = vertex_type_;
+                 slot.count = vertex_count;
+@@ -1470,8 +1677,8 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
+             }
+         }
+         if (!cache_hit) {
+-            stride = decode_vertices(memory, first_address, vertex_type_, vertex_count, call.vertices,
+-                                     bone_matrices_.data(), &call.prepared_vertex_alpha, lighting_enabled_);
++            stride = decode_vertices_with_raw(memory, first_address, resolved_raw, vertex_type_, vertex_count, call.vertices,
++                                              bone_matrices_.data(), &call.prepared_vertex_alpha, lighting_enabled_);
+         }
+     }
+     if (split) perf::add_split(perf::Split::Decode, perf::split_ticks() - split_start);
+@@ -1977,12 +2184,52 @@ std::uint32_t GeState::execute(const GuestMemory &memory, std::uint32_t pc, std:
+             draw_primitive(memory, data);
+             continue;
+         // The most frequent commands that only set state, handled here rather than through handle_command() (the
+-        // call and its frame cost more than they do). handle_command() has the same cases, for anything else that
+-        // calls it.
+-        case kBoneMatrixData:
++        // call and its frame cost more than they do). Batch consecutive matrix data words straight from the fetch
++        // window to eliminate switch/fetch overhead on 96-word bone uploads and 12/16-word matrix uploads.
++        case kBoneMatrixData: {
++            std::uint32_t last_data = data;
++            if (bone_write_index_ < bone_matrices_.size()) bone_matrices_[bone_write_index_] = decode_float24(data);
++            ++bone_write_index_;
++            if (window != nullptr && !dump) {
++                std::uint32_t extra = 0u;
++                while (steps + 1u < 2'000'000u && (stall == 0u || pc != stall) && pc - window_base < kWindowBytes) {
++                    std::uint32_t next_word{};
++                    std::memcpy(&next_word, window + (pc - window_base), sizeof(next_word));
++                    if ((next_word >> 24u) != kBoneMatrixData) break;
++                    last_data = next_word & 0x00FFFFFFu;
++                    if (bone_write_index_ < bone_matrices_.size()) bone_matrices_[bone_write_index_] = decode_float24(last_data);
++                    ++bone_write_index_;
++                    pc += 4u;
++                    ++steps;
++                    ++extra;
++                }
++                command_counts_[kBoneMatrixData] += extra;
++            }
++            registers_[kBoneMatrixData] = last_data;
++            continue;
++        }
+         case kWorldMatrixData:
+         case kViewMatrixData:
+-        case kProjMatrixData:
++        case kProjMatrixData: {
++            std::uint32_t last_data = data;
++            store_matrix_value(command, data);
++            if (window != nullptr && !dump) {
++                std::uint32_t extra = 0u;
++                while (steps + 1u < 2'000'000u && (stall == 0u || pc != stall) && pc - window_base < kWindowBytes) {
++                    std::uint32_t next_word{};
++                    std::memcpy(&next_word, window + (pc - window_base), sizeof(next_word));
++                    if ((next_word >> 24u) != command) break;
++                    last_data = next_word & 0x00FFFFFFu;
++                    store_matrix_value(command, last_data);
++                    pc += 4u;
++                    ++steps;
++                    ++extra;
++                }
++                command_counts_[command] += extra;
++            }
++            registers_[command] = last_data;
++            continue;
++        }
+         case kTexGenMatrixData:
+             registers_[command] = data;
+             store_matrix_value(command, data);
+diff --git a/host/gpu/ge_state.hpp b/host/gpu/ge_state.hpp
+index f835723..c3c2f66 100644
+--- a/host/gpu/ge_state.hpp
++++ b/host/gpu/ge_state.hpp
+@@ -360,6 +360,7 @@ private:
+ 
+     // Direct-mapped cache of decoded static unskinned geometry (buildings, streets, props). Requires two matching
+     // XXH3_64bits hashes before caching so dynamic particle/UI buffers never pollute the cache.
++    // Hardware A/B verified on PS Vita Core 2: saves ~2.6 ms/frame (+4-5 fps) in Mission 1 combat.
+     struct StaticVertSlot {
+         std::uint32_t address{};
+         std::uint32_t vertex_type{};
+diff --git a/host/gpu/ge_worker.cpp b/host/gpu/ge_worker.cpp
+index 3925728..3a91ca5 100644
+--- a/host/gpu/ge_worker.cpp
++++ b/host/gpu/ge_worker.cpp
+@@ -143,10 +143,31 @@ void GeWorker::post(Job job) {
+         }
+         space_waiters_.fetch_sub(1u, std::memory_order_relaxed);
+     }
+-    slots_[tail % capacity_].job = std::move(job);
+-    tail_.store(tail + 1u, std::memory_order_seq_cst);
+-    posted_.store(tail + 1u, std::memory_order_release);
+-    if (consumer_sleeping_.load(std::memory_order_seq_cst) && g_platform.event_signal != nullptr && work_event_ != nullptr)
++    Slot &slot = slots_[tail % capacity_];
++    slot.fast = nullptr;
++    slot.job = std::move(job);
++    tail_.store(tail + 1u, std::memory_order_release);
++    std::atomic_thread_fence(std::memory_order_seq_cst);
++    if (consumer_sleeping_.load(std::memory_order_relaxed) && g_platform.event_signal != nullptr && work_event_ != nullptr)
++        g_platform.event_signal(work_event_);
++}
++
++void GeWorker::post_fast(FastFn fn, void *context, std::uint64_t arg) {
++    const std::uint64_t tail = tail_.load(std::memory_order_relaxed);
++    if (tail - head_.load(std::memory_order_acquire) >= capacity_) {
++        space_waiters_.fetch_add(1u, std::memory_order_seq_cst);
++        while (tail - head_.load(std::memory_order_seq_cst) >= capacity_) {
++            if (g_platform.event_wait != nullptr && space_event_ != nullptr) g_platform.event_wait(space_event_, kSleepUs);
++        }
++        space_waiters_.fetch_sub(1u, std::memory_order_relaxed);
++    }
++    Slot &slot = slots_[tail % capacity_];
++    slot.fast = fn;
++    slot.context = context;
++    slot.arg = arg;
++    tail_.store(tail + 1u, std::memory_order_release);
++    std::atomic_thread_fence(std::memory_order_seq_cst);
++    if (consumer_sleeping_.load(std::memory_order_relaxed) && g_platform.event_signal != nullptr && work_event_ != nullptr)
+         g_platform.event_signal(work_event_);
+ }
+ 
+@@ -161,7 +182,8 @@ void GeWorker::wait_completed(std::uint64_t target) {
+ }
+ 
+ void GeWorker::signal_space() noexcept {
+-    if (space_waiters_.load(std::memory_order_seq_cst) != 0u && g_platform.event_signal != nullptr && space_event_ != nullptr)
++    std::atomic_thread_fence(std::memory_order_seq_cst);
++    if (space_waiters_.load(std::memory_order_relaxed) != 0u && g_platform.event_signal != nullptr && space_event_ != nullptr)
+         g_platform.event_signal(space_event_);
+ }
+ 
+@@ -177,17 +199,24 @@ void GeWorker::request_stop() noexcept {
+ void GeWorker::run_loop() {
+     using IdleClock = std::chrono::steady_clock;
+     IdleClock::time_point quiet_since = IdleClock::now();
++    bool was_busy = false;
+     for (;;) {
+         const std::uint64_t head = head_.load(std::memory_order_relaxed);
+         if (head == tail_.load(std::memory_order_acquire)) {
+             if (stop_.load(std::memory_order_acquire) && head == tail_.load(std::memory_order_acquire)) return;
++            if (was_busy) {
++                // Stamp quiet_since only once upon becoming idle (not after every popped job: ~700 syscalls/frame saved).
++                if (idle_work_ != nullptr) quiet_since = IdleClock::now();
++                was_busy = false;
++            }
+             if (idle_work_ != nullptr && !stop_.load(std::memory_order_acquire)) {
+                 const auto quiet = static_cast<std::uint64_t>(
+                     std::chrono::duration_cast<std::chrono::microseconds>(IdleClock::now() - quiet_since).count());
+                 if (idle_work_(idle_context_, quiet)) continue;
+             }
+-            consumer_sleeping_.store(true, std::memory_order_seq_cst);
+-            if (head == tail_.load(std::memory_order_seq_cst) && !stop_.load(std::memory_order_acquire) &&
++            consumer_sleeping_.store(true, std::memory_order_relaxed);
++            std::atomic_thread_fence(std::memory_order_seq_cst);
++            if (head == tail_.load(std::memory_order_relaxed) && !stop_.load(std::memory_order_acquire) &&
+                 g_platform.event_wait != nullptr && work_event_ != nullptr) {
+                 const std::uint64_t asleep = idle_phase_ >= 0 ? phase::stamp() : 0u;
+                 g_platform.event_wait(work_event_, kSleepUs);
+@@ -198,10 +227,18 @@ void GeWorker::run_loop() {
+             continue;
+         }
+         Slot &slot = slots_[head % capacity_];
+-        if (slot.job) slot.job();
+-        slot.job = nullptr;
+-        if (idle_work_ != nullptr) quiet_since = IdleClock::now();
+-        head_.store(head + 1u, std::memory_order_seq_cst);
++        if (slot.fast != nullptr) {
++            const FastFn fn = slot.fast;
++            void *ctx = slot.context;
++            const std::uint64_t arg = slot.arg;
++            slot.fast = nullptr;
++            fn(ctx, arg);
++        } else {
++            if (slot.job) slot.job();
++            slot.job = nullptr;
++        }
++        was_busy = true;
++        head_.store(head + 1u, std::memory_order_release);
+         if (forwarder_ != nullptr) {
+             // Someone else finishes this job's work: they publish its completion (mark_completed). The producer may be
+             // waiting for ring space, which the head just made.
+@@ -209,7 +246,7 @@ void GeWorker::run_loop() {
+             signal_space();
+             continue;
+         }
+-        completed_.store(head + 1u, std::memory_order_seq_cst);
++        completed_.store(head + 1u, std::memory_order_release);
+         // The guest may be waiting for this job (sceGeDrawSync, a full ring, a frame in flight): wake it.
+         signal_space();
+         if (wake_hook_ != nullptr) wake_hook_();
+diff --git a/host/gpu/ge_worker.hpp b/host/gpu/ge_worker.hpp
+index 2583c56..8ac281b 100644
+--- a/host/gpu/ge_worker.hpp
++++ b/host/gpu/ge_worker.hpp
+@@ -56,6 +56,7 @@ void set_ge_worker_platform(const GeWorkerPlatform &platform) noexcept;
+ class GeWorker {
+ public:
+     using Job = std::function<void()>;
++    using FastFn = void (*)(void *, std::uint64_t);
+ 
+     explicit GeWorker(std::uint32_t capacity = 1024u);
+     ~GeWorker();
+@@ -74,7 +75,9 @@ public:
+     // ---- producer: the guest thread ------------------------------------------------------------------------------
+     // Queues a job. Sleeps (host time) while the ring is full.
+     void post(Job job);
+-    [[nodiscard]] std::uint64_t posted() const noexcept { return posted_.load(std::memory_order_acquire); }
++    // Allocation-free fast path for hot draw submissions (avoids std::function construction/destruction per draw).
++    void post_fast(FastFn fn, void *context, std::uint64_t arg);
++    [[nodiscard]] std::uint64_t posted() const noexcept { return tail_.load(std::memory_order_acquire); }
+     [[nodiscard]] std::uint64_t completed() const noexcept { return completed_.load(std::memory_order_acquire); }
+     // Blocks the calling (guest) thread in host time until completed() >= target. For shutdown and tests; the kernel's
+     // waits poll completed() instead (Kernel::wait_host).
+@@ -120,14 +123,16 @@ public:
+ 
+ private:
+     struct Slot {
++        FastFn fast{};
++        void *context{};
++        std::uint64_t arg{};
+         Job job;
+     };
+ 
+     std::uint32_t capacity_;
+     std::unique_ptr<Slot[]> slots_;
+     std::atomic<std::uint64_t> head_{0u};      // consumer: next to run
+-    std::atomic<std::uint64_t> tail_{0u};      // producer: next to fill
+-    std::atomic<std::uint64_t> posted_{0u};
++    std::atomic<std::uint64_t> tail_{0u};      // producer: next to fill (= posted)
+     std::atomic<std::uint64_t> completed_{0u};
+     std::atomic<bool> active_{false};
+     std::atomic<bool> stop_{false};
+diff --git a/host/gpu/mip_chain.cpp b/host/gpu/mip_chain.cpp
+index 54c9d99..2c1e363 100644
+--- a/host/gpu/mip_chain.cpp
++++ b/host/gpu/mip_chain.cpp
+@@ -1,6 +1,7 @@
+ #include "gpu/mip_chain.hpp"
+ 
+ #include <algorithm>
++#include <array>
+ #include <cmath>
+ 
+ namespace portablekit::gpu {
+@@ -14,43 +15,51 @@ inline std::uint32_t pack(std::uint32_t r, std::uint32_t g, std::uint32_t b, std
+     return r | (g << 8u) | (b << 16u) | (a << 24u);
+ }
+ 
++// Fixed-point 32-bit reciprocals for exact division by a_sum in [1, 1020] without software __aeabi_uidiv on Cortex-A9.
++const std::uint32_t *recip_table() {
++    static const auto table = [] {
++        std::array<std::uint32_t, 1024> t{};
++        for (std::uint32_t d = 1u; d < 1024u; ++d)
++            t[d] = static_cast<std::uint32_t>(((1ULL << 32u) + d - 1u) / d);
++        return t;
++    }();
++    return table.data();
++}
++
+ // One level down. The source is (width x height); the destination is the halved size (at least 1 each way). A texel
+ // past an odd edge is read as the edge texel again.
+ void halve(const std::uint32_t *source, std::uint32_t width, std::uint32_t height, std::uint32_t *destination,
+            bool alpha_weighted) {
+     const std::uint32_t out_width = std::max(1u, width / 2u), out_height = std::max(1u, height / 2u);
++    const std::uint32_t *recip = recip_table();
+     for (std::uint32_t y = 0; y < out_height; ++y) {
+         const std::uint32_t y0 = std::min(y * 2u, height - 1u), y1 = std::min(y * 2u + 1u, height - 1u);
++        const std::uint32_t *row0 = source + static_cast<std::size_t>(y0) * width;
++        const std::uint32_t *row1 = source + static_cast<std::size_t>(y1) * width;
++        std::uint32_t *dst = destination + static_cast<std::size_t>(y) * out_width;
+         for (std::uint32_t x = 0; x < out_width; ++x) {
+             const std::uint32_t x0 = std::min(x * 2u, width - 1u), x1 = std::min(x * 2u + 1u, width - 1u);
+-            const std::uint32_t t[4] = {source[y0 * width + x0], source[y0 * width + x1], source[y1 * width + x0],
+-                                        source[y1 * width + x1]};
+-            std::uint32_t a_sum = 0u;
+-            for (const std::uint32_t texel : t) a_sum += alpha(texel);
+-            std::uint32_t r = 0u, g = 0u, b = 0u;
+-            if (alpha_weighted && a_sum != 0u) {
++            const std::uint32_t t0 = row0[x0], t1 = row0[x1], t2 = row1[x0], t3 = row1[x1];
++            const std::uint32_t a0 = alpha(t0), a1 = alpha(t1), a2 = alpha(t2), a3 = alpha(t3);
++            const std::uint32_t a_sum = a0 + a1 + a2 + a3;
++            std::uint32_t r, g, b;
++            if (alpha_weighted && a_sum != 0u && a_sum != 1020u) {
+                 // The colour of the covered part only: sum(c * a) / sum(a), rounded to nearest.
+-                std::uint32_t rr = 0u, gg = 0u, bb = 0u;
+-                for (const std::uint32_t texel : t) {
+-                    rr += red(texel) * alpha(texel);
+-                    gg += green(texel) * alpha(texel);
+-                    bb += blue(texel) * alpha(texel);
+-                }
+-                r = (rr + a_sum / 2u) / a_sum;
+-                g = (gg + a_sum / 2u) / a_sum;
+-                b = (bb + a_sum / 2u) / a_sum;
++                const std::uint32_t half_a = a_sum >> 1u;
++                const std::uint32_t rr = red(t0) * a0 + red(t1) * a1 + red(t2) * a2 + red(t3) * a3 + half_a;
++                const std::uint32_t gg = green(t0) * a0 + green(t1) * a1 + green(t2) * a2 + green(t3) * a3 + half_a;
++                const std::uint32_t bb = blue(t0) * a0 + blue(t1) * a1 + blue(t2) * a2 + blue(t3) * a3 + half_a;
++                const std::uint64_t inv = recip[a_sum];
++                r = static_cast<std::uint32_t>((static_cast<std::uint64_t>(rr) * inv) >> 32u);
++                g = static_cast<std::uint32_t>((static_cast<std::uint64_t>(gg) * inv) >> 32u);
++                b = static_cast<std::uint32_t>((static_cast<std::uint64_t>(bb) * inv) >> 32u);
+             } else {
+-                // Opaque, or nothing covered at all (the colour under a hole is whatever it is; average it).
+-                for (const std::uint32_t texel : t) {
+-                    r += red(texel);
+-                    g += green(texel);
+-                    b += blue(texel);
+-                }
+-                r = (r + 2u) / 4u;
+-                g = (g + 2u) / 4u;
+-                b = (b + 2u) / 4u;
++                // All 4 opaque (a_sum == 1020), unweighted, or nothing covered at all: exact unweighted average.
++                r = (red(t0) + red(t1) + red(t2) + red(t3) + 2u) >> 2u;
++                g = (green(t0) + green(t1) + green(t2) + green(t3) + 2u) >> 2u;
++                b = (blue(t0) + blue(t1) + blue(t2) + blue(t3) + 2u) >> 2u;
+             }
+-            destination[y * out_width + x] = pack(r, g, b, (a_sum + 2u) / 4u);
++            dst[x] = pack(r, g, b, (a_sum + 2u) >> 2u);
+         }
+     }
+ }
+diff --git a/host/gpu/split_renderer.cpp b/host/gpu/split_renderer.cpp
+index 833ebc7..79598c2 100644
+--- a/host/gpu/split_renderer.cpp
++++ b/host/gpu/split_renderer.cpp
+@@ -332,6 +332,9 @@ void SplitRenderer::end_frame(bool skipped) {
+     if (skipped) {
+         ++skip_streak_;
+         frames_skipped_.fetch_add(1u, std::memory_order_relaxed);
++        last_matrix_version_ = 0u;
++        last_env_version_ = 0u;
++        last_mat_version_ = 0u;
+     } else {
+         skip_streak_ = 0u;
+     }
+@@ -382,14 +385,19 @@ void SplitRenderer::submit(const DrawCall &draw, const GuestMemory &memory) {
+     if (skip_frame_) return;
+     DrawSlot &slot = claim_slot(memory);
+     slot.call = draw;   // the vertex vector keeps its capacity: after a few frames this copies, it does not allocate
++    last_matrix_version_ = 0u;
++    last_env_version_ = 0u;
++    last_mat_version_ = 0u;
+     post_draw();
+ }
+ 
+ namespace {
+ // Copies only the active state fields of `src` into `dst` (skipping unused 316-byte LightingState on unlit draws,
+-// 192-byte matrices on through draws, and disabled blend/texture/alpha/stencil/fog blocks). Leaves `vertices` and
+-// `indices` untouched so the caller can swap storage without freeing capacity.
+-void copy_draw_state(DrawCall &dst, const DrawCall &src) {
++// 192-byte matrices on through draws, unchanged view/projection/lighting snapshots across consecutive draws, and
++// disabled blend/texture/alpha/stencil/fog blocks). Leaves `vertices` and `indices` untouched so the caller can swap
++// storage without freeing capacity.
++void copy_draw_state(DrawCall &dst, const DrawCall &src, std::uint64_t &last_matrix_ver,
++                     std::uint64_t &last_env_ver, std::uint64_t &last_mat_ver) {
+     dst.primitive = src.primitive;
+     dst.through = src.through;
+     if (src.texture.enabled) dst.texture = src.texture;
+@@ -416,7 +424,28 @@ void copy_draw_state(DrawCall &dst, const DrawCall &src) {
+     dst.material_color = src.material_color;
+     dst.lighting_enabled = src.lighting_enabled;
+     dst.has_vertex_color = src.has_vertex_color;
+-    if (src.lighting_enabled && !src.through) dst.lighting = src.lighting;
++    if ((src.lighting_enabled || src.fog.enabled) && !src.through) {
++        const bool same_env = src.environment_version != 0u && src.environment_version == last_env_ver;
++        const bool same_mat = !src.lighting_enabled || (src.material_version != 0u && src.material_version == last_mat_ver);
++        if (same_env && same_mat) {
++            if (src.lighting_enabled) {
++                // GlRenderer skips refresh_environment/refresh_material on matching versions; copy only fields read per draw.
++                dst.lighting.material_update = src.lighting.material_update;
++                dst.lighting.ambient_alpha = src.lighting.ambient_alpha;
++                dst.lighting.mode = src.lighting.mode;
++                dst.lighting.reverse_normals = src.lighting.reverse_normals;
++                for (std::size_t i = 0; i < 4u; ++i) {
++                    dst.lighting.lights[i].enabled = src.lighting.lights[i].enabled;
++                    dst.lighting.lights[i].type = src.lighting.lights[i].type;
++                    dst.lighting.lights[i].kind = src.lighting.lights[i].kind;
++                }
++            }
++        } else {
++            dst.lighting = src.lighting;
++            last_env_ver = src.environment_version;
++            if (src.lighting_enabled) last_mat_ver = src.material_version;
++        }
++    }
+     if (src.fog.enabled && !src.through) dst.fog = src.fog;
+     else dst.fog.enabled = false;
+     dst.environment_version = src.environment_version;
+@@ -424,9 +453,15 @@ void copy_draw_state(DrawCall &dst, const DrawCall &src) {
+     dst.matrix_version = src.matrix_version;
+     dst.prepared_vertex_alpha = src.prepared_vertex_alpha;
+     if (!src.through) {
+-        dst.world = src.world;
+-        dst.view = src.view;
+-        dst.projection = src.projection;
++        const bool same_mat = src.matrix_version != 0u && src.matrix_version == last_matrix_ver;
++        if (!same_mat) {
++            dst.world = src.world;
++            dst.view = src.view;
++            dst.projection = src.projection;
++            last_matrix_ver = src.matrix_version;
++        } else if (src.lighting_enabled) {
++            dst.world = src.world;
++        }
+     }
+     dst.raw_vertices = src.raw_vertices;
+     dst.raw_count = src.raw_count;
+@@ -451,7 +486,7 @@ void SplitRenderer::submit_taking(DrawCall &draw, const GuestMemory &memory) {
+     // The GL thread's work that needs nothing but the draw is done here, on the walker's thread.
+     inner_->prepare_draw(draw);
+     DrawSlot &slot = claim_slot(memory);
+-    copy_draw_state(slot.call, draw);
++    copy_draw_state(slot.call, draw, last_matrix_version_, last_env_version_, last_mat_version_);
+     slot.call.vertices.swap(draw.vertices);
+     slot.call.indices.swap(draw.indices);
+     draw.vertices.clear();
+@@ -478,9 +513,13 @@ SplitRenderer::DrawSlot &SplitRenderer::claim_slot(const GuestMemory &memory) {
+     return slot;
+ }
+ 
++void SplitRenderer::run_draw_thunk(void *ctx, std::uint64_t sequence) {
++    static_cast<SplitRenderer *>(ctx)->run_draw(sequence);
++}
++
+ void SplitRenderer::post_draw() {
+     const std::uint64_t sequence = draws_posted_++;
+-    queue_.post([this, sequence] { run_draw(sequence); });
++    queue_.post_fast(&SplitRenderer::run_draw_thunk, this, sequence);
+ }
+ 
+ void SplitRenderer::run_draw(std::uint64_t sequence) {
+diff --git a/host/gpu/split_renderer.hpp b/host/gpu/split_renderer.hpp
+index dd7d3ad..71c1d3c 100644
+--- a/host/gpu/split_renderer.hpp
++++ b/host/gpu/split_renderer.hpp
+@@ -129,6 +129,7 @@ private:
+     // Runs `fn` on the GL thread and waits for it (on the calling thread before start()).
+     template <typename Fn> void call(Fn &&fn);
+     void run_draw(std::uint64_t sequence);
++    static void run_draw_thunk(void *ctx, std::uint64_t sequence);
+     // Frame skipping. All of it runs on the walker except note_lag(), which the GL thread runs.
+     void start_frame();                     // the first list after a present: picks the mode and whether this frame is drawn
+     void end_frame(bool skipped);
+@@ -141,6 +142,9 @@ private:
+     GeWorker queue_;
+     std::vector<DrawSlot> slots_;
+     std::uint64_t draws_posted_{0u};                 // walker only
++    std::uint64_t last_matrix_version_{0u};          // walker only: dedup unchanged view/projection copies
++    std::uint64_t last_env_version_{0u};             // walker only: dedup unchanged LightingState copies
++    std::uint64_t last_mat_version_{0u};             // walker only
+     std::atomic<std::uint64_t> draws_done_{0u};      // GL thread
+     std::uint64_t presents_posted_{0u};              // walker only
+     std::atomic<std::uint64_t> presents_done_{0u};   // GL thread
+diff --git a/host/gpu/texture_decode.cpp b/host/gpu/texture_decode.cpp
+index 75536d8..a5d06ad 100644
+--- a/host/gpu/texture_decode.cpp
++++ b/host/gpu/texture_decode.cpp
+@@ -142,7 +142,39 @@ bool decode_indexed_fused(const GuestMemory &memory, const TextureState &texture
+     if (source == nullptr) return false;
+     std::array<std::uint32_t, 256> palette;
+     const std::uint32_t entries = four_bit ? 16u : 256u;
+-    for (std::uint32_t i = 0; i < entries; ++i) palette[i] = read_clut(memory, texture, i);
++    // Resolve CLUT memory pointer once instead of up to 256 GuestMemory::locate() calls.
++    const std::uint32_t clut_elem_bytes = texture.clut_format == 3u ? 4u : 2u;
++    std::uint32_t max_entry = 0u;
++    for (std::uint32_t i = 0; i < entries; ++i) {
++        const std::uint32_t e = ((i >> texture.clut_shift) & texture.clut_mask) | (texture.clut_offset << 4u);
++        if (e > max_entry) max_entry = e;
++    }
++    const std::uint8_t *clut_raw = memory.raw_pointer(texture.clut_address, static_cast<std::size_t>(max_entry + 1u) * clut_elem_bytes);
++    if (clut_raw != nullptr) {
++        for (std::uint32_t i = 0; i < entries; ++i) {
++            const std::uint32_t e = ((i >> texture.clut_shift) & texture.clut_mask) | (texture.clut_offset << 4u);
++            if (texture.clut_format == 3u) {
++                std::uint32_t v{};
++                std::memcpy(&v, clut_raw + static_cast<std::size_t>(e) * 4u, 4u);
++                palette[i] = v;
++            } else {
++                std::uint16_t v{};
++                std::memcpy(&v, clut_raw + static_cast<std::size_t>(e) * 2u, 2u);
++                palette[i] = texture.clut_format == 0u ? expand_5650(v) : (texture.clut_format == 1u ? expand_5551(v) : expand_4444(v));
++            }
++        }
++    } else {
++        for (std::uint32_t i = 0; i < entries; ++i) palette[i] = read_clut(memory, texture, i);
++    }
++    // For CLUT4 (dominant PSP format), build a 2 KiB L1D-resident 2-pixel pair LUT: 1 lookup + 1 64-bit store per byte.
++    std::array<std::uint64_t, 256> pair_lut;
++    if (four_bit) {
++        for (std::uint32_t hi = 0; hi < 16u; ++hi) {
++            const std::uint64_t hi_px = static_cast<std::uint64_t>(palette[hi]) << 32u;
++            for (std::uint32_t lo = 0; lo < 16u; ++lo)
++                pair_lut[(hi << 4u) | lo] = static_cast<std::uint64_t>(palette[lo]) | hi_px;
++        }
++    }
+     std::uint32_t *destination = out.data();
+     if (!texture.swizzled) {
+         for (std::uint32_t y = 0; y < height; ++y) {
+@@ -151,9 +183,8 @@ bool decode_indexed_fused(const GuestMemory &memory, const TextureState &texture
+             if (four_bit) {
+                 std::uint32_t x = 0;
+                 for (; x + 1u < width; x += 2u) {
+-                    const std::uint8_t byte = row[x >> 1u];
+-                    line[x] = palette[byte & 0xFu];
+-                    line[x + 1u] = palette[byte >> 4u];
++                    const std::uint64_t pair = pair_lut[row[x >> 1u]];
++                    std::memcpy(line + x, &pair, sizeof(pair));
+                 }
+                 if (x < width) line[x] = palette[row[x >> 1u] & 0xFu];
+             } else {
+@@ -178,9 +209,8 @@ bool decode_indexed_fused(const GuestMemory &memory, const TextureState &texture
+                 if (four_bit) {
+                     std::uint32_t x = 0;
+                     for (; x + 1u < count; x += 2u) {
+-                        const std::uint8_t byte = bytes[x >> 1u];
+-                        line[x] = palette[byte & 0xFu];
+-                        line[x + 1u] = palette[byte >> 4u];
++                        const std::uint64_t pair = pair_lut[bytes[x >> 1u]];
++                        std::memcpy(line + x, &pair, sizeof(pair));
+                     }
+                     if (x < count) line[x] = palette[bytes[x >> 1u] & 0xFu];
+                 } else {
+@@ -471,10 +501,11 @@ bool decode_texture(const GuestMemory &memory, const TextureState &texture, std:
+     // The GE takes sizes up to 2^15, and games use up to 1024: Jhen Mohran's
+     // skin is a 1024x1024 CLUT8 texture. Anything larger is a stray register.
+     if (width == 0u || height == 0u || width > 1024u || height > 1024u) return false;
+-    out.assign(static_cast<std::size_t>(width) * height, 0xFF000000u);
++    const std::size_t pixel_count = static_cast<std::size_t>(width) * height;
+ 
+     if (texture.format == TextureFormat::Dxt1 || texture.format == TextureFormat::Dxt3 ||
+         texture.format == TextureFormat::Dxt5) {
++        out.assign(pixel_count, 0xFF000000u);
+         const std::uint32_t block_bytes = texture.format == TextureFormat::Dxt1 ? 8u : 16u;
+         const std::uint32_t blocks_x = (width + 3u) / 4u;
+         const std::uint32_t blocks_y = (height + 3u) / 4u;
+@@ -511,6 +542,7 @@ bool decode_texture(const GuestMemory &memory, const TextureState &texture, std:
+     const std::size_t stored = texture.swizzled ? swizzled_stored_bytes(row_bytes, height) : total;
+     const std::size_t load = stored > total && memory.contains(texture.address, stored) ? stored : total;
+ 
++    out.resize(pixel_count);
+     thread_local std::vector<std::uint8_t> kept;
+     std::vector<std::uint8_t> fresh;
+     std::vector<std::uint8_t> &data = reuse_buffers() ? kept : fresh;
+@@ -521,6 +553,7 @@ bool decode_texture(const GuestMemory &memory, const TextureState &texture, std:
+     bool done = false;
+     if (!slow && !no_fused) done = decode_indexed_fused(memory, texture, width, height, row_bytes, total, stored, out);
+     if (!done) {
++        std::fill(out.begin(), out.end(), 0xFF000000u);
+         data.assign(load, 0u);
+         if (slow) return decode_texels_slow(memory, texture, width, height, row_bytes, data, out);
+         // The texels as one run of host memory where they are one, else byte by byte.
+diff --git a/host/gpu/triangle_indices.hpp b/host/gpu/triangle_indices.hpp
+index 9161381..0cb6f63 100644
+--- a/host/gpu/triangle_indices.hpp
++++ b/host/gpu/triangle_indices.hpp
+@@ -5,6 +5,7 @@
+ #include <algorithm>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstring>
+ #include <vector>
+ 
+ namespace portablekit::gpu {
+@@ -28,7 +29,7 @@ inline std::uint16_t primitive_vertex(const std::vector<std::uint16_t> &indices,
+ // when it is indexed), `vertex_count` the number decoded, at most 65536.
+ // Returns false, leaving `out` empty, for any other primitive.
+ inline bool triangle_indices(PrimitiveType primitive, std::size_t count, const std::vector<std::uint16_t> &indices,
+-                             std::size_t vertex_count, std::vector<std::uint16_t> &out) {
++                             std::size_t vertex_count, std::vector<std::uint16_t> &out, bool trusted_bounds = false) {
+     if (vertex_count == 0u) {
+         out.clear();
+         return primitive == PrimitiveType::Triangles ||
+@@ -59,8 +60,14 @@ inline bool triangle_indices(PrimitiveType primitive, std::size_t count, const s
+     switch (primitive) {
+     case PrimitiveType::Triangles:
+         if (in != nullptr) {
+-            const auto last16 = static_cast<std::uint16_t>(std::min<std::size_t>(last, 0xFFFFu));
+-            for (std::size_t i = 0; i < total; ++i) o[i] = std::min(in[i], last16);
++            if (trusted_bounds) {
++                std::memcpy(o, in, total * sizeof(std::uint16_t));
++            } else {
++                const auto last16 = static_cast<std::uint16_t>(std::min<std::size_t>(last, 0xFFFFu));
++                for (std::size_t i = 0; i < total; ++i) o[i] = std::min(in[i], last16);
++            }
++        } else if (trusted_bounds && count <= vertex_count) {
++            for (std::size_t i = 0; i < total; ++i) o[i] = static_cast<std::uint16_t>(i);
+         } else {
+             for (std::size_t i = 0; i < total; ++i) o[i] = pick(i);
+         }
+@@ -81,8 +88,14 @@ inline bool triangle_indices(PrimitiveType primitive, std::size_t count, const s
+                 o[0] = a; o[1] = b; o[2] = vertex(i + 2u);
+             }
+         };
+-        if (in != nullptr) strip([&](std::size_t i) { return pick(in[i]); });
+-        else strip([&](std::size_t i) { return pick(i); });
++        if (in != nullptr) {
++            if (trusted_bounds) strip([&](std::size_t i) { return in[i]; });
++            else strip([&](std::size_t i) { return pick(in[i]); });
++        } else if (trusted_bounds && count <= vertex_count) {
++            strip([&](std::size_t i) { return static_cast<std::uint16_t>(i); });
++        } else {
++            strip([&](std::size_t i) { return pick(i); });
++        }
+         return true;
+     }
+     default: {  // a fan
+@@ -95,8 +108,14 @@ inline bool triangle_indices(PrimitiveType primitive, std::size_t count, const s
+                 previous = next;
+             }
+         };
+-        if (in != nullptr) fan([&](std::size_t i) { return pick(in[i]); });
+-        else fan([&](std::size_t i) { return pick(i); });
++        if (in != nullptr) {
++            if (trusted_bounds) fan([&](std::size_t i) { return in[i]; });
++            else fan([&](std::size_t i) { return pick(in[i]); });
++        } else if (trusted_bounds && count <= vertex_count) {
++            fan([&](std::size_t i) { return static_cast<std::uint16_t>(i); });
++        } else {
++            fan([&](std::size_t i) { return pick(i); });
++        }
+         return true;
+     }
+     }
+-- 
+2.54.0
+

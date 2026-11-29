@@ -1,0 +1,1008 @@
+From 6ef6640549a699c57ca6c266dafb2c8416078016 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 21:00:05 -0500
+Subject: [PATCH] core0: kernel O(1) caches, HLE fast paths, and audio DSP
+ optimizations
+
+---
+ host/audio/atrac_decoder.cpp    |  39 +++++++++-
+ host/audio/audio_sink.cpp       |  90 ++++++++++++++++-------
+ host/audio/sas_core.cpp         | 124 ++++++++++++++++++++++++++------
+ host/hle/hle_atrac.cpp          |  54 ++++++++++----
+ host/hle/hle_media.cpp          |  60 ++++++++++------
+ host/hle/hle_threadman.cpp      |   2 +
+ host/kernel/kernel.cpp          |  90 ++++++++++++++++++-----
+ host/kernel/kernel.hpp          |  12 ++++
+ host/kernel/kernel_platform.cpp |   8 ++-
+ host/kernel/kernel_platform.hpp |   2 +
+ include/psprecomp/exec.hpp      |   1 +
+ src/exec.cpp                    |  22 ++++--
+ src/runtime.cpp                 |   8 ++-
+ 13 files changed, 403 insertions(+), 109 deletions(-)
+
+diff --git a/host/audio/atrac_decoder.cpp b/host/audio/atrac_decoder.cpp
+index 1580998..47996e5 100644
+--- a/host/audio/atrac_decoder.cpp
++++ b/host/audio/atrac_decoder.cpp
+@@ -6,6 +6,11 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <cstring>
++#include <vector>
++
++#if defined(__ARM_NEON)
++#include <arm_neon.h>
++#endif
+ 
+ #if defined(PORTABLEKIT_HAS_FFMPEG)
+ extern "C" {
+@@ -25,6 +30,7 @@ struct AtracDecoder::Impl {
+     AVCodecContext *context{};
+     AVPacket *packet{};
+     AVFrame *frame{};
++    std::vector<std::uint8_t> packet_buf;
+ 
+     ~Impl() { close(); }
+ 
+@@ -93,9 +99,13 @@ std::size_t AtracDecoder::decode(std::span<const std::uint8_t> frame, std::int16
+     Impl &impl = *impl_;
+     if (impl.context == nullptr || frame.empty()) return 0u;
+     const portablekit::phase::Scope timer(offthread ? portablekit::phase::DecodeBg : portablekit::phase::Decode);
++    const std::size_t padded = frame.size() + AV_INPUT_BUFFER_PADDING_SIZE;
++    if (impl.packet_buf.size() < padded) impl.packet_buf.resize(padded, 0u);
++    std::memcpy(impl.packet_buf.data(), frame.data(), frame.size());
++    std::memset(impl.packet_buf.data() + frame.size(), 0, AV_INPUT_BUFFER_PADDING_SIZE);
+     av_packet_unref(impl.packet);
+-    if (av_new_packet(impl.packet, static_cast<int>(frame.size())) < 0) return 0u;
+-    std::memcpy(impl.packet->data, frame.data(), frame.size());
++    impl.packet->data = impl.packet_buf.data();
++    impl.packet->size = static_cast<int>(frame.size());
+     if (avcodec_send_packet(impl.context, impl.packet) < 0) return 0u;
+     if (avcodec_receive_frame(impl.context, impl.frame) < 0) return 0u;
+ 
+@@ -108,7 +118,30 @@ std::size_t AtracDecoder::decode(std::span<const std::uint8_t> frame, std::int16
+         return 0u;
+     }
+     const unsigned channels = static_cast<unsigned>(impl.frame->ch_layout.nb_channels);
+-    for (std::size_t i = 0; i < samples; ++i) {
++    std::size_t i = 0u;
++#if defined(__ARM_NEON)
++    if (planar) {
++        const float *ch0 = reinterpret_cast<const float *>(impl.frame->extended_data[0]);
++        const float *ch1 = channels > 1u ? reinterpret_cast<const float *>(impl.frame->extended_data[1]) : ch0;
++        const float32x4_t scale = vdupq_n_f32(32768.0f);
++        const float32x4_t zero = vdupq_n_f32(0.0f);
++        const float32x4_t half_pos = vdupq_n_f32(0.5f);
++        const float32x4_t half_neg = vdupq_n_f32(-0.5f);
++        const float32x4_t min_v = vdupq_n_f32(-32768.0f);
++        const float32x4_t max_v = vdupq_n_f32(32767.0f);
++        for (; i + 4u <= samples; i += 4u) {
++            float32x4_t l = vmulq_f32(vld1q_f32(ch0 + i), scale);
++            float32x4_t r = vmulq_f32(vld1q_f32(ch1 + i), scale);
++            l = vmaxq_f32(min_v, vminq_f32(max_v, vaddq_f32(l, vbslq_f32(vcltq_f32(l, zero), half_neg, half_pos))));
++            r = vmaxq_f32(min_v, vminq_f32(max_v, vaddq_f32(r, vbslq_f32(vcltq_f32(r, zero), half_neg, half_pos))));
++            int16x4x2_t pair;
++            pair.val[0] = vqmovn_s32(vcvtq_s32_f32(l));
++            pair.val[1] = vqmovn_s32(vcvtq_s32_f32(r));
++            vst2_s16(out + i * 2u, pair);
++        }
++    }
++#endif
++    for (; i < samples; ++i) {
+         float left{};
+         float right{};
+         if (planar) {
+diff --git a/host/audio/audio_sink.cpp b/host/audio/audio_sink.cpp
+index 7b32a24..f2fe97c 100644
+--- a/host/audio/audio_sink.cpp
++++ b/host/audio/audio_sink.cpp
+@@ -17,6 +17,10 @@
+ #include <string>
+ #include <vector>
+ 
++#if defined(__ARM_NEON)
++#include <arm_neon.h>
++#endif
++
+ #if defined(PORTABLEKIT_HAS_SDL_AUDIO)
+ #include <SDL3/SDL.h>
+ #endif
+@@ -156,21 +160,27 @@ struct AudioSink::Impl {
+     void retire(std::size_t count, std::int16_t *out, bool played) {
+         const std::uint64_t available = write_end > read_position ? write_end - read_position : 0u;
+         const std::uint64_t silent = count > available ? count - available : 0u;
+-        for (std::size_t frame = 0; frame < count; ++frame) {
+-            const std::size_t slot = static_cast<std::size_t>((read_position + frame) % kRingFrames) * kChannels;
+-            const std::int16_t left = ring[slot];
+-            const std::int16_t right = ring[slot + 1u];
+-            ring[slot] = 0;
+-            ring[slot + 1u] = 0;
+-            if (out != nullptr) {
+-                out[frame * kChannels] = left;
+-                out[frame * kChannels + 1u] = right;
++        const std::size_t start = static_cast<std::size_t>(read_position % kRingFrames);
++        const std::size_t first = std::min(count, kRingFrames - start);
++        const std::size_t second = count - first;
++        const auto retire_chunk = [&](std::size_t ring_frame, std::size_t out_frame, std::size_t n) {
++            if (n == 0u) return;
++            std::int16_t *src = ring.data() + ring_frame * kChannels;
++            if (trace) {
++                for (std::size_t i = 0; i < n; ++i) {
++                    const std::int16_t left = src[i * kChannels];
++                    const std::int16_t right = src[i * kChannels + 1u];
++                    const std::int32_t magnitude = std::max(std::abs(static_cast<std::int32_t>(left)),
++                                                            std::abs(static_cast<std::int32_t>(right)));
++                    window_peak = std::max(window_peak, magnitude);
++                    window_energy += static_cast<double>(left) * left + static_cast<double>(right) * right;
++                }
+             }
+-            const std::int32_t magnitude = std::max(std::abs(static_cast<std::int32_t>(left)),
+-                                                    std::abs(static_cast<std::int32_t>(right)));
+-            window_peak = std::max(window_peak, magnitude);
+-            window_energy += static_cast<double>(left) * left + static_cast<double>(right) * right;
+-        }
++            if (out != nullptr) std::memcpy(out + out_frame * kChannels, src, n * kChannels * sizeof(std::int16_t));
++            std::memset(src, 0, n * kChannels * sizeof(std::int16_t));
++        };
++        retire_chunk(start, 0u, first);
++        retire_chunk(0u, first, second);
+         read_position += count;
+         window_frames += count;
+         window_silent += silent;
+@@ -332,8 +342,11 @@ void AudioSink::initialize() {
+ 
+ void AudioSink::shutdown() {
+     Impl &impl = *impl_;
+-    if (impl.closed) return;
+-    impl.closed = true;
++    {
++        std::lock_guard<std::mutex> guard(impl.lock);
++        if (impl.closed) return;
++        impl.closed = true;
++    }
+     if (impl.output_open) {
+         impl.output_open = false;
+         if (g_output.close != nullptr) g_output.close();
+@@ -497,7 +510,7 @@ void AudioSink::mix(std::uint64_t &cursor, const std::int16_t *frames, std::size
+             impl.window_dropped += excess;
+             impl.total_dropped += excess;
+             if (excess >= count) {
+-                cursor = impl.read_position + kRingFrames - count;
++                cursor = impl.read_position + kRingFrames;
+                 return;
+             }
+             // Keep the tail that fits inside the ring and snap this producer back within bounds.
+@@ -512,13 +525,42 @@ void AudioSink::mix(std::uint64_t &cursor, const std::int16_t *frames, std::size
+ 
+     const std::int32_t left_gain = static_cast<std::int32_t>(std::min<std::uint32_t>(left_volume, 0x8000u));
+     const std::int32_t right_gain = static_cast<std::int32_t>(std::min<std::uint32_t>(right_volume, 0x8000u));
+-    for (std::size_t frame = 0; frame < count; ++frame) {
+-        const std::size_t slot = static_cast<std::size_t>((cursor + frame) % kRingFrames) * kChannels;
+-        const std::int32_t left = (static_cast<std::int32_t>(frames[frame * kChannels]) * left_gain) >> 15;
+-        const std::int32_t right = (static_cast<std::int32_t>(frames[frame * kChannels + 1u]) * right_gain) >> 15;
+-        impl.ring[slot] = saturate(impl.ring[slot] + left);
+-        impl.ring[slot + 1u] = saturate(impl.ring[slot + 1u] + right);
+-    }
++    const std::size_t start = static_cast<std::size_t>(cursor % kRingFrames);
++    const std::size_t first = std::min(count, kRingFrames - start);
++    const std::size_t second = count - first;
++    const auto mix_chunk = [&](std::size_t ring_frame, const std::int16_t *src, std::size_t n) {
++        if (n == 0u) return;
++        std::int16_t *dst = impl.ring.data() + ring_frame * kChannels;
++        std::size_t i = 0u;
++#if defined(__ARM_NEON)
++        if (left_gain == 0x8000 && right_gain == 0x8000) {
++            for (; i + 4u <= n; i += 4u) {
++                const int16x8_t d = vld1q_s16(dst + i * 2u);
++                const int16x8_t s = vld1q_s16(src + i * 2u);
++                vst1q_s16(dst + i * 2u, vqaddq_s16(d, s));
++            }
++        } else if (left_gain < 0x8000 && right_gain < 0x8000) {
++            const int16_t gains[4] = {static_cast<std::int16_t>(left_gain), static_cast<std::int16_t>(right_gain),
++                                      static_cast<std::int16_t>(left_gain), static_cast<std::int16_t>(right_gain)};
++            const int16x4_t vg = vld1_s16(gains);
++            for (; i + 4u <= n; i += 4u) {
++                const int16x8_t s = vld1q_s16(src + i * 2u);
++                const int16x4_t lo = vshrn_n_s32(vmull_s16(vget_low_s16(s), vg), 15);
++                const int16x4_t hi = vshrn_n_s32(vmull_s16(vget_high_s16(s), vg), 15);
++                const int16x8_t d = vld1q_s16(dst + i * 2u);
++                vst1q_s16(dst + i * 2u, vqaddq_s16(d, vcombine_s16(lo, hi)));
++            }
++        }
++#endif
++        for (; i < n; ++i) {
++            const std::int32_t left = (static_cast<std::int32_t>(src[i * kChannels]) * left_gain) >> 15;
++            const std::int32_t right = (static_cast<std::int32_t>(src[i * kChannels + 1u]) * right_gain) >> 15;
++            dst[i * kChannels] = saturate(dst[i * kChannels] + left);
++            dst[i * kChannels + 1u] = saturate(dst[i * kChannels + 1u] + right);
++        }
++    };
++    mix_chunk(start, frames, first);
++    mix_chunk(0u, frames + first * kChannels, second);
+     cursor += count;
+     impl.write_end = std::max(impl.write_end, cursor);
+ 
+diff --git a/host/audio/sas_core.cpp b/host/audio/sas_core.cpp
+index b5cafdc..42123bb 100644
+--- a/host/audio/sas_core.cpp
++++ b/host/audio/sas_core.cpp
+@@ -608,36 +608,112 @@ void SasCore::render(const psprecomp::GuestMemory &memory, std::int16_t *output,
+             std::uint32_t phase = voice.phase;
+             std::int32_t dec_idx = voice.index;
+             std::size_t rendered = 0u;
+-            for (std::size_t frame = 0; frame < frames; ++frame) {
+-                ++rendered;
+-                const std::int32_t span = static_cast<std::int32_t>(curr) - static_cast<std::int32_t>(prev);
+-                const std::int32_t sample = static_cast<std::int32_t>(prev) + ((span * static_cast<std::int32_t>(phase)) >> 12);
+-                const std::int32_t scaled = (sample * env) >> 15;
+-                const std::size_t slot = frame * 2u;
+-                mix_ptr[slot] += (scaled * lg) >> 12;
+-                mix_ptr[slot + 1u] += (scaled * rg) >> 12;
+-
+-                phase += pitch;
+-                while (phase >= kPitchUnity) {
+-                    phase -= kPitchUnity;
+-                    prev = curr;
++            const bool silent_mix = (env == 0 || (lg == 0 && rg == 0));
++            if (pitch == kPitchUnity && phase == 0u) {
++                // Unity-pitch VAG fast path: no fractional phase interpolation, mix directly in block runs.
++                while (rendered < frames) {
+                     if (dec_idx >= 28) {
+                         voice.index = dec_idx;
+                         decode_block(memory, voice);
+                         if (voice.source_ended) {
+                             curr = 0;
+                             dec_idx = voice.index;
+-                            continue;
++                            voice.playing = false;
++                            voice.stage = EnvelopeStage::Off;
++                            voice.envelope = 0;
++                            break;
+                         }
+                         dec_idx = voice.index;
+                     }
+-                    curr = voice.decoded[static_cast<std::size_t>(dec_idx++)];
++                    const std::size_t avail = static_cast<std::size_t>(28 - dec_idx);
++                    const std::size_t run = std::min(frames - rendered, avail);
++                    const std::int16_t *src = voice.decoded.data() + dec_idx;
++                    if (!silent_mix) {
++                        // First sample of this frame is `prev`, then `curr`, then `src[0..run-3]` (matching loop order).
++                        auto mix_one = [&](std::size_t f, std::int16_t s) {
++                            const std::int32_t scaled = (env == 0x8000) ? static_cast<std::int32_t>(s)
++                                                                       : ((static_cast<std::int32_t>(s) * env) >> 15);
++                            mix_ptr[f * 2u] += (scaled * lg) >> 12;
++                            mix_ptr[f * 2u + 1u] += (scaled * rg) >> 12;
++                        };
++                        mix_one(rendered, prev);
++                        if (run >= 2u) mix_one(rendered + 1u, curr);
++                        std::size_t k = 2u;
++#if defined(__ARM_NEON)
++                        if (run >= 6u && env <= 0x7FFF) {
++                            const int16_t s_env = static_cast<std::int16_t>(env);
++                            const int16_t s_lg = static_cast<std::int16_t>(lg);
++                            const int16_t s_rg = static_cast<std::int16_t>(rg);
++                            for (; k + 4u <= run; k += 4u) {
++                                const int16x4_t sv = vld1_s16(src + (k - 2u));
++                                const int16x4_t scaled = vshrn_n_s32(vmull_n_s16(sv, s_env), 15);
++                                const int32x4_t dl = vshrq_n_s32(vmull_n_s16(scaled, s_lg), 12);
++                                const int32x4_t dr = vshrq_n_s32(vmull_n_s16(scaled, s_rg), 12);
++                                int32x4x2_t cur = vld2q_s32(mix_ptr + (rendered + k) * 2u);
++                                cur.val[0] = vaddq_s32(cur.val[0], dl);
++                                cur.val[1] = vaddq_s32(cur.val[1], dr);
++                                vst2q_s32(mix_ptr + (rendered + k) * 2u, cur);
++                            }
++                        } else if (run >= 6u && env == 0x8000) {
++                            const int16_t s_lg = static_cast<std::int16_t>(lg);
++                            const int16_t s_rg = static_cast<std::int16_t>(rg);
++                            for (; k + 4u <= run; k += 4u) {
++                                const int16x4_t sv = vld1_s16(src + (k - 2u));
++                                const int32x4_t dl = vshrq_n_s32(vmull_n_s16(sv, s_lg), 12);
++                                const int32x4_t dr = vshrq_n_s32(vmull_n_s16(sv, s_rg), 12);
++                                int32x4x2_t cur = vld2q_s32(mix_ptr + (rendered + k) * 2u);
++                                cur.val[0] = vaddq_s32(cur.val[0], dl);
++                                cur.val[1] = vaddq_s32(cur.val[1], dr);
++                                vst2q_s32(mix_ptr + (rendered + k) * 2u, cur);
++                            }
++                        }
++#endif
++                        for (; k < run; ++k) mix_one(rendered + k, src[k - 2u]);
++                    }
++                    if (run == 1u) {
++                        prev = curr;
++                        curr = src[0];
++                    } else {
++                        prev = src[run - 2u];
++                        curr = src[run - 1u];
++                    }
++                    dec_idx += static_cast<std::int32_t>(run);
++                    rendered += run;
+                 }
+-                if (voice.source_ended) {
+-                    voice.playing = false;
+-                    voice.stage = EnvelopeStage::Off;
+-                    voice.envelope = 0;
+-                    break;
++            } else {
++                for (std::size_t frame = 0; frame < frames; ++frame) {
++                    ++rendered;
++                    if (!silent_mix) {
++                        const std::int32_t span = static_cast<std::int32_t>(curr) - static_cast<std::int32_t>(prev);
++                        const std::int32_t sample = static_cast<std::int32_t>(prev) + ((span * static_cast<std::int32_t>(phase)) >> 12);
++                        const std::int32_t scaled = (sample * env) >> 15;
++                        const std::size_t slot = frame * 2u;
++                        mix_ptr[slot] += (scaled * lg) >> 12;
++                        mix_ptr[slot + 1u] += (scaled * rg) >> 12;
++                    }
++
++                    phase += pitch;
++                    while (phase >= kPitchUnity) {
++                        phase -= kPitchUnity;
++                        prev = curr;
++                        if (dec_idx >= 28) {
++                            voice.index = dec_idx;
++                            decode_block(memory, voice);
++                            if (voice.source_ended) {
++                                curr = 0;
++                                dec_idx = voice.index;
++                                continue;
++                            }
++                            dec_idx = voice.index;
++                        }
++                        curr = voice.decoded[static_cast<std::size_t>(dec_idx++)];
++                    }
++                    if (voice.source_ended) {
++                        voice.playing = false;
++                        voice.stage = EnvelopeStage::Off;
++                        voice.envelope = 0;
++                        break;
++                    }
+                 }
+             }
+             voice.previous = prev;
+@@ -711,7 +787,13 @@ void SasCore::render(const psprecomp::GuestMemory &memory, std::int16_t *output,
+ 
+ SasCore &sas_core(std::uint32_t handle) {
+     static std::map<std::uint32_t, SasCore> cores;
+-    return cores[handle];
++    static std::uint32_t cached_handle = 0u;
++    static SasCore *cached_core = nullptr;
++    if (cached_core != nullptr && cached_handle == handle) return *cached_core;
++    SasCore &core = cores[handle];
++    cached_handle = handle;
++    cached_core = &core;
++    return core;
+ }
+ 
+ } // namespace portablekit::audio
+diff --git a/host/hle/hle_atrac.cpp b/host/hle/hle_atrac.cpp
+index 15e5285..9a207fc 100644
+--- a/host/hle/hle_atrac.cpp
++++ b/host/hle/hle_atrac.cpp
+@@ -150,8 +150,26 @@ private:
+         }
+         wake_ = platform_.event_create();
+         done_ = platform_.event_create();
++        if (wake_ == nullptr || done_ == nullptr) {
++            if (platform_.event_destroy != nullptr) {
++                if (wake_ != nullptr) platform_.event_destroy(wake_);
++                if (done_ != nullptr) platform_.event_destroy(done_);
++            }
++            wake_ = nullptr;
++            done_ = nullptr;
++            failed_ = true;
++            return false;
++        }
+         thread_ = platform_.thread_start(&AheadWorker::main, this, "atrac-ahead", platform_.core, 256u * 1024u);
+-        if (thread_ == nullptr) failed_ = true;
++        if (thread_ == nullptr) {
++            if (platform_.event_destroy != nullptr) {
++                platform_.event_destroy(wake_);
++                platform_.event_destroy(done_);
++            }
++            wake_ = nullptr;
++            done_ = nullptr;
++            failed_ = true;
++        }
+         std::cout << "Audio: ATRAC frames are decoded one ahead on their own thread (core " << platform_.core << ")"
+                   << (thread_ == nullptr ? ": the thread did not start, decoding in the caller" : "") << "\n";
+         return thread_ != nullptr;
+@@ -805,11 +823,7 @@ void register_atrac_functions(HleRegistrar &hle) {
+         if (output != 0u) {
+             if (std::uint8_t *destination = memory.raw_pointer(output, static_cast<std::size_t>(count) * 4u)) {
+                 const std::int16_t *source = context->cached.data() + first * 2;
+-                for (std::int32_t i = 0; i < count * 2; ++i) {
+-                    const auto value = static_cast<std::uint16_t>(source[i]);
+-                    destination[i * 2] = static_cast<std::uint8_t>(value);
+-                    destination[i * 2 + 1] = static_cast<std::uint8_t>(value >> 8u);
+-                }
++                std::memcpy(destination, source, static_cast<std::size_t>(count) * 4u);
+             }
+         }
+         const std::int32_t played = context->position;
+@@ -849,7 +863,8 @@ void register_atrac_functions(HleRegistrar &hle) {
+         }
+         const std::int32_t remain = remain_frames(*context);
+         write_s32(rt.memory(), arg(ctx, 1), remain);
+-        finish_traced(ctx, "sceAtracGetRemainFrame", 0u, "remain=" + std::to_string(remain));
++        if (trace_atrac()) finish_traced(ctx, "sceAtracGetRemainFrame", 0u, "remain=" + std::to_string(remain));
++        else kernel().finish(ctx, 0u);
+     });
+ 
+     // sceAtracGetSoundSample(id, outEndSample, outLoopStart, outLoopEnd)
+@@ -930,7 +945,8 @@ void register_atrac_functions(HleRegistrar &hle) {
+             return;
+         }
+         write_s32(rt.memory(), arg(ctx, 1), context->position);
+-        finish_traced(ctx, "sceAtracGetNextDecodePosition", 0u, "position=" + std::to_string(context->position));
++        if (trace_atrac()) finish_traced(ctx, "sceAtracGetNextDecodePosition", 0u, "position=" + std::to_string(context->position));
++        else kernel().finish(ctx, 0u);
+     });
+ 
+     // sceAtracGetStreamDataInfo(id, outWritePointer, outWritableBytes, outReadOffset):
+@@ -949,10 +965,14 @@ void register_atrac_functions(HleRegistrar &hle) {
+         if (arg(ctx, 1) != 0u) memory.store32(arg(ctx, 1), write.address);
+         if (arg(ctx, 2) != 0u) memory.store32(arg(ctx, 2), write.writable);
+         if (arg(ctx, 3) != 0u) memory.store32(arg(ctx, 3), write.file_offset);
+-        std::ostringstream details;
+-        details << "write=" << psprecomp::hex32(write.address) << " bytes=" << write.writable
+-                << " from=" << write.file_offset;
+-        finish_traced(ctx, "sceAtracGetStreamDataInfo", 0u, details.str());
++        if (trace_atrac()) {
++            std::ostringstream details;
++            details << "write=" << psprecomp::hex32(write.address) << " bytes=" << write.writable
++                    << " from=" << write.file_offset;
++            finish_traced(ctx, "sceAtracGetStreamDataInfo", 0u, details.str());
++        } else {
++            kernel().finish(ctx, 0u);
++        }
+     });
+     // sceAtracGetInternalErrorInfo(id, int *error): the decoder's last error;
+     // none is ever kept here. Chinatown Wars, Vice City Stories and God of War
+@@ -1002,8 +1022,11 @@ void register_atrac_functions(HleRegistrar &hle) {
+             return;
+         }
+         store_added(rt.memory(), *context, write.address, added);
+-        finish_traced(ctx, "sceAtracAddStreamData", 0u,
+-                      "written=" + std::to_string(context->written) + " next=" + std::to_string(context->cursor));
++        if (trace_atrac())
++            finish_traced(ctx, "sceAtracAddStreamData", 0u,
++                          "written=" + std::to_string(context->written) + " next=" + std::to_string(context->cursor));
++        else
++            kernel().finish(ctx, 0u);
+     });
+     // sceAtracGetNextSample(id, outSamples): how many samples the next
+     // DecodeData returns.
+@@ -1025,7 +1048,8 @@ void register_atrac_functions(HleRegistrar &hle) {
+                 std::min<std::int64_t>(frame_samples - first, static_cast<std::int64_t>(stop) - context->position + 1));
+         }
+         write_s32(rt.memory(), arg(ctx, 1), count);
+-        finish_traced(ctx, "sceAtracGetNextSample", 0u, "samples=" + std::to_string(count));
++        if (trace_atrac()) finish_traced(ctx, "sceAtracGetNextSample", 0u, "samples=" + std::to_string(count));
++        else kernel().finish(ctx, 0u);
+     });
+ 
+     // sceAtracGetBufferInfoForResetting(id, sample, outBufferInfo): where data
+diff --git a/host/hle/hle_media.cpp b/host/hle/hle_media.cpp
+index e59dfa1..195773d 100644
+--- a/host/hle/hle_media.cpp
++++ b/host/hle/hle_media.cpp
+@@ -231,13 +231,15 @@ void raise_ge_interrupt(InterruptCall call) {
+     if (gpu::SplitRenderer *split = gpu::split_of(media().renderer.get());
+         split != nullptr && split->forwarding() && !split->early_sync()) {
+         split->post([split, call = std::move(call)] {
+-            while (!kernel().post_interrupt_from_host(call.function, call.arguments, call.argument_count))
++            while (!kernel().runtime().stopped() &&
++                   !kernel().post_interrupt_from_host(call.function, call.arguments, call.argument_count))
+                 split->queue().nap_on_ge_thread(500u);   // the kernel has not drained for a while
+         });
+         return;
+     }
+ #endif
+-    while (!kernel().post_interrupt_from_host(call.function, call.arguments, call.argument_count))
++    while (!kernel().runtime().stopped() &&
++           !kernel().post_interrupt_from_host(call.function, call.arguments, call.argument_count))
+         gpu::ge_worker().nap_on_ge_thread(500u);   // the kernel has not drained for a while
+ }
+ 
+@@ -809,10 +811,11 @@ CtrlSample sample_ctrl_unfiltered() {
+             sample.right_y = pad.right_y;
+         }
+     }
++    const std::uint64_t now = kernel().now_us();
+     // A scripted pad (<prefix>_PAD_SCRIPT) is for runs without a window, and adds to a real one.
+-    if (const auto scripted = bringup::scripted_buttons(kernel().now_us())) sample.buttons |= *scripted;
++    if (const auto scripted = bringup::scripted_buttons(now)) sample.buttons |= *scripted;
+     // The script's sticks (LX=, LY=, RX=, RY=) replace a centred stick.
+-    if (const auto axes = bringup::scripted_axes(kernel().now_us())) {
++    if (const auto axes = bringup::scripted_axes(now)) {
+         if ((*axes)[0] != 0x80u || (*axes)[1] != 0x80u) {
+             sample.analog_x = (*axes)[0];
+             sample.analog_y = (*axes)[1];
+@@ -838,9 +841,10 @@ CtrlSample sample_ctrl() {
+ // Writes `count` SceCtrlData entries of the same sample.
+ void write_ctrl_buffer(psprecomp::GuestMemory &memory, std::uint32_t address, std::uint32_t count,
+                        const CtrlSample &sample) {
++    const auto timestamp = static_cast<std::uint32_t>(kernel().now_us());
+     for (std::uint32_t i = 0; i < count; ++i) {
+         const std::uint32_t entry = address + i * 16u;
+-        memory.store32(entry, static_cast<std::uint32_t>(kernel().now_us()));
++        memory.store32(entry, timestamp);
+         memory.store32(entry + 4u, sample.buttons);
+         memory.store8(entry + 8u, sample.analog_x);
+         memory.store8(entry + 9u, sample.analog_y);
+@@ -1309,18 +1313,25 @@ void audio_output(Runtime &rt, AllegrexContext &ctx) {
+     const std::size_t words = frames * (mono ? 1u : 2u);
+ 
+     if (buffer != 0u && frames != 0u) {
+-        static std::vector<std::int16_t> staging;
+-        staging.resize(frames * 2u);
+         if (const std::uint8_t *source = rt.memory().raw_pointer(buffer, words * 2u)) {
+-            if (!mono) {
+-                std::memcpy(staging.data(), source, static_cast<std::size_t>(frames) * 4u);
++            const std::int16_t *pcm = nullptr;
++            static std::vector<std::int16_t> staging;
++            if (!mono && (reinterpret_cast<std::uintptr_t>(source) & 1u) == 0u) {
++                // Zero-copy stereo fast path: read directly from contiguous aligned guest RAM.
++                pcm = reinterpret_cast<const std::int16_t *>(source);
+             } else {
+-                const auto *src16 = reinterpret_cast<const std::int16_t *>(source);
+-                for (std::uint32_t frame = 0; frame < frames; ++frame) {
+-                    const std::int16_t sample = src16[frame];
+-                    staging[frame * 2u] = sample;
+-                    staging[frame * 2u + 1u] = sample;
++                staging.resize(frames * 2u);
++                if (!mono) {
++                    std::memcpy(staging.data(), source, static_cast<std::size_t>(frames) * 4u);
++                } else {
++                    const auto *src16 = reinterpret_cast<const std::int16_t *>(source);
++                    for (std::uint32_t frame = 0; frame < frames; ++frame) {
++                        const std::int16_t sample = src16[frame];
++                        staging[frame * 2u] = sample;
++                        staging[frame * 2u + 1u] = sample;
++                    }
+                 }
++                pcm = staging.data();
+             }
+             // How loud the buffer is after the channel's volume, worked out
+             // as the sink mixes it (0x8000 is full volume): 0 means the sink
+@@ -1331,7 +1342,7 @@ void audio_output(Runtime &rt, AllegrexContext &ctx) {
+             const bool need_exact_peak = load_trace::enabled();
+             int peak = 0;
+             for (std::size_t i = 0; i < frames * 2u; ++i) {
+-                const int mag = std::abs((static_cast<std::int32_t>(staging[i]) * gains[i & 1u]) >> 15);
++                const int mag = std::abs((static_cast<std::int32_t>(pcm[i]) * gains[i & 1u]) >> 15);
+                 if (mag > peak) {
+                     peak = mag;
+                     if (!need_exact_peak) break;
+@@ -1343,7 +1354,7 @@ void audio_output(Runtime &rt, AllegrexContext &ctx) {
+             // channel's cursor stays where it was and catches up with the
+             // device when sound comes back.
+             if (!fast_loading::note_audio(peak))
+-                audio::AudioSink::instance().mix(state.cursor, staging.data(), frames, left, right);
++                audio::AudioSink::instance().mix(state.cursor, pcm, frames, left, right);
+         } else {
+             log_once("audio-buffer", "[audio] output buffer is not a single mapped range; dropping it");
+         }
+@@ -1371,18 +1382,23 @@ void sas_render(Runtime &rt, std::uint32_t core, std::uint32_t output, bool mix,
+     const phase::Scope audio_phase(phase::Audio);
+     audio::SasCore &sas = audio::sas_core(core);
+     const std::size_t frames = sas.grain();
++    std::uint8_t *destination = rt.memory().raw_pointer(output, frames * 4u);
++    if (destination == nullptr) {
++        log_once("sas-output", "[sas] output buffer is not a single mapped range; dropping the grain");
++        return;
++    }
++    if (!mix && (reinterpret_cast<std::uintptr_t>(destination) & 1u) == 0u) {
++        // Zero-copy fast path: render straight into aligned contiguous guest RAM.
++        const bench::Scope scope(bench::SasRender);
++        sas.render(rt.memory(), reinterpret_cast<std::int16_t *>(destination), frames);
++        return;
++    }
+     static std::vector<std::int16_t> staging;
+     staging.resize(frames * 2u);
+     {
+         const bench::Scope scope(bench::SasRender);
+         sas.render(rt.memory(), staging.data(), frames);
+     }
+-
+-    std::uint8_t *destination = rt.memory().raw_pointer(output, frames * 4u);
+-    if (destination == nullptr) {
+-        log_once("sas-output", "[sas] output buffer is not a single mapped range; dropping the grain");
+-        return;
+-    }
+     if (!mix) {
+         std::memcpy(destination, staging.data(), frames * 4u);
+     } else {
+diff --git a/host/hle/hle_threadman.cpp b/host/hle/hle_threadman.cpp
+index 7bd3d08..9c751c9 100644
+--- a/host/hle/hle_threadman.cpp
++++ b/host/hle/hle_threadman.cpp
+@@ -188,6 +188,7 @@ void register_threads(HleRegistrar &hle) {
+             return;
+         }
+         thread->suspended = true;
++        kernel().note_thread_state_changed();
+         if (trace_sync()) log_sync("SuspendThread " + std::to_string(uid) + " " + thread->name);
+         kernel().finish(ctx, 0u);
+     });
+@@ -202,6 +203,7 @@ void register_threads(HleRegistrar &hle) {
+             return;
+         }
+         thread->suspended = false;
++        kernel().note_thread_state_changed();
+         if (trace_sync()) log_sync("ResumeThread " + std::to_string(thread->uid) + " " + thread->name);
+         kernel().finish(ctx, 0u);  // which runs it now if it outranks this thread
+     });
+diff --git a/host/kernel/kernel.cpp b/host/kernel/kernel.cpp
+index 6dafbba..3cb14de 100644
+--- a/host/kernel/kernel.cpp
++++ b/host/kernel/kernel.cpp
+@@ -98,7 +98,17 @@ void sleep_host(std::uint64_t microseconds) {
+ #if !defined(PORTABLEKIT_NO_HOST_THREADS)
+     std::this_thread::sleep_for(std::chrono::microseconds(microseconds));
+ #else
+-    kernel_platform().wait_event(microseconds);
++    if (kernel_platform().wait_event != nullptr) kernel_platform().wait_event(microseconds);
++    else if (kernel_platform().sleep_us != nullptr) kernel_platform().sleep_us(microseconds);
++#endif
++}
++
++void sleep_other_thread(std::uint64_t microseconds) {
++#if !defined(PORTABLEKIT_NO_HOST_THREADS)
++    std::this_thread::sleep_for(std::chrono::microseconds(microseconds));
++#else
++    if (kernel_platform().sleep_us != nullptr) kernel_platform().sleep_us(microseconds);
++    else if (kernel_platform().wait_event != nullptr) kernel_platform().wait_event(microseconds);
+ #endif
+ }
+ 
+@@ -112,6 +122,10 @@ Kernel &kernel() {
+ void Kernel::install(Runtime &runtime, std::uint32_t gp, std::uint32_t image_end) {
+     runtime_ = &runtime;
+     gp_ = gp;
++    ready_dirty_ = true;
++    wait_dirty_ = true;
++    has_host_wait_ = false;
++    earliest_deadline_us_ = UINT64_MAX;
+     pristine_context_ = AllegrexContext{};
+     pristine_context_.eat_vfpu_prefixes();
+     pristine_context_.set_gpr(28, gp);
+@@ -293,6 +307,8 @@ void Kernel::exit_current_thread(AllegrexContext &ctx, std::int32_t status, bool
+     thread->exit_status = status;
+     thread->status = ThreadStatus::Dormant;
+     thread->wait = WaitState{};
++    ready_dirty_ = true;
++    wait_dirty_ = true;
+     const SceUID uid = thread->uid;
+     for (Thread *other : thread_list_) {
+         if (other->status == ThreadStatus::Waiting && other->wait.type == WaitType::ThreadEnd &&
+@@ -318,6 +334,8 @@ std::int32_t Kernel::terminate_thread(AllegrexContext &ctx, SceUID uid, bool del
+     if (thread->status == ThreadStatus::Waiting) remove_waiter(*thread);
+     thread->status = ThreadStatus::Dormant;
+     thread->wait = WaitState{};
++    ready_dirty_ = true;
++    wait_dirty_ = true;
+     thread->exit_status = static_cast<std::int32_t>(0x800201ACu);
+     // The thread is not running: its host stack, with whatever frames it holds, is
+     // simply dropped (nothing is unwound; the frames of a system call hold no
+@@ -354,7 +372,10 @@ std::int32_t Kernel::change_priority(AllegrexContext &ctx, SceUID uid, std::uint
+     if (priority == 0u) priority = current_thread() != nullptr ? current_thread()->priority : thread->priority;
+     if (priority > 0x7Fu) return static_cast<std::int32_t>(error::kIllegalPriority);
+     thread->priority = priority;
+-    if (thread->status == ThreadStatus::Ready) thread->ready_sequence = next_ready_sequence_++;
++    if (thread->status == ThreadStatus::Ready) {
++        thread->ready_sequence = next_ready_sequence_++;
++        ready_dirty_ = true;
++    }
+     return 0;
+ }
+ 
+@@ -365,12 +386,16 @@ void Kernel::make_ready(Thread &thread) {
+     thread.status = ThreadStatus::Ready;
+     thread.wait = WaitState{};
+     thread.ready_sequence = next_ready_sequence_++;
++    ready_dirty_ = true;
++    wait_dirty_ = true;
+ }
+ 
+ void Kernel::make_ready_front(Thread &thread) {
+     thread.status = ThreadStatus::Ready;
+     thread.wait = WaitState{};
+     thread.ready_sequence = --front_ready_sequence_;
++    ready_dirty_ = true;
++    wait_dirty_ = true;
+ }
+ 
+ Thread *Kernel::best_ready_thread() noexcept {
+@@ -381,15 +406,25 @@ Thread *Kernel::best_ready_thread() noexcept {
+             (thread->priority == best->priority && thread->ready_sequence < best->ready_sequence))
+             best = thread;
+     }
++    best_ready_priority_ = best != nullptr ? best->priority : 0xFFFFFFFFu;
++    ready_dirty_ = false;
+     return best;
+ }
+ 
+ bool Kernel::better_thread_ready(bool or_equal) noexcept {
+     Thread *current = current_thread();
+     if (current == nullptr) return false;
+-    Thread *best = best_ready_thread();
+-    if (best == nullptr) return false;
+-    return best->priority < current->priority || (or_equal && best->priority == current->priority);
++    if (ready_dirty_) {
++        std::uint32_t best_prio = 0xFFFFFFFFu;
++        for (const Thread *thread : thread_list_) {
++            if (thread->status == ThreadStatus::Ready && !thread->suspended && thread->priority < best_prio)
++                best_prio = thread->priority;
++        }
++        best_ready_priority_ = best_prio;
++        ready_dirty_ = false;
++    }
++    if (best_ready_priority_ == 0xFFFFFFFFu) return false;
++    return best_ready_priority_ < current->priority || (or_equal && best_ready_priority_ == current->priority);
+ }
+ 
+ void Kernel::transfer(psprecomp::Coroutine &to) {
+@@ -442,6 +477,7 @@ void Kernel::run_thread(Thread &thread) {
+         std::fprintf(stderr, "[switch] t=%llu -> %s(%d prio %u) pc=0x%08X\n", static_cast<unsigned long long>(now_us_),
+                      thread.name.c_str(), thread.uid, thread.priority, thread.context.pc);
+     thread.status = ThreadStatus::Running;
++    ready_dirty_ = true;
+     current_uid_ = thread.uid;
+     current_thread_ = &thread;
+     ++thread_dispatches_;
+@@ -619,6 +655,8 @@ void Kernel::block(AllegrexContext &ctx, const WaitState &wait, std::uint32_t re
+         thread->wait.deadline_us = now_us() + runtime_->memory().load32(wait.timeout_address);
+     ctx.set_gpr(2, result);
+     thread->status = ThreadStatus::Waiting;
++    ready_dirty_ = true;
++    wait_dirty_ = true;
+     if (trace_enabled())
+         std::cerr << "[kernel] block uid=" << thread->uid << " name=" << thread->name
+                   << " wait=" << wait_name(wait.type) << " object=" << wait.object << "\n";
+@@ -710,7 +748,7 @@ bool Kernel::wait_parked(std::chrono::milliseconds timeout) const {
+     const auto deadline = std::chrono::steady_clock::now() + timeout;
+     while (!paused_.load(std::memory_order_acquire)) {
+         if (std::chrono::steady_clock::now() >= deadline) return false;
+-        sleep_host(1000u);
++        sleep_other_thread(1000u);
+     }
+     return true;
+ }
+@@ -914,20 +952,36 @@ void Kernel::process_timers() {
+         if (current_uid_ == 0) ++idle_vblanks_;
+         on_vblank();
+     }
+-    for (Thread *thread : thread_list_) {
+-        if (thread->status != ThreadStatus::Waiting) continue;
+-        if (thread->wait.type == WaitType::Host) {
+-            const bool timed_out = thread->wait.deadline_us && *thread->wait.deadline_us <= now_us_;
+-            std::optional<std::uint32_t> result = thread->wait.host_poll(timed_out);
+-            if (timed_out && !result) result = error::kWaitTimeout;
+-            if (result) {
+-                thread->wait.host_poll = nullptr;
+-                thread->context.set_gpr(2, *result);
+-                make_ready(*thread);
++    if (wait_dirty_ || has_host_wait_ || now_us_ >= earliest_deadline_us_) {
++        bool any_host = false;
++        std::uint64_t earliest = UINT64_MAX;
++        for (Thread *thread : thread_list_) {
++            if (thread->status != ThreadStatus::Waiting) continue;
++            if (thread->wait.type == WaitType::Host) {
++                const bool timed_out = thread->wait.deadline_us && *thread->wait.deadline_us <= now_us_;
++                std::optional<std::uint32_t> result = thread->wait.host_poll(timed_out);
++                if (timed_out && !result) result = error::kWaitTimeout;
++                if (result) {
++                    thread->wait.host_poll = nullptr;
++                    thread->context.set_gpr(2, *result);
++                    make_ready(*thread);
++                } else {
++                    any_host = true;
++                    if (thread->wait.deadline_us && *thread->wait.deadline_us < earliest) earliest = *thread->wait.deadline_us;
++                }
++                continue;
++            }
++            if (thread->wait.deadline_us) {
++                if (*thread->wait.deadline_us <= now_us_) {
++                    finish_wait_timeout(*thread);
++                } else if (*thread->wait.deadline_us < earliest) {
++                    earliest = *thread->wait.deadline_us;
++                }
+             }
+-            continue;
+         }
+-        if (thread->wait.deadline_us && *thread->wait.deadline_us <= now_us_) finish_wait_timeout(*thread);
++        has_host_wait_ = any_host;
++        earliest_deadline_us_ = earliest;
++        wait_dirty_ = false;
+     }
+     if (!vtimers.empty()) {
+         for (auto &[uid, timer] : vtimers) {
+diff --git a/host/kernel/kernel.hpp b/host/kernel/kernel.hpp
+index 835d2e5..1202d27 100644
+--- a/host/kernel/kernel.hpp
++++ b/host/kernel/kernel.hpp
+@@ -498,6 +498,12 @@ public:
+     // The host stack of every thread: size, high-water mark and canary
+     // (<prefix>_STACK_REPORT=1 with PORTABLEKIT_STACK_CHECK=1, at the end of a run).
+     void report_stacks(std::ostream &out) const;
++    // Marks ready/wait caches dirty after an external thread field edit (e.g. suspend/resume in hle_threadman).
++    void note_thread_state_changed() noexcept {
++        ready_dirty_ = true;
++        wait_dirty_ = true;
++    }
++
+     // Switches away from the running coroutine to the scheduler for good: the
+     // runtime stopped inside a guest call (exec_set_abort_hook).
+     [[noreturn]] void abort_to_scheduler();
+@@ -564,6 +570,12 @@ private:
+     std::int64_t front_ready_sequence_{0};
+     std::map<SceUID, std::unique_ptr<Thread>> threads_;
+     std::vector<Thread *> thread_list_;
++    // Cached scheduler/timer summaries: rebuilt lazily only when thread states change so Kernel::finish() is O(1).
++    bool ready_dirty_{true};
++    std::uint32_t best_ready_priority_{0xFFFFFFFFu};
++    bool wait_dirty_{true};
++    bool has_host_wait_{false};
++    std::uint64_t earliest_deadline_us_{UINT64_MAX};
+     mutable std::uint64_t now_us_{};
+     ClockMode clock_mode_{ClockMode::Virtual};
+     std::uint64_t realtime_base_us_{};   // the platform clock's reading at time zero
+diff --git a/host/kernel/kernel_platform.cpp b/host/kernel/kernel_platform.cpp
+index c68e879..6d02404 100644
+--- a/host/kernel/kernel_platform.cpp
++++ b/host/kernel/kernel_platform.cpp
+@@ -5,6 +5,7 @@
+ #include <chrono>
+ #include <condition_variable>
+ #include <mutex>
++#include <thread>
+ #endif
+ 
+ namespace portablekit {
+@@ -49,8 +50,13 @@ void default_signal_event() {
+     event.wake.notify_all();
+ }
+ 
++void default_sleep_us(std::uint64_t timeout_us) {
++    if (timeout_us == 0u) return;
++    std::this_thread::sleep_for(std::chrono::microseconds(timeout_us));
++}
++
+ const bool g_default_installed = [] {
+-    g_platform = KernelPlatform{&default_monotonic_us, &default_wait_event, &default_signal_event};
++    g_platform = KernelPlatform{&default_monotonic_us, &default_wait_event, &default_signal_event, nullptr, &default_sleep_us};
+     return true;
+ }();
+ #endif
+diff --git a/host/kernel/kernel_platform.hpp b/host/kernel/kernel_platform.hpp
+index 68a75db..7c352e0 100644
+--- a/host/kernel/kernel_platform.hpp
++++ b/host/kernel/kernel_platform.hpp
+@@ -26,6 +26,8 @@ struct KernelPlatform {
+     // Optional. The game called sceKernelPowerTick(type) (0 = all timers, 1 = auto suspend, 6 = display dimming): the platform keeps its
+     // own screen and auto-suspend timers from running out (the Vita's sceKernelPowerTick). A desktop leaves it null.
+     void (*power_tick)(std::uint32_t psp_type) = nullptr;
++    // Plain thread sleep on the calling thread (never steals core 0's kernel event). Optional.
++    void (*sleep_us)(std::uint64_t microseconds) = nullptr;
+ };
+ 
+ void set_kernel_platform(const KernelPlatform &platform) noexcept;
+diff --git a/include/psprecomp/exec.hpp b/include/psprecomp/exec.hpp
+index a1c331c..79007e3 100644
+--- a/include/psprecomp/exec.hpp
++++ b/include/psprecomp/exec.hpp
+@@ -27,6 +27,7 @@
+ extern "C" {
+ extern psprecomp::AllegrexContext g_cpu;
+ extern std::uint8_t *g_ram;
++extern std::uint8_t g_lean_fast_ok;
+ void pk_guest_call(std::uint32_t pc);
+ void pk_hle_call(std::uint32_t stub_pc);
+ [[noreturn]] void pk_fatal(const char *message, std::uint32_t pc);
+diff --git a/src/exec.cpp b/src/exec.cpp
+index f9dfcab..46dc7b6 100644
+--- a/src/exec.cpp
++++ b/src/exec.cpp
+@@ -14,6 +14,7 @@
+ // memory it points into (guest_memory.cpp).
+ extern "C" {
+ psprecomp::AllegrexContext g_cpu{};
++std::uint8_t g_lean_fast_ok = 0u;
+ 
+ // A corpus links its table in under these names (ARCHITECTURE.md 3). Weak, so the runtime
+ // links with or without one; a corpus loaded at run time uses exec_set_lean_table().
+@@ -47,9 +48,15 @@ struct State {
+     ExecStats stats{};
+ };
+ 
+-State &state() {
+-    static State value;
+-    return value;
++State g_state;
++
++inline State &state() noexcept { return g_state; }
++
++inline void sync_lean_fast_flag(const State &s) noexcept {
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Waddress"
++    g_lean_fast_ok = (s.lean_fast_ok && s.lean != nullptr && s.lean == g_lean_entry && s.lean_base == kLeanDefaultBase) ? 1u : 0u;
++#pragma GCC diagnostic pop
+ }
+ 
+ long kind_index(std::uint32_t pc) noexcept {
+@@ -94,6 +101,7 @@ void exec_attach(Runtime &runtime) noexcept {
+     State &s = state();
+     s.runtime = &runtime;
+     s.lean_fast_ok = false;
++    g_lean_fast_ok = 0u;
+     // Clear the kind table for the new runtime and pick up a linked corpus.
+     if (s.kinds != nullptr) std::memset(s.kinds, 0, kWindowWords);
+ #pragma GCC diagnostic push
+@@ -149,6 +157,7 @@ void exec_rebuild_kinds() {
+     std::uint8_t *table = kinds_table(s);
+     if (table == nullptr) {
+         s.lean_fast_ok = false;
++        g_lean_fast_ok = 0u;
+         return;
+     }
+     bool fast_ok = s.lean != nullptr && s.lean_count != 0u && !s.all_interpreted && s.forced.empty();
+@@ -166,6 +175,7 @@ void exec_rebuild_kinds() {
+         if (!forced) table[index] = static_cast<std::uint8_t>(table[index] | kLeanBit);
+     }
+     s.lean_fast_ok = fast_ok;
++    sync_lean_fast_flag(s);
+ }
+ 
+ TargetKind exec_classify(std::uint32_t pc) noexcept {
+@@ -194,7 +204,10 @@ void exec_mark_native(std::uint32_t pc) noexcept {
+         const std::uint32_t c = pc & 0x1FFFFFFFu;
+         const std::uint32_t delta = c - s.lean_base;
+         const std::uint32_t idx = delta >> 2u;
+-        if ((delta & 3u) == 0u && idx < s.lean_count && s.lean[idx] != nullptr) s.lean_fast_ok = false;
++        if ((delta & 3u) == 0u && idx < s.lean_count && s.lean[idx] != nullptr) {
++            s.lean_fast_ok = false;
++            g_lean_fast_ok = 0u;
++        }
+     }
+ }
+ 
+@@ -213,6 +226,7 @@ void exec_clear_native(std::uint32_t pc) noexcept {
+             }
+         }
+         s.lean_fast_ok = fast_ok;
++        sync_lean_fast_flag(s);
+     }
+ }
+ 
+diff --git a/src/runtime.cpp b/src/runtime.cpp
+index c35907e..f4655a3 100644
+--- a/src/runtime.cpp
++++ b/src/runtime.cpp
+@@ -125,9 +125,9 @@ void set_runtime_pre_import_hook(RuntimePreImportHook hook) noexcept { g_pre_imp
+ void set_runtime_thread_identity(std::int32_t uid, const std::string &name) noexcept {
+     if (uid != g_runtime_thread_uid) ++g_runtime_thread_switch_generation_fast;
+     g_runtime_thread_uid = uid;
+-    g_runtime_thread_name.fill('\0');
+     const std::size_t count = std::min(name.size(), g_runtime_thread_name.size() - 1u);
+     std::memcpy(g_runtime_thread_name.data(), name.data(), count);
++    g_runtime_thread_name[count] = '\0';
+ }
+ std::int32_t runtime_thread_uid() noexcept { return g_runtime_thread_uid; }
+ const char *runtime_thread_name() noexcept { return g_runtime_thread_name.data(); }
+@@ -508,6 +508,12 @@ void Runtime::register_corpus_function(std::uint32_t address, RecompiledFunction
+             generated_units_[unit_index] = nullptr;
+         }
+     }
++    // If an import stub address is overwritten with a non-stub function, clear its fast HLE index so call_hle_stub()
++    // falls through to call_native() instead of dispatching the stale import binding.
++    if (!stub_fast_idx_.empty() && c >= stub_fast_base_) {
++        const std::size_t slot = static_cast<std::size_t>((c - stub_fast_base_) >> 2u);
++        if (slot < stub_fast_idx_.size() && stub_fast_idx_[slot] >= 0) stub_fast_idx_[slot] = -1;
++    }
+ }
+ 
+ Runtime::RecompiledFunction Runtime::lookup_function(std::uint32_t address) const noexcept {
+-- 
+2.54.0
+
