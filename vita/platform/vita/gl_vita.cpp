@@ -17,7 +17,8 @@
 
 namespace plat {
 namespace {
-bool g_gl_ready = false;
+std::atomic<bool> g_gl_ready{false};
+std::atomic<int> g_gl_thread_id{-1};
 GlOverlayFn g_overlay = nullptr;
 GlOverlayFn g_comp_draw = nullptr;
 GlOverlayVersionFn g_comp_version = nullptr;
@@ -66,6 +67,7 @@ void composite_overlay() {
         g_comp_last = v;
     }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glBindVertexArray(0);
     glUseProgram(0);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
@@ -161,7 +163,8 @@ bool gl_init(const GlParams& p) {
              display_scenes > 0 ? display_scenes : 1, fbo_scenes > 0 ? fbo_scenes : 1,
              display_scenes > 0 || fbo_scenes > 0 ? "" : " (vitaGL's default)");
     }
-    vglSetupRuntimeShaderCompiler((shark_opt)p.shark_opt_level, p.shark_fastmath ? 1 : 0, p.shark_fastprecision ? 1 : 0,
+    const int shark_opt_clamped = p.shark_opt_level < 0 ? 0 : (p.shark_opt_level > 4 ? 4 : p.shark_opt_level);
+    vglSetupRuntimeShaderCompiler((shark_opt)shark_opt_clamped, p.shark_fastmath ? 1 : 0, p.shark_fastprecision ? 1 : 0,
                                   p.shark_fastint ? 1 : 0);
     if (p.display_buffers < 3) vglUseTripleBuffering(GL_FALSE);
     if (g_overlay) vglSetDisplayCallback(display_cb);
@@ -180,9 +183,9 @@ bool gl_init(const GlParams& p) {
     if (want_ram_thr < kMinUserReserve) want_ram_thr = fm.size_user > kMinUserReserve ? kMinUserReserve : (int64_t)fm.size_user;
     if (want_ram_thr < 0) want_ram_thr = 0;
     int ram_thr = (int)want_ram_thr;
-    int cdram_thr = p.cdram_pool_mib >= 0 ? (fm.size_cdram > p.cdram_pool_mib * MiB ? (int)(fm.size_cdram - p.cdram_pool_mib * MiB) : fm.size_cdram)
+    int cdram_thr = p.cdram_pool_mib >= 0 ? (fm.size_cdram > p.cdram_pool_mib * MiB ? (int)(fm.size_cdram - p.cdram_pool_mib * MiB) : 0)
                                           : (int)(p.cdram_keep_mib * MiB);
-    int phy_thr = fm.size_phycont > p.phycont_pool_mib * MiB ? (int)(fm.size_phycont - p.phycont_pool_mib * MiB) : fm.size_phycont;
+    int phy_thr = fm.size_phycont > p.phycont_pool_mib * MiB ? (int)(fm.size_phycont - p.phycont_pool_mib * MiB) : 0;
     int cdlg_thr = p.cdlg_pool_mib > 0 ? (int)(0x8C6000 - p.cdlg_pool_mib * MiB) : 0x8C6000;   // 0x8C6000 = SCE_KERNEL_MAX_MAIN_CDIALOG_MEM_SIZE (vitaGL-internal)
     if (cdlg_thr < 0) cdlg_thr = 0;
 
@@ -206,7 +209,8 @@ bool gl_init(const GlParams& p) {
         logf("GL: requested size exceeds the display maximum; vitaGL fell back to %dx%d", g_w, g_h);
     }
     vglWaitVblankStart(p.vsync ? GL_TRUE : GL_FALSE);
-    g_gl_ready = true;
+    g_gl_thread_id.store(thread_current_id(), std::memory_order_release);
+    g_gl_ready.store(true, std::memory_order_release);
     MemInfo mi;
     mem_info(&mi);
     logf("GL: vitaGL up in %u ms | pools: ram free %u/%u KiB, cdram free %u/%u KiB, phycont %u/%u KiB | system free after: user=%d KiB cdram=%d KiB",
@@ -217,7 +221,11 @@ bool gl_init(const GlParams& p) {
     return true;
 }
 
-bool gl_is_ready() { return g_gl_ready; }
+bool gl_is_ready() { return g_gl_ready.load(std::memory_order_acquire); }
+bool gl_is_current_thread() {
+    return g_gl_ready.load(std::memory_order_acquire) &&
+           g_gl_thread_id.load(std::memory_order_acquire) == thread_current_id();
+}
 namespace {
 std::atomic<uint64_t> g_bins[5] = {};
 std::atomic<int> g_present_interval{1};
@@ -289,7 +297,8 @@ void gl_set_present_interval(int vblanks) {
 void gl_shutdown() {
     // vitaGL (e119b3e) has no vglEnd(); resources are reclaimed when the process exits.
     logf("GL: shutdown requested (vitaGL cannot be torn down; freed at process exit)");
-    g_gl_ready = false;
+    g_gl_ready.store(false, std::memory_order_release);
+    g_gl_thread_id.store(-1, std::memory_order_release);
 }
 void* gl_get_proc(const char* name) { return vglGetProcAddress(name); }
 void gl_set_overlay_composite(GlOverlayFn draw, GlOverlayVersionFn version) {

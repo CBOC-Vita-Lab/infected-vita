@@ -25,8 +25,15 @@ bool create_context(std::string& error) {
     if (!plat::gl_is_ready()) {
         // Normally the application started vitaGL for its boot screen already; this is the fallback (bench modes).
         plat::GlParams p;
+        p.msaa = (int)app::cfg_int("gl_msaa", 0);
+        p.selective_msaa = app::cfg_bool("gl_selective_msaa", true);
+        p.vsync = app::cfg_bool("gl_vsync", true);
         p.ram_pool_mib = (int)app::cfg_int("gl_ram_pool_mib", 40);
         p.circular_pool_mib = (int)app::cfg_int("gl_circular_pool_mib", 16);
+        p.shark_opt_level = (int)app::cfg_int("gl_shark_opt", 3);
+        p.shark_fastmath = app::cfg_bool("gl_shark_fastmath", true);
+        p.shark_fastprecision = app::cfg_bool("gl_shark_fastprecision", true);
+        p.shark_fastint = app::cfg_bool("gl_shark_fastint", true);
         p.rt_scenes_display = (int)app::cfg_int("gl_rt_scenes", 4);
         p.rt_scenes_fbo = (int)app::cfg_int("gl_rt_scenes_fbo", p.rt_scenes_display);
         p.shader_cache_dir = "shader_cache";

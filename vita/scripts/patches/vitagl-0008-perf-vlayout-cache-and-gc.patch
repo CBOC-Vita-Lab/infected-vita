@@ -1,10 +1,3 @@
-# Infected port: 64-entry 2-way vertex layout cache + race-free GC cycle wait.
-#
-# 1. Expands VERTEX_LAYOUT_CACHE_ENTRIES from 4 (linear) to 64 (32x2-way hashed on
-#    prog, cur_vao, type) so 49+ specialized programs x 4 VAOs stop thrashing.
-# 2. Fixes patch 0005 vgl_wait_for_gc_cycle semaphore-count aliasing race with
-#    monotonic atomic vgl_gc_cycles_requested / vgl_gc_cycles_done counters.
-
 diff --git a/source/custom_shaders.c b/source/custom_shaders.c
 index fbd27a1..a041552 100644
 --- a/source/custom_shaders.c
@@ -83,6 +76,35 @@ index fbd27a1..a041552 100644
  #endif
  
  	// Init custom shaders
+diff --git a/source/gxm.c b/source/gxm.c
+index 0822fb0..9254de7 100644
+--- a/source/gxm.c
++++ b/source/gxm.c
+@@ -115,6 +115,8 @@ int frame_elem_purge_idx = 0; // Index for currently populatable purge list elem
+ int frame_rt_purge_idx = 0; // Index for currently populatable purge list rendertarget
+ static int frame_purge_clean_idx = 1;
+ SceUID gc_mutex[2];
++volatile uint32_t vgl_gc_cycles_requested = 0;
++volatile uint32_t vgl_gc_cycles_done = 0;
+ static int gc_thread_priority = 0x10000100;
+ static int gc_thread_affinity = 0;
+ static uint8_t gxm_display_rt_size = 1; // Number of scenes per frame to use for the display rendertarget
+@@ -311,6 +313,7 @@ int garbage_collector(unsigned int args, void *arg) {
+ 		frame_elem_purge_idx = 0;
+ 		frame_rt_purge_idx = 0;
+ #ifndef HAVE_SINGLE_THREADED_GC
++		__atomic_add_fetch(&vgl_gc_cycles_done, 1u, __ATOMIC_RELEASE);
+ 		sceKernelSignalSema(gc_mutex[1], 1);
+ 	}
+ #ifndef HAVE_PTHREAD
+@@ -1072,6 +1075,7 @@ void vglSwapBuffers(GLboolean has_commondialog) {
+ 	garbage_collector(0, NULL);
+ #else
+ 	sceKernelWaitSema(gc_mutex[1], 1, NULL);
++	__atomic_add_fetch(&vgl_gc_cycles_requested, 1u, __ATOMIC_RELEASE);
+ 	sceKernelSignalSema(gc_mutex[0], 1);
+ #endif
+ }
 diff --git a/source/utils/gpu_utils.c b/source/utils/gpu_utils.c
 index 21787e4..44ee1e4 100644
 --- a/source/utils/gpu_utils.c

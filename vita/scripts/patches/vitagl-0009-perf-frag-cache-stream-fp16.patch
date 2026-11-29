@@ -1,0 +1,480 @@
+diff --git a/source/custom_shaders.c b/source/custom_shaders.c
+index a041552..822c77d 100644
+--- a/source/custom_shaders.c
++++ b/source/custom_shaders.c
+@@ -224,7 +224,7 @@ char vgl_file_cache_path[256];
+ 		p->is_fbo_float = is_fbo_float; \
+ 		p->blend_info.raw = blend_info.raw; \
+ 		p->msaa_mode = VGL_ACTIVE_MSAA_MODE; \
+-		rebuild_frag_shader(p->fshader->id, &p->fprog, (SceGxmProgram *)p->vshader->prog, is_fbo_float ? SCE_GXM_OUTPUT_REGISTER_FORMAT_HALF4 : SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4); \
++		p->fprog = resolve_cached_frag_program(p); \
+ 	} \
+ 	rs_set_fragment_program(p->fprog);
+ #else
+@@ -232,7 +232,7 @@ char vgl_file_cache_path[256];
+ 	if ((p->blend_info.raw != blend_info.raw) || (is_fbo_float != p->is_fbo_float)) { \
+ 		p->is_fbo_float = is_fbo_float; \
+ 		p->blend_info.raw = blend_info.raw; \
+-		rebuild_frag_shader(p->fshader->id, &p->fprog, (SceGxmProgram *)p->vshader->prog, is_fbo_float ? SCE_GXM_OUTPUT_REGISTER_FORMAT_HALF4 : SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4); \
++		p->fprog = resolve_cached_frag_program(p); \
+ 	} \
+ 	rs_set_fragment_program(p->fprog);
+ #endif
+@@ -341,6 +341,16 @@ typedef enum {
+ } attrib_mode;
+ #endif
+ 
++#define FRAG_PROG_CACHE_SIZE 16
++typedef struct {
++	uint32_t blend_raw;
++	uint8_t is_fbo_float;
++#ifdef HAVE_ACCURATE_MSAA
++	uint8_t msaa_mode;
++#endif
++	SceGxmFragmentProgram *fprog;
++} frag_prog_cache_entry;
++
+ // Program struct holding vertex/fragment shader info
+ typedef struct {
+ 	shader *vshader;
+@@ -355,6 +365,9 @@ typedef struct {
+ 	uint8_t attr_map[VERTEX_ATTRIBS_NUM];
+ 	SceGxmVertexProgram *vprog;
+ 	SceGxmFragmentProgram *fprog;
++	frag_prog_cache_entry fprog_cache[FRAG_PROG_CACHE_SIZE];
++	uint8_t fprog_cache_count;
++	uint8_t fprog_cache_next;
+ #ifdef HAVE_ACCURATE_MSAA
+ 	SceGxmMultisampleMode msaa_mode;
+ #endif
+@@ -388,6 +401,41 @@ typedef struct {
+ #endif
+ } program;
+ 
++static SceGxmFragmentProgram *resolve_cached_frag_program(program *p) {
++	const uint32_t b = blend_info.raw;
++	const uint8_t flt = is_fbo_float ? 1u : 0u;
++#ifdef HAVE_ACCURATE_MSAA
++	const uint8_t ms = (uint8_t)VGL_ACTIVE_MSAA_MODE;
++#endif
++	for (uint8_t i = 0; i < p->fprog_cache_count; i++) {
++		frag_prog_cache_entry *e = &p->fprog_cache[i];
++		if (e->blend_raw == b && e->is_fbo_float == flt
++#ifdef HAVE_ACCURATE_MSAA
++			&& e->msaa_mode == ms
++#endif
++		) {
++			return e->fprog;
++		}
++	}
++	SceGxmFragmentProgram *fp = NULL;
++	rebuild_frag_shader(p->fshader->id, &fp, (SceGxmProgram *)p->vshader->prog,
++		is_fbo_float ? SCE_GXM_OUTPUT_REGISTER_FORMAT_HALF4 : SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4);
++	uint8_t slot;
++	if (p->fprog_cache_count < FRAG_PROG_CACHE_SIZE) {
++		slot = p->fprog_cache_count++;
++	} else {
++		slot = p->fprog_cache_next;
++		p->fprog_cache_next = (uint8_t)((slot + 1u) & (FRAG_PROG_CACHE_SIZE - 1u));
++	}
++	p->fprog_cache[slot].blend_raw = b;
++	p->fprog_cache[slot].is_fbo_float = flt;
++#ifdef HAVE_ACCURATE_MSAA
++	p->fprog_cache[slot].msaa_mode = ms;
++#endif
++	p->fprog_cache[slot].fprog = fp;
++	return fp;
++}
++
+ #if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+ enum {
+ 	VERTEX_LAYOUT_MULTI_DRAW,
+@@ -404,6 +452,7 @@ typedef struct {
+ 	uint8_t variant;
+ 	GLboolean is_packed;
+ 	GLboolean is_full_vbo;
++	GLboolean single_stream;
+ 	SceGxmVertexAttribute attr[VERTEX_ATTRIBS_NUM];
+ 	SceGxmVertexStream stream[VERTEX_ATTRIBS_NUM];
+ 	SceGxmVertexProgram *vprog;
+@@ -517,7 +566,7 @@ static inline __attribute__((always_inline)) vertex_layout_cache_entry *vertex_l
+ }
+ 
+ static inline __attribute__((always_inline)) void vertex_layout_cache_insert(program *p, uint8_t type, uint8_t variant,
+-	GLboolean is_packed, GLboolean is_full_vbo, const SceGxmVertexAttribute *attributes, const SceGxmVertexStream *streams) {
++	GLboolean is_packed, GLboolean is_full_vbo, GLboolean single_stream, const SceGxmVertexAttribute *attributes, const SceGxmVertexStream *streams) {
+ 	uint32_t s = vertex_layout_cache_set(p, cur_vao, type);
+ 	vertex_layout_cache_entry *set = vertex_layout_cache[s];
+ 	vertex_layout_cache_entry *entry = NULL;
+@@ -541,11 +590,33 @@ static inline __attribute__((always_inline)) void vertex_layout_cache_insert(pro
+ 	entry->variant = variant;
+ 	entry->is_packed = is_packed;
+ 	entry->is_full_vbo = is_full_vbo;
++	entry->single_stream = single_stream;
+ 	vgl_fast_memcpy(entry->attr, attributes, p->attr_num * sizeof(SceGxmVertexAttribute));
+-	vgl_fast_memcpy(entry->stream, streams, p->attr_num * sizeof(SceGxmVertexStream));
++	vgl_fast_memcpy(entry->stream, streams, (single_stream ? 1 : p->attr_num) * sizeof(SceGxmVertexStream));
+ 	entry->vprog = p->vprog;
+ }
+ 
++static inline __attribute__((always_inline)) GLboolean vertex_layout_can_single_stream(program *p, GLboolean is_packed,
++	const SceGxmVertexStream *streams) {
++	if (!is_packed)
++		return GL_FALSE;
++	const uint32_t stride0 = streams[0].stride;
++	const uint32_t base_off = cur_vao->vertex_attrib_offsets[p->attr_map[0]];
++	const vbo *target_vbo = (vbo *)cur_vao->vertex_attrib_vbo[p->attr_map[0]];
++	for (int i = 0; i < p->attr_num; i++) {
++		uint8_t attr_idx = p->attr_map[i];
++		if (!(cur_vao->vertex_attrib_state & (1 << attr_idx)))
++			return GL_FALSE;
++		if (streams[i].stride != stride0)
++			return GL_FALSE;
++		if (cur_vao->vertex_attrib_divisor & (1 << attr_idx))
++			return GL_FALSE;
++		if (!target_vbo && cur_vao->vertex_attrib_offsets[attr_idx] < base_off)
++			return GL_FALSE;
++	}
++	return GL_TRUE;
++}
++
+ static inline __attribute__((always_inline)) void vertex_layout_setup_ptrs(program *p, GLboolean is_packed,
+ 	uint32_t first, uint32_t packed_count, uint32_t unpacked_count, void **ptrs) {
+ 	uint8_t first_attr_idx = p->attr_map[0];
+@@ -910,6 +981,8 @@ void reset_custom_shaders(void) {
+ 	// Init custom programs
+ 	for (int i = 0; i < MAX_CUSTOM_PROGRAMS; i++) {
+ 		progs[i].status = PROG_INVALID;
++		progs[i].fprog_cache_count = 0;
++		progs[i].fprog_cache_next = 0;
+ 	}
+ }
+ 
+@@ -1020,13 +1093,17 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
+ 		rs_set_vertex_program(p->vprog);
+ 		upload_uniforms();
+ 		for (int j = 0; j < drawcount; j++) {
+-			for (int i = 0; i < p->attr_num; i++) {
+-				uint8_t attr_idx = p->attr_map[i];
+-				if (cur_vao->vertex_attrib_state & (1 << attr_idx)) {
+-					if (layout_entry->is_packed) {
+-						rs_set_vertex_stream(i, ptrs[0] + (first[j] - lowest) * streams[0].stride);
+-					} else {
+-						rs_set_vertex_stream(i, ptrs[i] + (first[j] - lowest) * streams[i].stride);
++			if (layout_entry->single_stream) {
++				rs_set_vertex_stream(0, ptrs[0] + (first[j] - lowest) * streams[0].stride);
++			} else {
++				for (int i = 0; i < p->attr_num; i++) {
++					uint8_t attr_idx = p->attr_map[i];
++					if (cur_vao->vertex_attrib_state & (1 << attr_idx)) {
++						if (layout_entry->is_packed) {
++							rs_set_vertex_stream(i, ptrs[0] + (first[j] - lowest) * streams[0].stride);
++						} else {
++							rs_set_vertex_stream(i, ptrs[i] + (first[j] - lowest) * streams[i].stride);
++						}
+ 					}
+ 				}
+ 			}
+@@ -1134,9 +1211,25 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
+ #endif
+ 
+ 	// Uploading new vertex program
++#if !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
++	GLboolean single_stream = vertex_layout_can_single_stream(p, is_packed, streams);
++	SceGxmVertexAttribute *patch_attrs = attributes;
++	uint32_t patch_stream_count = p->attr_num;
++	if (single_stream) {
++		if (patch_attrs != temp_attributes) {
++			vgl_fast_memcpy(temp_attributes, attributes, p->attr_num * sizeof(SceGxmVertexAttribute));
++			patch_attrs = temp_attributes;
++		}
++		for (int i = 0; i < p->attr_num; i++)
++			patch_attrs[i].streamIndex = 0;
++		patch_stream_count = 1;
++	}
++	patch_vertex_program(p->vshader->id, patch_attrs, p->attr_num, streams, patch_stream_count, &p->vprog);
++#if defined(HAVE_VERTEX_LAYOUT_CACHE)
++	vertex_layout_cache_insert(p, VERTEX_LAYOUT_MULTI_DRAW, 0, is_packed, GL_FALSE, single_stream, patch_attrs, streams);
++#endif
++#else
+ 	patch_vertex_program(p->vshader->id, attributes, p->attr_num, streams, p->attr_num, &p->vprog);
+-#if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+-	vertex_layout_cache_insert(p, VERTEX_LAYOUT_MULTI_DRAW, 0, is_packed, GL_FALSE, attributes, streams);
+ #endif
+ 	rs_set_vertex_program(p->vprog);
+ 
+@@ -1145,6 +1238,11 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
+ 	
+ 	for (int j = 0; j < drawcount; j++) {
+ 		// Uploading vertex streams
++#if !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
++		if (single_stream) {
++			rs_set_vertex_stream(0, ptrs[0] + (first[j] - lowest) * streams[0].stride);
++		} else
++#endif
+ 		for (int i = 0; i < p->attr_num; i++) {
+ 			uint8_t attr_idx = p->attr_map[i];
+ 			GLboolean is_active = (cur_vao->vertex_attrib_state & (1 << attr_idx)) ? GL_TRUE : GL_FALSE;
+@@ -1277,15 +1375,19 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean
+ 		p->vprog = layout_entry->vprog;
+ 		rs_set_vertex_program(p->vprog);
+ 		upload_uniforms();
+-		for (int i = 0; i < p->attr_num; i++) {
+-			uint8_t attr_idx = p->attr_map[i];
+-			if (cur_vao->vertex_attrib_state & (1 << attr_idx)) {
+-				if (layout_entry->is_packed)
+-					rs_set_vertex_stream(i, ptrs[0]);
+-				else
+-					rs_set_vertex_stream(i, ptrs[i]);
+-			} else {
+-				rs_set_vertex_stream(i, cur_vao->vertex_attrib_value[attr_idx]);
++		if (layout_entry->single_stream) {
++			rs_set_vertex_stream(0, ptrs[0]);
++		} else {
++			for (int i = 0; i < p->attr_num; i++) {
++				uint8_t attr_idx = p->attr_map[i];
++				if (cur_vao->vertex_attrib_state & (1 << attr_idx)) {
++					if (layout_entry->is_packed)
++						rs_set_vertex_stream(i, ptrs[0]);
++					else
++						rs_set_vertex_stream(i, ptrs[i]);
++				} else {
++					rs_set_vertex_stream(i, cur_vao->vertex_attrib_value[attr_idx]);
++				}
+ 			}
+ 		}
+ #ifdef HAVE_PROFILING
+@@ -1415,9 +1517,25 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean
+ #endif
+ 
+ 	// Uploading new vertex program
++#if !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
++	GLboolean single_stream = vertex_layout_can_single_stream(p, is_packed, streams);
++	SceGxmVertexAttribute *patch_attrs = attributes;
++	uint32_t patch_stream_count = p->attr_num;
++	if (single_stream) {
++		if (patch_attrs != temp_attributes) {
++			vgl_fast_memcpy(temp_attributes, attributes, p->attr_num * sizeof(SceGxmVertexAttribute));
++			patch_attrs = temp_attributes;
++		}
++		for (int i = 0; i < p->attr_num; i++)
++			patch_attrs[i].streamIndex = 0;
++		patch_stream_count = 1;
++	}
++	patch_vertex_program(p->vshader->id, patch_attrs, p->attr_num, streams, patch_stream_count, &p->vprog);
++#if defined(HAVE_VERTEX_LAYOUT_CACHE)
++	vertex_layout_cache_insert(p, VERTEX_LAYOUT_ARRAYS, layout_variant, is_packed, GL_FALSE, single_stream, patch_attrs, streams);
++#endif
++#else
+ 	patch_vertex_program(p->vshader->id, attributes, p->attr_num, streams, p->attr_num, &p->vprog);
+-#if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+-	vertex_layout_cache_insert(p, VERTEX_LAYOUT_ARRAYS, layout_variant, is_packed, GL_FALSE, attributes, streams);
+ #endif
+ 	rs_set_vertex_program(p->vprog);
+ 
+@@ -1425,6 +1543,15 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean
+ 	upload_uniforms();
+ 
+ 	// Uploading vertex streams
++#if !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
++	if (single_stream) {
++		rs_set_vertex_stream(0, ptrs[0]);
++		if (!p->has_unaligned_attrs) {
++			for (int i = 0; i < p->attr_num; i++)
++				attributes[i].regIndex = i;
++		}
++	} else
++#endif
+ 	for (int i = 0; i < p->attr_num; i++) {
+ 		uint8_t attr_idx = p->attr_map[i];
+ 		GLboolean is_active = (cur_vao->vertex_attrib_state & (1 << attr_idx)) ? GL_TRUE : GL_FALSE;
+@@ -1552,7 +1679,11 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
+ 	}
+ 
+ #if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
++#ifdef INDICES_SPEEDHACK
++	vertex_layout_cache_entry *layout_entry = vertex_layout_lookup(p, VERTEX_LAYOUT_ELEMENTS, (uint8_t)index_type);
++#else
+ 	vertex_layout_cache_entry *layout_entry = vertex_layout_lookup_simple(p, VERTEX_LAYOUT_ELEMENTS);
++#endif
+ 	if (layout_entry) {
+ 		if (!layout_entry->is_full_vbo && !top_idx) {
+ 			if ((index_type & 1) == 0) {
+@@ -1582,15 +1713,19 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
+ 			p->vprog = layout_entry->vprog;
+ 			rs_set_vertex_program(p->vprog);
+ 			upload_uniforms();
+-			for (int i = 0; i < p->attr_num; i++) {
+-				uint8_t attr_idx = p->attr_map[i];
+-				if (cur_vao->vertex_attrib_state & (1 << attr_idx)) {
+-					if (layout_entry->is_packed)
+-						rs_set_vertex_stream(i, ptrs[0]);
+-					else
+-						rs_set_vertex_stream(i, ptrs[i]);
+-				} else {
+-					rs_set_vertex_stream(i, cur_vao->vertex_attrib_value[attr_idx]);
++			if (layout_entry->single_stream) {
++				rs_set_vertex_stream(0, ptrs[0]);
++			} else {
++				for (int i = 0; i < p->attr_num; i++) {
++					uint8_t attr_idx = p->attr_map[i];
++					if (cur_vao->vertex_attrib_state & (1 << attr_idx)) {
++						if (layout_entry->is_packed)
++							rs_set_vertex_stream(i, ptrs[0]);
++						else
++							rs_set_vertex_stream(i, ptrs[i]);
++					} else {
++						rs_set_vertex_stream(i, cur_vao->vertex_attrib_value[attr_idx]);
++					}
+ 				}
+ 			}
+ #ifdef HAVE_PROFILING
+@@ -1752,9 +1887,25 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
+ #endif
+ 
+ 	// Uploading new vertex program
++#if !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
++	GLboolean single_stream = vertex_layout_can_single_stream(p, is_packed, streams);
++	SceGxmVertexAttribute *patch_attrs = attributes;
++	uint32_t patch_stream_count = p->attr_num;
++	if (single_stream) {
++		if (patch_attrs != temp_attributes) {
++			vgl_fast_memcpy(temp_attributes, attributes, p->attr_num * sizeof(SceGxmVertexAttribute));
++			patch_attrs = temp_attributes;
++		}
++		for (int i = 0; i < p->attr_num; i++)
++			patch_attrs[i].streamIndex = 0;
++		patch_stream_count = 1;
++	}
++	patch_vertex_program(p->vshader->id, patch_attrs, p->attr_num, streams, patch_stream_count, &p->vprog);
++#if defined(HAVE_VERTEX_LAYOUT_CACHE)
++	vertex_layout_cache_insert(p, VERTEX_LAYOUT_ELEMENTS, (uint8_t)index_type, is_packed, is_full_vbo, single_stream, patch_attrs, streams);
++#endif
++#else
+ 	patch_vertex_program(p->vshader->id, attributes, p->attr_num, streams, p->attr_num, &p->vprog);
+-#if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+-	vertex_layout_cache_insert(p, VERTEX_LAYOUT_ELEMENTS, (uint8_t)index_type, is_packed, is_full_vbo, attributes, streams);
+ #endif
+ 	rs_set_vertex_program(p->vprog);
+ 
+@@ -1762,6 +1913,15 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
+ 	upload_uniforms();
+ 
+ 	// Uploading vertex streams
++#if !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
++	if (single_stream) {
++		rs_set_vertex_stream(0, ptrs[0]);
++		if (!p->has_unaligned_attrs) {
++			for (int i = 0; i < p->attr_num; i++)
++				attributes[i].regIndex = i;
++		}
++	} else
++#endif
+ 	for (int i = 0; i < p->attr_num; i++) {
+ 		uint8_t attr_idx = p->attr_map[i];
+ 		GLboolean is_active = (cur_vao->vertex_attrib_state & (1 << attr_idx)) ? GL_TRUE : GL_FALSE;
+@@ -2357,6 +2517,15 @@ void glDeleteProgram(GLuint prog) {
+ 	// Releasing both vertex and fragment programs from sceGxmShaderPatcher
+ 	if (p->status) {
+ 		sceGxmFinish(gxm_context);
++		for (uint8_t k = 0; k < p->fprog_cache_count; k++) {
++			if (p->fprog_cache[k].fprog) {
++				sceGxmShaderPatcherReleaseFragmentProgram(gxm_shader_patcher, p->fprog_cache[k].fprog);
++				p->fprog_cache[k].fprog = NULL;
++			}
++		}
++		p->fprog_cache_count = 0;
++		p->fprog_cache_next = 0;
++		p->fprog = NULL;
+ 		if (p->vert_uniforms) {
+ 			vgl_free(p->vert_uniforms);
+ 			if (p->unif_vbuffer) {
+@@ -2572,6 +2741,9 @@ void glLinkProgram(GLuint progr) {
+ 		return;
+ 	}
+ 	p->status = PROG_LINKED;
++	p->fprog = NULL;
++	p->fprog_cache_count = 0;
++	p->fprog_cache_next = 0;
+ 	
+ 	// Set up uniform buffers
+ 	if (p->vshader->unif_buf_size) {
+@@ -2754,7 +2926,7 @@ void glLinkProgram(GLuint progr) {
+ 	if (p->attr_mode != VGL_ATTRIB_REGULAR) {
+ 		patch_vertex_program(p->vshader->id, p->attr, p->attr_num,
+ 			p->stream, p->attr_mode == VGL_ATTRIB_UNPACKED ? p->attr_num : 1, &p->vprog);
+-		rebuild_frag_shader(p->fshader->id, &p->fprog, (SceGxmProgram *)p->vshader->prog, is_fbo_float ? SCE_GXM_OUTPUT_REGISTER_FORMAT_HALF4 : SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4);
++		p->fprog = resolve_cached_frag_program(p);
+ 		p->is_fbo_float = is_fbo_float;
+ #ifdef HAVE_ACCURATE_MSAA
+ 		p->msaa_mode = VGL_ACTIVE_MSAA_MODE;
+diff --git a/source/framebuffers.c b/source/framebuffers.c
+index fac15d8..25f36f8 100644
+--- a/source/framebuffers.c
++++ b/source/framebuffers.c
+@@ -41,9 +41,9 @@ static void update_framebuffer_msaa(framebuffer *fb, SceGxmMultisampleMode mode)
+ 		return;
+ 	}
+ 
+-	// Finish the current scene before changing its render-target descriptors.
++	// Finish the current scene without restarting it on the descriptors we are about to replace.
+ 	if (fb == in_use_framebuffer) {
+-		glFlush();
++		vgl_end_scene_if_active();
+ 	}
+ 	
+ 	if (fb->target) {
+diff --git a/source/gxm.c b/source/gxm.c
+index 9254de7..8a3f023 100644
+--- a/source/gxm.c
++++ b/source/gxm.c
+@@ -594,6 +594,16 @@ static inline __attribute__((always_inline)) void scene_end(void) {
+ 		sceDisplayWaitVblankStartMulti(vsync_interval);
+ }
+ 
++void vgl_end_scene_if_active(void) {
++	if (needs_end_scene) {
++		scene_end();
++		needs_end_scene = GL_FALSE;
++	}
++	scene_not_flushed = GL_FALSE;
++	in_use_framebuffer = NULL;
++	needs_scene_reset = GL_TRUE;
++}
++
+ // Infected port (patch 0006): sceGxmBeginScene refused (out of memory for the scene's own structures, a bad surface). The
+ // stock code carried on, drew into a scene that was never begun, and later ended it; on the display that left the sync object
+ // unsignalled and hung the console. Now the begin is tried again a few times (a millisecond apart: the previous scene's
+diff --git a/source/shaders/glsl_translator_hdr.h b/source/shaders/glsl_translator_hdr.h
+index 2d57939..cd4844b 100644
+--- a/source/shaders/glsl_translator_hdr.h
++++ b/source/shaders/glsl_translator_hdr.h
+@@ -46,6 +46,16 @@ inline float2 vglMul(float2 v1, float2 v2) { return v1 * v2; }
+ inline float4 vglMul(float4 v1, float v2) { return v1 * v2; }
+ inline float3 vglMul(float3 v1, float v2) { return v1 * v2; }
+ inline float2 vglMul(float2 v1, float v2) { return v1 * v2; }
++inline half4 vglMul(half v1, half4 v2) { return v1 * v2; }
++inline half3 vglMul(half v1, half3 v2) { return v1 * v2; }
++inline half2 vglMul(half v1, half2 v2) { return v1 * v2; }
++inline half vglMul(half v1, half v2) { return v1 * v2; }
++inline half4 vglMul(half4 v1, half4 v2) { return v1 * v2; }
++inline half3 vglMul(half3 v1, half3 v2) { return v1 * v2; }
++inline half2 vglMul(half2 v1, half2 v2) { return v1 * v2; }
++inline half4 vglMul(half4 v1, half v2) { return v1 * v2; }
++inline half3 vglMul(half3 v1, half v2) { return v1 * v2; }
++inline half2 vglMul(half2 v1, half v2) { return v1 * v2; }
+ inline int4 vglMul(int4 v1, int4 v2) { return v1 * v2; }
+ inline int3 vglMul(int3 v1, int3 v2) { return v1 * v2; }
+ inline int2 vglMul(int2 v1, int2 v2) { return v1 * v2; }
+diff --git a/source/shared.h b/source/shared.h
+index 5486c3f..f0fe63e 100644
+--- a/source/shared.h
++++ b/source/shared.h
+@@ -1212,6 +1212,7 @@ extern uint32_t uniform_array_unit; // Current in-use uniform buffer unit
+ extern GLenum orig_depth_test; // Original depth test state (used for depth test invalidation)
+ extern framebuffer *in_use_framebuffer; // Currently in use framebuffer
+ extern uint8_t dirty_framebuffer; // Flag whether current in use framebuffer is invalidated
++void vgl_end_scene_if_active(void); // Ends active GXM scene without starting a new one
+ 
+ // Scissor test shaders
+ extern SceGxmFragmentProgram *scissor_test_fragment_program; // Scissor test fragment program

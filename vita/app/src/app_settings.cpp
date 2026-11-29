@@ -103,13 +103,27 @@ void init() {
     // afterwards in the menu stays. A config.txt override is left alone.
     if (!plat::file_exists(plat::Root::Data, "cpu_clock_500.done")) {
         port::Settings& s = port::settings();
+        bool ok = true;
         if (!s.overridden(port::Key::PerfCpuClock) && s.index(port::Key::PerfCpuClock) == 0u) {
             s.set(port::Key::PerfCpuClock, "500");
-            const bool saved = s.save();
+            ok = s.save();
             plat::logf("settings: perf.cpu_clock 444 in settings.txt was the old default; it is now 500 MHz (%s)",
-                       saved ? "saved" : "NOT saved");
+                       ok ? "saved" : "NOT saved");
         }
-        plat::file_write_all(plat::Root::Data, "cpu_clock_500.done", "1\n", 2);
+        if (ok) plat::file_write_all(plat::Root::Data, "cpu_clock_500.done", "1\n", 2);
+    }
+    // 60 fps is the new default; run BEFORE aa_auto.done so untouched 30 fps settings.txt files match default_[PerfFrameCap]
+    // and adopt_auto_antialiasing() can also upgrade untouched 1.0/1.1 consoles cleanly.
+    if (!plat::file_exists(plat::Root::Data, "frame_cap_60.done")) {
+        port::Settings& s = port::settings();
+        bool ok = true;
+        if (!s.overridden(port::Key::PerfFrameCap) && s.index(port::Key::PerfFrameCap) == 1u) {
+            s.set(port::Key::PerfFrameCap, "60");
+            ok = s.save();
+            plat::logf("settings: perf.frame_cap 30 in settings.txt was the old default; it is now 60 fps (%s)",
+                       ok ? "saved" : "NOT saved");
+        }
+        if (ok) plat::file_write_all(plat::Root::Data, "frame_cap_60.done", "1\n", 2);
     }
     // Anti-aliasing Auto is new in 1.1. The menu of 1.0 wrote every row to settings.txt, so a console that has used the menu holds
     // gfx.antialiasing=off, the old default, and Off would win over Auto for good. Once (the marker file records it): a settings.txt
@@ -117,23 +131,14 @@ void init() {
     // anything else keeps its Off (it may be a choice), and so does a real FXAA or MSAA choice. A config.txt override is left alone.
     if (!plat::file_exists(plat::Root::Data, "aa_auto.done")) {
         port::Settings& s = port::settings();
+        bool ok = true;
         if (s.adopt_auto_antialiasing()) {
-            const bool saved = s.save();
-            plat::logf("settings: gfx.antialiasing off in settings.txt was the old default; it is now Auto (%s)", saved ? "saved" : "NOT saved");
+            ok = s.save();
+            plat::logf("settings: gfx.antialiasing off in settings.txt was the old default; it is now Auto (%s)", ok ? "saved" : "NOT saved");
         }
-        plat::file_write_all(plat::Root::Data, "aa_auto.done", "1\n", 2);
+        if (ok) plat::file_write_all(plat::Root::Data, "aa_auto.done", "1\n", 2);
     }
-    // 60 fps is the new default; upgrade untouched 30 fps settings.txt files once so existing consoles get 60 fps too.
-    if (!plat::file_exists(plat::Root::Data, "frame_cap_60.done")) {
-        port::Settings& s = port::settings();
-        if (!s.overridden(port::Key::PerfFrameCap) && s.index(port::Key::PerfFrameCap) == 1u) {
-            s.set(port::Key::PerfFrameCap, "60");
-            const bool saved = s.save();
-            plat::logf("settings: perf.frame_cap 30 in settings.txt was the old default; it is now 60 fps (%s)",
-                       saved ? "saved" : "NOT saved");
-        }
-        plat::file_write_all(plat::Root::Data, "frame_cap_60.done", "1\n", 2);
-    }
+    port::settings().mark_started();
     log_non_default();
 }
 

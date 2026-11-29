@@ -77,6 +77,9 @@ void apply_config_defaults() {
     // 40): 15 % fewer vertex and index bytes a frame in a mission, identical pictures on the PC replay. Not yet timed on the
     // console; gl_compact_vertices=0 in config.txt turns it off. The renderer's own default stays off (desktop builds).
     app::config_default("GL_COMPACT_VERTICES", "1");
+    // Forward explicit config.txt gl_msaa= override into GlRenderer so selective per-FBO MSAA honours it.
+    if (const char* msaa = app::cfg_get("gl_msaa"); msaa != nullptr && *msaa != '\0')
+        app::config_default("GL_MSAA_OVERRIDE", msaa);
 }
 
 plat::GlParams gl_params_from_config() {
