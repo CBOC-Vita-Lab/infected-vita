@@ -1,5 +1,6 @@
 #include "infected_tuning.hpp"
 #include "infected_bot.hpp"
+#include "infected_controls.hpp"
 
 #include "profile.hpp"
 #include "settings/port_settings.hpp"
@@ -58,6 +59,7 @@ void tuning_install(Runtime &runtime) {
     std::fprintf(stderr, "[tune] gameplay settings: perf.enemy_density and perf.view_distance are usable in the menu\n");
     install_kill_hook(runtime);
     bot::install(runtime);
+    controls::install(runtime);
 }
 
 // ---- view distance ---------------------------------------------------------------------------------------------------------
@@ -758,6 +760,7 @@ void tuning_frame(Runtime &runtime, std::uint64_t flip) {
                      tuning_setting(portablekit::port::Key::PerfViewDistance, 100));
     }
     bot::frame(runtime, flip);
+    controls::frame(runtime);
     dump_probe(runtime, flip);
     npc_probe(runtime, flip);
     pool_probe(runtime, flip);

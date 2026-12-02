@@ -1,7 +1,8 @@
-// Host test of the Modern button layout (app/src/pad_layout.h). Build and run on any machine:
-//   g++ -O2 -std=c++17 -I../app/src t_pad_layout_host.cpp -o t_pad_layout_host && ./t_pad_layout_host
+// Host test of the radial deadzone + Modern twin-stick layout (app/src/pad_layout.h). Build and run on any machine:
+//   clang++ -O2 -std=c++17 -Wall -Wextra -Ivita/app/src vita/selftest/t_pad_layout_host.cpp -o /tmp/t_pad_layout_host && /tmp/t_pad_layout_host
 #include "pad_layout.h"
 
+#include <cmath>
 #include <stdio.h>
 
 using namespace padlayout;
@@ -9,62 +10,273 @@ using namespace padlayout;
 static int bad = 0;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); bad++; } } while (0)
 
-static const uint32_t kSelect = 0x1, kStart = 0x8, kUp = 0x10, kSquare = 0x8000, kCircle = 0x2000, kTriangle = 0x1000;
+static const uint32_t kUp = 0x10u;
+
+static bool nearf(float a, float b, float eps = 1e-4f) {
+    return std::fabs(a - b) <= eps;
+}
 
 int main() {
-    State st;
-    // Classic: everything passes through, whatever the stick says.
-    CHECK(apply(st, false, true, kLTrigger | kRTrigger | kCross, 0, 1000) == (kLTrigger | kRTrigger | kCross));
-    CHECK(apply(st, false, true, 0, 128, 2000) == 0);
+    // 1. Classic & Menus passthrough.
+    {
+        State st;
+        Input in;
+        Options opt;
+        opt.modern = false;
+        opt.in_gameplay = true;
+        in.buttons = kLTrigger | kRTrigger | kCross;
+        in.right_y = 0;
+        CHECK(apply(st, in, opt, 1000) == (kLTrigger | kRTrigger | kCross));
 
-    // Modern, idle: nothing.
-    CHECK(apply(st, true, true, 0, 128, 3000) == 0);
-    // Cross, Square, Circle, Triangle, D-pad, START, SELECT keep their meaning.
-    const uint32_t keep = kCross | kSquare | kCircle | kTriangle | kUp | kStart | kSelect;
-    CHECK(apply(st, true, true, keep, 128, 4000) == keep);
-    // L1 -> R, and L is not produced by it.
-    CHECK(apply(st, true, true, kLTrigger, 128, 5000) == kRTrigger);
-    // The right stick up or down opens the map; sideways and the dead zone do not.
-    CHECK(apply(st, true, true, 0, 0, 6000) == kLTrigger);
-    CHECK(apply(st, true, true, 0, 255, 6000) == kLTrigger);
-    CHECK(apply(st, true, true, 0, 40, 6000) == kLTrigger);
-    CHECK(apply(st, true, true, 0, 41, 6000) == 0);
-    CHECK(apply(st, true, true, 0, 215, 6000) == 0);
-    CHECK(apply(st, true, true, 0, 216, 6000) == kLTrigger);
-    // Lock on and the map together: R and L.
-    CHECK(apply(st, true, true, kLTrigger, 0, 7000) == (kRTrigger | kLTrigger));
+        // PSTV in Classic / Menus: L2/R2 OR into LTrigger/RTrigger, extended bits dropped.
+        in.has_ext_triggers = true;
+        in.buttons = kL2 | kR2 | kL3 | kR3 | kStart;
+        CHECK(apply(st, in, opt, 2000) == (kLTrigger | kRTrigger | kStart));
 
-    // R1 without auto-fire: Cross for as long as it is held, and R is not passed on.
-    State a;
-    for (uint64_t t = 100000; t < 500000; t += 8333) CHECK(apply(a, true, false, kRTrigger, 128, t) == kCross);
-    CHECK(apply(a, true, false, 0, 128, 600000) == 0);
-
-    // R1 with auto-fire: starts with a shot, then 50 ms up, 50 ms down...; ten shots in a second.
-    State f;
-    const uint64_t t0 = 1000000;
-    int edges = 0;
-    bool last = false;
-    uint32_t first = apply(f, true, true, kRTrigger, 128, t0);
-    CHECK(first == kCross);
-    for (uint64_t t = t0; t < t0 + 1000000; t += 1000) {
-        const bool down = (apply(f, true, true, kRTrigger, 128, t) & kCross) != 0;
-        if (down && !last) edges++;
-        last = down;
-        CHECK((apply(f, true, true, kRTrigger, 128, t) & kRTrigger) == 0);
+        // Modern in menus (in_gameplay = false): passthrough + state reset.
+        opt.modern = true;
+        opt.in_gameplay = false;
+        in.has_ext_triggers = false;
+        in.buttons = kLTrigger | kRTrigger | kSelect;
+        in.rear_left = true;
+        in.rear_right = true;
+        CHECK(apply(st, in, opt, 3000) == (kLTrigger | kRTrigger | kSelect));
     }
-    CHECK(edges == 10);   // the first press is already down at t0, so 10 down-edges are counted after it starts (t0 itself counts as the first)
-    // Releasing R1 resets the phase: the next press fires at once.
-    CHECK(apply(f, true, true, 0, 128, t0 + 1234567) == 0);
-    CHECK(apply(f, true, true, kRTrigger, 128, t0 + 1234567 + 20000) == kCross);
-    // Cross held by the player together with R1 stays down through the auto-fire gaps.
-    State g;
-    for (uint64_t t = 2000000; t < 2300000; t += 5000) CHECK((apply(g, true, true, kRTrigger | kCross, 128, t) & kCross) != 0);
 
-    // A clock that starts at 0 (the first read of a session) must not wedge the phase.
-    State z;
-    CHECK(apply(z, true, true, kRTrigger, 128, 0) == kCross);
-    CHECK(apply(z, true, true, kRTrigger, 128, 60000) == 0);
-    CHECK(apply(z, true, true, kRTrigger, 128, 110000) == kCross);
+    // 2. Modern live gameplay on handheld Vita.
+    {
+        State st;
+        Options opt;
+        opt.modern = true;
+        opt.in_gameplay = true;
+        opt.auto_fire = true;
+        opt.native_auto_fire = true;
+        opt.twin_stick_hooks = true;
+        opt.rear_touch = true;
+
+        Input in;
+        // Idle.
+        CHECK(apply(st, in, opt, 10000) == 0);
+
+        // Kept buttons.
+        const uint32_t keep = kCross | kSquare | kCircle | kTriangle | kUp | kStart;
+        in.buttons = keep;
+        CHECK(apply(st, in, opt, 11000) == keep);
+
+        // L1 -> Lock-on (kRTrigger); R1 -> Fire (kCross).
+        in.buttons = kLTrigger;
+        CHECK(apply(st, in, opt, 12000) == kRTrigger);
+        in.buttons = kRTrigger;
+        CHECK(apply(st, in, opt, 13000) == kCross);
+        CHECK(is_fire_held(in, opt));
+
+        // Twin-stick hooks active: right_y extremes do NOT open Map.
+        in.buttons = 0;
+        in.right_y = 0;
+        CHECK(apply(st, in, opt, 14000) == 0);
+        in.right_y = 255;
+        CHECK(apply(st, in, opt, 15000) == 0);
+
+        // Fallback when twin_stick_hooks == false: right_y flick opens Map.
+        opt.twin_stick_hooks = false;
+        in.right_y = 40;
+        CHECK(apply(st, in, opt, 16000) == kLTrigger);
+        in.right_y = 41;
+        CHECK(apply(st, in, opt, 16500) == 0);
+        in.right_y = 216;
+        CHECK(apply(st, in, opt, 17000) == kLTrigger);
+        opt.twin_stick_hooks = true;
+        in.right_y = 128;
+
+        // Rear touchpad: rear_right -> Viral Gun (kSquare), rear_left -> Speed Boost (kCircle).
+        in.rear_right = true;
+        CHECK(apply(st, in, opt, 18000) == kSquare);
+        in.rear_right = false;
+        in.rear_left = true;
+        CHECK(apply(st, in, opt, 19000) == kCircle);
+        in.rear_left = true;
+        in.rear_right = true;
+        CHECK(apply(st, in, opt, 20000) == (kSquare | kCircle));
+
+        // Rear touch disabled in settings -> ignored.
+        opt.rear_touch = false;
+        CHECK(apply(st, in, opt, 21000) == 0);
+        opt.rear_touch = true;
+        in.rear_left = false;
+        in.rear_right = false;
+    }
+
+    // 3. SELECT short tap -> 120 ms Map pulse; SELECT+START or long hold -> NO Map pulse.
+    {
+        State st;
+        Options opt;
+        opt.modern = true;
+        opt.in_gameplay = true;
+        opt.twin_stick_hooks = true;
+        Input in;
+
+        // Short tap (100 ms): emits 120 ms kLTrigger pulse after release.
+        in.buttons = kSelect;
+        CHECK(apply(st, in, opt, 100000) == kSelect);
+        CHECK(apply(st, in, opt, 180000) == kSelect);
+        in.buttons = 0;
+        CHECK(apply(st, in, opt, 200000) == kLTrigger);
+        CHECK(apply(st, in, opt, 319999) == kLTrigger);
+        CHECK(apply(st, in, opt, 320000) == 0);
+
+        // Long hold (400 ms >= 350 ms): NO Map pulse on release.
+        in.buttons = kSelect;
+        CHECK(apply(st, in, opt, 500000) == kSelect);
+        in.buttons = 0;
+        CHECK(apply(st, in, opt, 900000) == 0);
+
+        // SELECT + START combo (START pressed while SELECT held): NO Map pulse!
+        in.buttons = kSelect;
+        CHECK(apply(st, in, opt, 1000000) == kSelect);
+        in.buttons = kSelect | kStart;
+        CHECK(apply(st, in, opt, 1050000) == (kSelect | kStart));
+        in.buttons = kStart;
+        CHECK(apply(st, in, opt, 1100000) == kStart);
+        in.buttons = 0;
+        CHECK(apply(st, in, opt, 1150000) == 0);
+
+        // Opening overlay menu during SELECT hold resets tap state (no Map pulse on resume).
+        in.buttons = kSelect;
+        CHECK(apply(st, in, opt, 1200000) == kSelect);
+        opt.in_gameplay = false;
+        CHECK(apply(st, in, opt, 1250000) == kSelect);
+        opt.in_gameplay = true;
+        in.buttons = 0;
+        CHECK(apply(st, in, opt, 1300000) == 0);
+    }
+
+    // 4. PSTV / DS3 / DS4 triggers + swap_triggers.
+    {
+        State st;
+        Options opt;
+        opt.modern = true;
+        opt.in_gameplay = true;
+        opt.native_auto_fire = true;
+        opt.twin_stick_hooks = true;
+
+        Input in;
+        in.has_ext_triggers = true;
+
+        // Default (!swap_triggers): R2 Fire, L2 Lock-on, R1 Viral Gun, L1/L3 Boost, R3 Map.
+        in.buttons = kR2;
+        CHECK(apply(st, in, opt, 10000) == kCross);
+        CHECK(is_fire_held(in, opt));
+        in.buttons = kL2;
+        CHECK(apply(st, in, opt, 11000) == kRTrigger);
+        in.buttons = kRTrigger;
+        CHECK(apply(st, in, opt, 12000) == kSquare);
+        CHECK(!is_fire_held(in, opt));
+        in.buttons = kLTrigger;
+        CHECK(apply(st, in, opt, 13000) == kCircle);
+        in.buttons = kL3;
+        CHECK(apply(st, in, opt, 14000) == kCircle);
+        in.buttons = kR3;
+        CHECK(apply(st, in, opt, 15000) == kLTrigger);
+
+        // Swapped (swap_triggers = true): R1 Fire, L1 Lock-on, R2 Viral Gun, L2/L3 Boost, R3 Map.
+        opt.swap_triggers = true;
+        in.buttons = kRTrigger;
+        CHECK(apply(st, in, opt, 20000) == kCross);
+        CHECK(is_fire_held(in, opt));
+        in.buttons = kLTrigger;
+        CHECK(apply(st, in, opt, 21000) == kRTrigger);
+        in.buttons = kR2;
+        CHECK(apply(st, in, opt, 22000) == kSquare);
+        CHECK(!is_fire_held(in, opt));
+        in.buttons = kL2;
+        CHECK(apply(st, in, opt, 23000) == kCircle);
+        in.buttons = kL3;
+        CHECK(apply(st, in, opt, 24000) == kCircle);
+        in.buttons = kR3;
+        CHECK(apply(st, in, opt, 25000) == kLTrigger);
+    }
+
+    // 5. Radial deadzone rescaling & cardinal independence.
+    {
+        // Center -> zero.
+        StickVec c = radial_deadzone(128, 128, 10);
+        CHECK(nearf(c.x, 0.0f) && nearf(c.y, 0.0f));
+        CHECK(pack_stick_u8(c.x) == 128 && pack_stick_u8(c.y) == 128);
+
+        // Inside 10% deadzone (12/127 = 0.0945 <= 0.10) -> zero.
+        StickVec inside = radial_deadzone(140, 128, 10);
+        CHECK(nearf(inside.x, 0.0f) && nearf(inside.y, 0.0f));
+
+        // Circular boundary: at 15% dz, (0.10, 0.10) has r=0.1414 <= 0.15 (zero),
+        // while (0.12, 0.12) has r=0.1697 > 0.15 (non-zero, smooth!).
+        StickVec diag_in = radial_deadzone(141, 141, 15);   // 13/127 = 0.10236 -> r=0.1448 <= 0.15
+        CHECK(nearf(diag_in.x, 0.0f) && nearf(diag_in.y, 0.0f));
+        StickVec diag_out = radial_deadzone(144, 144, 15);  // 16/127 = 0.12598 -> r=0.1782 > 0.15
+        CHECK(diag_out.x > 0.0f && diag_out.y > 0.0f && nearf(diag_out.x, diag_out.y));
+        CHECK(std::hypot(diag_out.x, diag_out.y) < 0.05f);  // smooth ramp from zero!
+
+        // Cardinal independence & full extremes.
+        StickVec right = radial_deadzone(255, 128, 15);
+        CHECK(nearf(right.x, 1.0f) && right.y == 0.0f);
+        CHECK(pack_stick_u8(right.x) == 255);
+
+        StickVec up = radial_deadzone(128, 0, 15);
+        CHECK(up.x == 0.0f && nearf(up.y, -1.0f));
+        CHECK(pack_stick_u8(up.y) == 0);
+
+        // Full corner (255, 255) clamped to unit circle.
+        StickVec corner = radial_deadzone(255, 255, 10);
+        CHECK(nearf(std::hypot(corner.x, corner.y), 1.0f));
+        CHECK(nearf(corner.x, 0.707107f) && nearf(corner.y, 0.707107f));
+    }
+
+    // 6. Native solid auto-fire vs fallback 15 Hz auto-fire.
+    {
+        Input in;
+        in.buttons = kRTrigger;
+
+        // Native auto-fire: solid kCross (zero gaps!).
+        State nat;
+        Options nopt;
+        nopt.modern = true;
+        nopt.in_gameplay = true;
+        nopt.auto_fire = true;
+        nopt.native_auto_fire = true;
+        for (uint64_t t = 100000; t < 500000; t += 5000) {
+            CHECK((apply(nat, in, nopt, t) & kCross) != 0);
+        }
+
+        // Fallback auto-fire: ~15 Hz (33333 us half-period -> 15 shots in 1 second).
+        State fb;
+        Options fopt;
+        fopt.modern = true;
+        fopt.in_gameplay = true;
+        fopt.auto_fire = true;
+        fopt.native_auto_fire = false;
+        const uint64_t t0 = 1000000;
+        int edges = 0;
+        bool last = false;
+        CHECK(apply(fb, in, fopt, t0) == kCross);
+        for (uint64_t t = t0; t < t0 + 1000000; t += 1000) {
+            const uint32_t out = apply(fb, in, fopt, t);
+            const bool down = (out & kCross) != 0;
+            if (down && !last) edges++;
+            last = down;
+            CHECK((out & kRTrigger) == 0);
+        }
+        CHECK(edges == 15);
+
+        // Releasing resets phase; next press fires immediately.
+        in.buttons = 0;
+        CHECK(apply(fb, in, fopt, t0 + 1234567) == 0);
+        in.buttons = kRTrigger;
+        CHECK(apply(fb, in, fopt, t0 + 1234567 + 15000) == kCross);
+
+        // Legacy 6-arg overload still works cleanly.
+        State leg;
+        CHECK(apply(leg, true, true, kLTrigger, 0, 1000) == (kRTrigger | kLTrigger));
+        CHECK(apply(leg, false, true, kLTrigger | kRTrigger, 0, 2000) == (kLTrigger | kRTrigger));
+    }
 
     printf(bad ? "FAILED (%d)\n" : "OK\n", bad);
     return bad ? 1 : 0;

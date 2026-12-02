@@ -94,10 +94,15 @@ are estimates.
 
 | Option | Values (default in bold) | What it does |
 | --- | --- | --- |
-| **Button layout** | **Modern**, Classic | **Modern** is a shooter layout for the Vita's shoulder buttons: **R** fires (the PSP's Cross), **L** locks on and strafes (the PSP's R), and **the right stick up or down** opens the map (the PSP's L). Every other button keeps its PSP meaning, so Cross still fires too. **Classic** is the PSP layout unchanged. |
-| **Hold to fire** | **On**, Off | With the Modern layout, holding **R** keeps firing (ten shots a second) instead of one shot per press. |
+| **Button layout** | **Modern**, Classic | **Modern** turns live gameplay into a twin-stick shooter (while game menus keep the standard PSP buttons): the **left stick** moves and strafes in 360°, the **right stick** aims the camera, **R** (or **R2** on PSTV/DS3/DS4) fires, **L** (or **L2**) locks on and strafes, and tapping **SELECT** (or **R3**) opens the map. **Classic** is the PSP layout unchanged. |
+| **Hold to fire** | **On**, Off | With the Modern layout, holding the fire button keeps shooting continuously instead of requiring a tap per shot. |
+| **Aim sensitivity** | Low, **Medium**, High, Very High | How quickly the right stick turns and pitches the camera in Modern twin-stick gameplay. |
+| **Invert Y** | **Off**, On | Flips the vertical (pitch) direction of the right stick in Modern twin-stick gameplay. |
+| **Stick deadzone** | 5%, **10%**, 15%, 20% | Circular radial deadzone with smooth rescaling applied to both sticks in all modes, eliminating stick drift without square-axis snapping. |
+| **Rear touch** | **On**, Off | On a handheld PS Vita in Modern gameplay, tapping the upper-right rear touchpad fires the viral gun (**Square**) and the upper-left activates speed boost (**Circle**). Outer and lower edges are ignored to avoid accidental palm touches. |
+| **Swap triggers** | **Off**, On | On PSTV or a paired DS3/DS4 controller in Modern gameplay, swaps **L1/R1** and **L2/R2** so the bumpers fire and lock on while the triggers activate viral gun and speed boost. |
 
-The left stick is the PSP's analog nub in both layouts. None of the controls options cost any speed.
+See [CONTROLS.md](CONTROLS.md) for the full handheld and PSTV/DS3/DS4 button tables. None of the controls options cost any speed.
 
 ## Speed features that are always on
 

@@ -1,55 +1,225 @@
-// pad_layout.h - the "Modern" button layout: what the Vita's buttons mean to a game that only knows the PSP's.
+// pad_layout.h - radial stick deadzone + Modern twin-stick shooter remapping (Vita handheld & PSTV/DS3/DS4).
 // Header only and free of platform calls, so the app's pad reader (app_platform_hooks.cpp) and the host test
-// (selftest/t_pad_layout_host.cpp) run the same code.
-//
-// The game reads Cross for the pistol, Square for the viral gun, R to lock on and strafe, L to open the map. That is a PSP
-// layout: both triggers sit under the index fingers, so firing means taking a thumb off the stick. "Modern" is the shooter
-// convention on a handheld that has two shoulder buttons and a second stick:
-//   R1 (Vita R)  -> fire (PSP Cross), repeating while held when auto-fire is on
-//   L1 (Vita L)  -> lock on and strafe (PSP R)
-//   right stick up or down -> the map (PSP L), because the game has no camera to turn and the stick is otherwise unused
-// Everything else (Cross, Square, Circle, Triangle, the D-pad, START, SELECT, the left stick) is left alone, so the old Cross
-// still fires. "Classic" returns the buttons unchanged.
+// (selftest/t_pad_layout_host.cpp) run the exact same code.
 #pragma once
 
-#include <stdint.h>
+#include <cmath>
+#include <cstdint>
 
 namespace padlayout {
 
-// PSP bit layout (the same as plat::PadButton; repeated here so the header stands alone).
+// PSP bit layout (matches plat::PadButton; repeated here so the header stands alone).
+constexpr uint32_t kSelect   = 0x00000001u;
+constexpr uint32_t kStart    = 0x00000008u;
 constexpr uint32_t kLTrigger = 0x00000100u;
 constexpr uint32_t kRTrigger = 0x00000200u;
-constexpr uint32_t kCross = 0x00004000u;
+constexpr uint32_t kTriangle = 0x00001000u;
+constexpr uint32_t kCircle   = 0x00002000u;
+constexpr uint32_t kCross    = 0x00004000u;
+constexpr uint32_t kSquare   = 0x00008000u;
+constexpr uint32_t kPspMask  = 0x0000FFFFu;
 
-constexpr uint64_t kAutoFireHalfPeriodUs = 50000;   // 50 ms down, 50 ms up: ten shots a second, the rate the game takes a press per shot at
-constexpr uint8_t kStickLow = 40;                   // right stick y at or below this (up) or at or above kStickHigh (down) is a flick
-constexpr uint8_t kStickHigh = 216;
+// Extended Vita / PSTV button bits above the 16-bit PSP range (matches plat::PadButton).
+constexpr uint32_t kL2       = 0x00020000u;
+constexpr uint32_t kR2       = 0x00040000u;
+constexpr uint32_t kL3       = 0x00080000u;
+constexpr uint32_t kR3       = 0x00100000u;
 
-struct State {
-    bool fire_down = false;       // R1 was down at the last read
-    uint64_t fire_since_us = 0;   // when it went down: the phase of the auto-fire
+constexpr uint64_t kAutoFireHalfPeriodUs = 33333;   // ~15 Hz fallback pulse (33.3 ms down, 33.3 ms up), synced to 30 Hz game loop
+constexpr uint64_t kSelectTapMaxUs       = 350000;  // SELECT pressed & released < 350 ms (without START) -> Map pulse
+constexpr uint64_t kMapPulseUs           = 120000;  // 120 ms Map pulse so the 30 Hz game reliably samples it
+constexpr uint8_t  kStickLow             = 40;      // fallback right stick y flick thresholds (when twin_stick_hooks == false)
+constexpr uint8_t  kStickHigh            = 216;
+
+struct StickVec {
+    float x = 0.0f;
+    float y = 0.0f;
 };
 
-// `raw`: the Vita's buttons as PSP bits. `right_y`: 0..255 (128 centre, 0 up). Returns what the game is shown.
-inline uint32_t apply(State& st, bool modern, bool auto_fire, uint32_t raw, uint8_t right_y, uint64_t now_us) {
-    if (!modern) {
-        st.fire_down = false;
-        return raw;
+// Maps raw 0..255 stick axes (128 = center, x < 0 Left, y < 0 Up) into a circular radial deadzone with smooth rescaling.
+inline StickVec radial_deadzone(uint8_t raw_x, uint8_t raw_y, uint8_t deadzone_pct) {
+    float nx = (static_cast<float>(raw_x) - 128.0f) / 127.0f;
+    float ny = (static_cast<float>(raw_y) - 128.0f) / 127.0f;
+    if (nx < -1.0f) nx = -1.0f;
+    if (ny < -1.0f) ny = -1.0f;
+
+    float dz = static_cast<float>(deadzone_pct) * 0.01f;
+    if (dz < 0.0f) dz = 0.0f;
+    if (dz > 0.90f) dz = 0.90f;
+
+    const float r = std::hypot(nx, ny);
+    if (r <= dz || r <= 1e-6f) {
+        return {0.0f, 0.0f};
     }
-    uint32_t out = raw & ~(kLTrigger | kRTrigger);
-    if (raw & kLTrigger) out |= kRTrigger;
-    if (right_y <= kStickLow || right_y >= kStickHigh) out |= kLTrigger;
-    if (raw & kRTrigger) {
+    float mag = (r - dz) / (1.0f - dz);
+    if (mag > 1.0f) mag = 1.0f;
+    const float scale = mag / r;
+    return {nx * scale, ny * scale};
+}
+
+// Packs a normalized (-1..+1) stick axis back to PSP 0..255 (128 = center).
+inline uint8_t pack_stick_u8(float v) {
+    if (v <= -1.0f) return 0u;
+    if (v >= 1.0f) return 255u;
+    const float scaled = 128.0f + v * (v < 0.0f ? 128.0f : 127.0f);
+    const int iv = static_cast<int>(scaled + (scaled >= 0.0f ? 0.5f : -0.5f));
+    if (iv <= 0) return 0u;
+    if (iv >= 255) return 255u;
+    return static_cast<uint8_t>(iv);
+}
+
+struct Input {
+    uint32_t buttons = 0;           // plat::PadButton bits (PSP bits + kL2/kR2/kL3/kR3)
+    uint8_t right_y = 128;          // 0..255 (128 center); used only when !options.twin_stick_hooks
+    bool has_ext_triggers = false;  // true on DS3/DS4 (L1/R1 distinct from L2/R2)
+    bool rear_left = false;         // Vita handheld rear touchpad upper-left zone
+    bool rear_right = false;        // Vita handheld rear touchpad upper-right zone
+};
+
+struct Options {
+    bool modern = true;             // ControlLayout::Modern
+    bool in_gameplay = true;        // true during live gameplay; false in menus / pause / overlay
+    bool auto_fire = true;          // hold-to-fire enabled
+    bool native_auto_fire = false;  // true when engine hook clears ctrl+0x1E4 -> solid kCross (no pulsing)
+    bool twin_stick_hooks = false;  // true when twin-stick camera hooks are active (do not map right_y -> Map)
+    bool rear_touch = true;         // enable Vita rear touchpad Viral Gun / Speed Boost
+    bool swap_triggers = false;     // on DS3/DS4: swap L1/R1 <-> L2/R2
+};
+
+struct State {
+    bool fire_down = false;          // Primary fire trigger was down at the last read
+    uint64_t fire_since_us = 0;      // When primary fire went down (fallback pulse phase)
+
+    bool select_down = false;        // SELECT currently held in Modern gameplay
+    bool select_saw_start = false;   // START was pressed while SELECT was held (settings menu combo)
+    uint64_t select_since_us = 0;    // When SELECT went down
+    uint64_t map_pulse_until_us = 0; // Active Map pulse end timestamp (0 = none)
+
+    void reset() {
+        fire_down = false;
+        fire_since_us = 0;
+        select_down = false;
+        select_saw_start = false;
+        select_since_us = 0;
+        map_pulse_until_us = 0;
+    }
+};
+
+// Returns true if the player is holding Primary Fire (R1/R2 in Modern gameplay, or Cross).
+inline bool is_fire_held(const Input& in, const Options& opt) {
+    if (in.buttons & kCross) return true;
+    if (!opt.modern || !opt.in_gameplay) return false;
+    if (in.has_ext_triggers) {
+        return opt.swap_triggers ? ((in.buttons & kRTrigger) != 0u) : ((in.buttons & kR2) != 0u);
+    }
+    return (in.buttons & kRTrigger) != 0u;
+}
+
+inline uint32_t apply(State& st, const Input& in, const Options& opt, uint64_t now_us) {
+    if (!opt.modern || !opt.in_gameplay) {
+        st.reset();
+        uint32_t out = in.buttons;
+        if (in.has_ext_triggers) {
+            if (out & kL2) out |= kLTrigger;
+            if (out & kR2) out |= kRTrigger;
+        }
+        return out & kPspMask;
+    }
+
+    uint32_t out = (in.buttons & kPspMask) & ~(kLTrigger | kRTrigger);
+
+    // Track short SELECT tap (< 350 ms, without START) -> 120 ms Map (PSP L) pulse.
+    if (in.buttons & kSelect) {
+        if (!st.select_down) {
+            st.select_down = true;
+            st.select_since_us = now_us;
+            st.select_saw_start = (in.buttons & kStart) != 0u;
+        } else if (in.buttons & kStart) {
+            st.select_saw_start = true;
+        }
+    } else if (st.select_down) {
+        const uint64_t held = now_us >= st.select_since_us ? now_us - st.select_since_us : 0;
+        if (!st.select_saw_start && held < kSelectTapMaxUs) {
+            st.map_pulse_until_us = now_us + kMapPulseUs;
+        }
+        st.select_down = false;
+        st.select_saw_start = false;
+    }
+
+    bool map_trigger = false;
+    if (st.map_pulse_until_us != 0) {
+        if (now_us < st.map_pulse_until_us) {
+            map_trigger = true;
+        } else {
+            st.map_pulse_until_us = 0;
+        }
+    }
+
+    bool fire_trigger = false;
+    bool lock_trigger = false;
+    bool viral_trigger = false;
+    bool boost_trigger = false;
+
+    if (in.has_ext_triggers) {
+        if (!opt.swap_triggers) {
+            fire_trigger  = (in.buttons & kR2) != 0u;
+            lock_trigger  = (in.buttons & kL2) != 0u;
+            viral_trigger = (in.buttons & kRTrigger) != 0u;
+            boost_trigger = ((in.buttons & kLTrigger) != 0u) || ((in.buttons & kL3) != 0u);
+        } else {
+            fire_trigger  = (in.buttons & kRTrigger) != 0u;
+            lock_trigger  = (in.buttons & kLTrigger) != 0u;
+            viral_trigger = (in.buttons & kR2) != 0u;
+            boost_trigger = ((in.buttons & kL2) != 0u) || ((in.buttons & kL3) != 0u);
+        }
+        if (in.buttons & kR3) map_trigger = true;
+    } else {
+        fire_trigger  = (in.buttons & kRTrigger) != 0u;
+        lock_trigger  = (in.buttons & kLTrigger) != 0u;
+        viral_trigger = opt.rear_touch && in.rear_right;
+        boost_trigger = opt.rear_touch && in.rear_left;
+        if (!opt.twin_stick_hooks && (in.right_y <= kStickLow || in.right_y >= kStickHigh)) {
+            map_trigger = true;
+        }
+    }
+
+    if (lock_trigger)  out |= kRTrigger;
+    if (viral_trigger) out |= kSquare;
+    if (boost_trigger) out |= kCircle;
+    if (map_trigger)   out |= kLTrigger;
+
+    if (fire_trigger) {
         if (!st.fire_down) {
             st.fire_down = true;
             st.fire_since_us = now_us;
         }
-        const uint64_t held = now_us >= st.fire_since_us ? now_us - st.fire_since_us : 0;
-        if (!auto_fire || ((held / kAutoFireHalfPeriodUs) & 1u) == 0u) out |= kCross;
+        if (!opt.auto_fire || opt.native_auto_fire) {
+            out |= kCross;
+        } else {
+            const uint64_t held = now_us >= st.fire_since_us ? now_us - st.fire_since_us : 0;
+            if (((held / kAutoFireHalfPeriodUs) & 1u) == 0u) out |= kCross;
+        }
     } else {
         st.fire_down = false;
     }
+
     return out;
+}
+
+// Legacy 6-argument overload (defaults to handheld gameplay without engine twin-stick/native-autofire hooks).
+inline uint32_t apply(State& st, bool modern, bool auto_fire, uint32_t raw, uint8_t right_y, uint64_t now_us) {
+    Input in;
+    in.buttons = raw;
+    in.right_y = right_y;
+    Options opt;
+    opt.modern = modern;
+    opt.in_gameplay = true;
+    opt.auto_fire = auto_fire;
+    opt.native_auto_fire = false;
+    opt.twin_stick_hooks = false;
+    opt.rear_touch = false;
+    opt.swap_triggers = false;
+    return apply(st, in, opt, now_us);
 }
 
 }  // namespace padlayout

@@ -7,7 +7,7 @@ add_subdirectory("${INFECTED_PORTABLEKIT_DIR}" portablekit_fw)
 
 portablekit_add_game(InfectedNative
     PROFILE_DIR "${CMAKE_CURRENT_SOURCE_DIR}"
-    SOURCES host/infected_profile.cpp host/infected_tuning.cpp host/infected_bot.cpp host/lean_count.cpp)
+    SOURCES host/infected_profile.cpp host/infected_tuning.cpp host/infected_bot.cpp host/infected_controls.cpp host/lean_count.cpp)
 
 # The lean recompiled corpus (recomp/lean_gen.py + recomp/build_lib.sh x86 -> liblean_x86.a). Linked in
 # whole: the runtime refers to g_lean_entry only weakly (it also links without a corpus), which would not
