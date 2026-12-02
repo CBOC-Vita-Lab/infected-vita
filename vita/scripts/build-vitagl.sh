@@ -29,8 +29,21 @@ case "$variant" in
   *) echo "unknown variant $variant"; exit 2;;
 esac
 # debug: route sceClibPrintf (vgl_log + shark log) into our file logger (symbol vgl_hook_printf is in the platform layer)
-CCX="arm-vita-eabi-gcc -std=gnu17 -I$VITA_SYSROOT/include"
-CXXX="arm-vita-eabi-g++ -I$VITA_SYSROOT/include"
+OPT_CFLAGS="-O3 -fno-semantic-interposition -fno-unwind-tables -fno-asynchronous-unwind-tables -fomit-frame-pointer -munaligned-access -ffunction-sections -fdata-sections"
+if [ "${VGL_PGO:-}" = "GEN" ]; then
+  OPT_CFLAGS="$OPT_CFLAGS -fprofile-generate -fno-profile-values -fprofile-update=atomic -fprofile-info-section=gcov_info"
+elif [ "${VGL_PGO:-}" = "USE" ]; then
+  if [ -n "${VGL_PGO_DIR:-}" ]; then
+    OPT_CFLAGS="$OPT_CFLAGS -fprofile-use=${VGL_PGO_DIR} -fno-profile-values -fprofile-partial-training -fprofile-correction -Wno-missing-profile"
+  else
+    OPT_CFLAGS="$OPT_CFLAGS -fprofile-use -fno-profile-values -fprofile-partial-training -fprofile-correction -Wno-missing-profile"
+  fi
+fi
+if [ -n "${VGL_EXTRA_CFLAGS:-}" ]; then
+  OPT_CFLAGS="$OPT_CFLAGS ${VGL_EXTRA_CFLAGS}"
+fi
+CCX="arm-vita-eabi-gcc -std=gnu17 -I$VITA_SYSROOT/include $OPT_CFLAGS"
+CXXX="arm-vita-eabi-g++ -I$VITA_SYSROOT/include $OPT_CFLAGS"
 if [ "$variant" = debug ] || [ "$variant" = profile ]; then CCX="$CCX -DsceClibPrintf=vgl_hook_printf"; CXXX="$CXXX -DsceClibPrintf=vgl_hook_printf"; fi
 
 dir=$VITA_WS/build/vitagl-$variant

@@ -104,37 +104,35 @@ set_source_files_properties("${PK}/host/audio/atrac_decoder.cpp" "${PK}/host/mov
                             TARGET_DIRECTORY pk_runtime PROPERTIES COMPILE_OPTIONS "-fno-short-enums")
 # Hot Core-0/Core-2 GE/vertex/texture/kernel/audio TUs benefit substantially from -O3 -funroll-loops auto-vectorization on Cortex-A9.
 # Audited single-owner GPU/GE/audio TUs also disable threadsafe-statics (__cxa_guard_acquire + dmb overhead).
-set_source_files_properties(
+# Use APPEND so atrac_decoder.cpp keeps -fno-short-enums set above.
+set(_pk_hot_general
   "${PK}/src/exec.cpp"
   "${PK}/src/runtime.cpp"
   "${PK}/host/kernel/kernel.cpp"
   "${PK}/host/hle/hle_media.cpp"
   "${PK}/host/hle/hle_threadman.cpp"
+  "${PK}/host/hle/hle_atrac.cpp"
+  "${PK}/host/gpu/ge_worker.cpp"
   "${PK}/host/gpu/texture_decode.cpp"
-  TARGET_DIRECTORY pk_runtime PROPERTIES COMPILE_OPTIONS "-O3;-funroll-loops")
-set_source_files_properties(
+  "${PK}/host/audio/atrac_decoder.cpp")
+set(_pk_hot_single_owner
   "${PK}/host/gpu/ge_state.cpp"
   "${PK}/host/gpu/split_renderer.cpp"
-  "${PK}/host/gpu/triangle_indices.cpp"
   "${PK}/host/audio/sas_core.cpp"
-  "${PK}/host/audio/audio_sink.cpp"
-  TARGET_DIRECTORY pk_runtime PROPERTIES COMPILE_OPTIONS "-O3;-funroll-loops;-fno-threadsafe-statics")
+  "${PK}/host/audio/audio_sink.cpp")
+set_property(SOURCE ${_pk_hot_general} TARGET_DIRECTORY pk_runtime APPEND PROPERTY COMPILE_OPTIONS "-O3;-funroll-loops")
+set_property(SOURCE ${_pk_hot_single_owner} TARGET_DIRECTORY pk_runtime APPEND PROPERTY COMPILE_OPTIONS "-O3;-funroll-loops;-fno-threadsafe-statics")
+set(_pk_pgo_sources ${_pk_hot_general} ${_pk_hot_single_owner})
 if(INFECTED_PGO STREQUAL "GEN")
   set(_pk_pgo_flags "-fprofile-generate;-fno-profile-values;-fprofile-update=atomic;-fprofile-info-section=gcov_info")
-  set_property(SOURCE
-    "${PK}/src/exec.cpp" "${PK}/host/kernel/kernel.cpp" "${PK}/host/hle/hle_media.cpp" "${PK}/host/hle/hle_threadman.cpp"
-    "${PK}/host/gpu/ge_state.cpp" "${PK}/host/gpu/split_renderer.cpp" "${PK}/host/gpu/texture_decode.cpp" "${PK}/host/gpu/triangle_indices.cpp"
-    TARGET_DIRECTORY pk_runtime APPEND PROPERTY COMPILE_OPTIONS "${_pk_pgo_flags}")
+  set_property(SOURCE ${_pk_pgo_sources} TARGET_DIRECTORY pk_runtime APPEND PROPERTY COMPILE_OPTIONS "${_pk_pgo_flags}")
 elseif(INFECTED_PGO STREQUAL "USE")
   if(INFECTED_PGO_DIR)
     set(_pk_pgo_flags "-fprofile-use=${INFECTED_PGO_DIR};-fno-profile-values;-fprofile-partial-training;-fprofile-correction;-Wno-missing-profile")
   else()
     set(_pk_pgo_flags "-fprofile-use;-fno-profile-values;-fprofile-partial-training;-fprofile-correction;-Wno-missing-profile")
   endif()
-  set_property(SOURCE
-    "${PK}/src/exec.cpp" "${PK}/host/kernel/kernel.cpp" "${PK}/host/hle/hle_media.cpp" "${PK}/host/hle/hle_threadman.cpp"
-    "${PK}/host/gpu/ge_state.cpp" "${PK}/host/gpu/split_renderer.cpp" "${PK}/host/gpu/texture_decode.cpp" "${PK}/host/gpu/triangle_indices.cpp"
-    TARGET_DIRECTORY pk_runtime APPEND PROPERTY COMPILE_OPTIONS "${_pk_pgo_flags}")
+  set_property(SOURCE ${_pk_pgo_sources} TARGET_DIRECTORY pk_runtime APPEND PROPERTY COMPILE_OPTIONS "${_pk_pgo_flags}")
 endif()
 # The GE dump reader needs uncompress(); the SDK has no zlib, so a small inflate (src/tiny_zlib.cpp) stands behind a zlib.h shim.
 set_source_files_properties("${PK}/host/gpu/ge_dump.cpp" TARGET_DIRECTORY pk_runtime PROPERTIES
@@ -198,6 +196,21 @@ set_source_files_properties(
   src/vita_neon_memops.cpp
   PROPERTIES COMPILE_OPTIONS "-O3;-fno-exceptions;-fno-unwind-tables;-fno-asynchronous-unwind-tables")
 
+set(_app_pgo_opts)
+if(INFECTED_PGO STREQUAL "GEN")
+  set(_app_pgo_opts "-fprofile-generate;-fno-profile-values;-fprofile-update=atomic;-fprofile-info-section=gcov_info")
+elseif(INFECTED_PGO STREQUAL "USE")
+  if(INFECTED_PGO_DIR)
+    set(_app_pgo_opts "-fprofile-use=${INFECTED_PGO_DIR};-fno-profile-values;-fprofile-partial-training;-fprofile-correction;-Wno-missing-profile")
+  else()
+    set(_app_pgo_opts "-fprofile-use;-fno-profile-values;-fprofile-partial-training;-fprofile-correction;-Wno-missing-profile")
+  endif()
+endif()
+set_property(SOURCE src/vita_rend_arena.cpp APPEND PROPERTY COMPILE_OPTIONS "-O3;-funroll-loops;-fno-threadsafe-statics")
+if(_app_pgo_opts)
+  set_property(SOURCE src/vita_rend_arena.cpp APPEND PROPERTY COMPILE_OPTIONS "${_app_pgo_opts}")
+endif()
+
 set(GL_SOURCES)
 if(NOT INFECTED_NO_GL)
   # The framework's list of the renderer (gl_renderer, shaders, overlay panel, mip chains, PNG, HD textures), minus its EGL platform file.
@@ -213,19 +226,17 @@ if(NOT INFECTED_NO_GL)
     "${PK}/host/gpu/renderer.cpp"
     src/gl_platform_vita.cpp)
   set(_gl_hot_opts "-O3;-funroll-loops;-fno-threadsafe-statics")
-  if(INFECTED_PGO STREQUAL "GEN")
-    list(APPEND _gl_hot_opts "-fprofile-generate;-fno-profile-values;-fprofile-update=atomic;-fprofile-info-section=gcov_info")
-  elseif(INFECTED_PGO STREQUAL "USE")
-    if(INFECTED_PGO_DIR)
-      list(APPEND _gl_hot_opts "-fprofile-use=${INFECTED_PGO_DIR};-fno-profile-values;-fprofile-partial-training;-fprofile-correction;-Wno-missing-profile")
-    else()
-      list(APPEND _gl_hot_opts "-fprofile-use;-fno-profile-values;-fprofile-partial-training;-fprofile-correction;-Wno-missing-profile")
-    endif()
+  if(_app_pgo_opts)
+    list(APPEND _gl_hot_opts ${_app_pgo_opts})
   endif()
   set_source_files_properties(
     "${PK}/host/gpu/gl/gl_renderer.cpp"
+    "${PK}/host/gpu/gl/gl_shaders.cpp"
+    "${PK}/host/gpu/gl/gl_hd_textures.cpp"
     "${PK}/host/gpu/mip_chain.cpp"
     "${PK}/host/gpu/mmpx.cpp"
+    "${PK}/host/gpu/renderer.cpp"
+    src/gl_platform_vita.cpp
     PROPERTIES COMPILE_OPTIONS "${_gl_hot_opts}")
 endif()
 
@@ -243,6 +254,7 @@ add_executable(infected
   "${PROJ_ROOT}/port/host/infected_profile.cpp"
   "${PROJ_ROOT}/port/host/infected_tuning.cpp"      # enemy density and view distance (GameProfile::frame_hook); the profile refers to it
   "${PROJ_ROOT}/port/host/infected_bot.cpp"         # the play-through bot (config.txt `bot=1`, bench=play); the tuning module installs and ticks it
+  "${PROJ_ROOT}/port/host/infected_controls.cpp"    # true twin-stick camera/movement hooks for Modern layout
   "${PK}/host/generated_stub.cpp"
   "${PK}/host/crypto_keys_builtin.cpp"
   "${NIDS_INC}")
@@ -270,6 +282,11 @@ add_library(infected_platform_vita STATIC
   "${VITA_TREE}/platform/vita/gl_vita.cpp")
 target_include_directories(infected_platform_vita PUBLIC "${VITA_TREE}/platform" "${VITA_SYSROOT}/include")
 target_compile_options(infected_platform_vita PRIVATE -Wall -fno-exceptions -fno-rtti -fno-unwind-tables -fno-asynchronous-unwind-tables -Wno-unused-parameter)
+set_property(SOURCE "${VITA_TREE}/platform/vita/platform_vita.cpp" APPEND PROPERTY COMPILE_OPTIONS "-O3;-funroll-loops")
+set_property(SOURCE "${VITA_TREE}/platform/vita/audio_vita.cpp" "${VITA_TREE}/platform/vita/gl_vita.cpp" APPEND PROPERTY COMPILE_OPTIONS "-O3;-funroll-loops;-fno-threadsafe-statics")
+if(_app_pgo_opts)
+  set_property(SOURCE "${VITA_TREE}/platform/vita/platform_vita.cpp" "${VITA_TREE}/platform/vita/audio_vita.cpp" "${VITA_TREE}/platform/vita/gl_vita.cpp" APPEND PROPERTY COMPILE_OPTIONS "${_app_pgo_opts}")
+endif()
 
 target_link_directories(infected PRIVATE "${VITA_SYSROOT}/lib" "${FFMPEG_ROOT}/lib")
 set(FFMPEG_EXTRA_LIBS "")
@@ -309,7 +326,7 @@ set(INFECTED_LTO_JOBS "2" CACHE STRING "Parallel LTO link jobs (-flto=<val>; kit
 if(INFECTED_LEAN_LTO)
   # -frandom-seed: without a fixed seed GCC seeds the LTO partitions from the clock/temporary names, and two links of the same
   # objects differ in a few hundred bytes of code (builder/kit proves the kit's link is byte-identical to this one).
-  target_link_options(infected PRIVATE -flto=${INFECTED_LTO_JOBS} -flto-partition=balanced -frandom-seed=infected -O2 -fno-math-errno -ffp-contract=off
+  target_link_options(infected PRIVATE -flto=${INFECTED_LTO_JOBS} -flto-partition=balanced -frandom-seed=infected -O3 -fno-math-errno -ffp-contract=off
                       -fno-semantic-interposition -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb -fomit-frame-pointer -munaligned-access)
   if(INFECTED_PGO STREQUAL "GEN")
     target_link_options(infected PRIVATE -fprofile-generate -fno-profile-values -fprofile-update=atomic -fprofile-info-section=gcov_info)

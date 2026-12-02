@@ -10,11 +10,29 @@
 #include "app_config.h"
 #include "platform.h"
 
+extern "C" {
+void vglStreamMarkDirty(const void* ptr, uint32_t bytes);
+extern GLboolean vgl_stream_cached __attribute__((weak));
+}
+
 namespace portablekit::gpu::glp {
 namespace {
 Caps g_caps;
 bool g_created = false;
 }  // namespace
+
+void scratch_mark_dirty(const void* ptr, std::size_t bytes) {
+    if (ptr != nullptr && bytes != 0u) {
+        vglStreamMarkDirty(ptr, static_cast<uint32_t>(bytes));
+    }
+}
+
+bool has_cached_stream() noexcept {
+    const GLboolean* volatile cached = &vgl_stream_cached;
+    if (cached != nullptr) return *cached != GL_FALSE;
+    uint32_t stats[6]{};
+    return plat::gl_stream_stats(stats) && stats[0] != 0u;
+}
 
 Caps& caps() { return g_caps; }
 bool has_window() { return true; }

@@ -1,8 +1,8 @@
-// vita_rend_arena.cpp: Lock-free 2-owner segregated slab allocator for Core 2 (ge-walker) and Core 1 (GL).
+// vita_rend_arena.cpp: Lock-free 3-owner segregated slab allocator for Core 2 (ge-walker), Core 3 (ge-decode), and Core 1 (GL).
 //
 // VitaSDK newlib's malloc uses one process-wide SceKernelLwMutex without priority inheritance: lower-priority
 // Core 3 helpers (iso-readahead, hdtex, vitaGL GC) inside malloc stall high-priority Core 2 / Core 1 frames.
-// Each hot owner gets a pre-allocated segregated slab (16 B .. 64 KiB, 24 classes, 8 B header) matched via a
+// Each hot owner gets a pre-allocated segregated slab (16 B .. 256 KiB, 28 classes, 8 B header) matched via a
 // single-cycle ARM TPIDRURO compare. Cross-thread frees push onto a lock-free MPSC intrusive stack drained on
 // the owner's next allocation. Larger blocks and full arenas fall back to __real_malloc.
 //
@@ -29,10 +29,10 @@ int __real_setvbuf(FILE* stream, char* buf, int mode, size_t size);
 namespace {
 
 constexpr uint16_t kMagic = 0xA7E4u;
-constexpr int kClasses = 26;
+constexpr int kClasses = 28;
 constexpr uint32_t kSize[kClasses] = {
     16, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024,
-    1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384, 24576, 32768, 49152, 65536, 98304, 131072
+    1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384, 24576, 32768, 49152, 65536, 98304, 131072, 196608, 262144
 };
 
 struct Hdr {
@@ -189,6 +189,7 @@ struct SlabArena {
 };
 
 SlabArena g_walker_arena;
+SlabArena g_decode_arena;
 SlabArena g_gl_arena;
 std::atomic<int> g_enabled{0};
 
@@ -203,12 +204,14 @@ inline SlabArena* current_owner_arena() noexcept {
     const uintptr_t tp = read_tpidruro();
     if (tp == 0u) return nullptr;
     if (tp == g_walker_arena.owner_tp.load(std::memory_order_relaxed)) return &g_walker_arena;
+    if (tp == g_decode_arena.owner_tp.load(std::memory_order_relaxed)) return &g_decode_arena;
     if (tp == g_gl_arena.owner_tp.load(std::memory_order_relaxed)) return &g_gl_arena;
     return nullptr;
 }
 
 inline SlabArena* owning_arena_of(const void* p) noexcept {
     if (g_walker_arena.owns(p)) return &g_walker_arena;
+    if (g_decode_arena.owns(p)) return &g_decode_arena;
     if (g_gl_arena.owns(p)) return &g_gl_arena;
     return nullptr;
 }
@@ -217,14 +220,19 @@ inline SlabArena* owning_arena_of(const void* p) noexcept {
 
 extern "C" {
 
-int infected_rend_arena_init(size_t walker_bytes, size_t gl_bytes) {
+int infected_rend_arena_init3(size_t walker_bytes, size_t decode_bytes, size_t gl_bytes) {
     const bool w_ok = g_walker_arena.init(walker_bytes, 0);
+    const bool d_ok = g_decode_arena.init(decode_bytes, 2);
     const bool g_ok = g_gl_arena.init(gl_bytes, 1);
-    if (w_ok || g_ok) {
+    if (w_ok || d_ok || g_ok) {
         g_enabled.store(1, std::memory_order_release);
         return 1;
     }
     return 0;
+}
+
+int infected_rend_arena_init(size_t walker_bytes, size_t gl_bytes) {
+    return infected_rend_arena_init3(walker_bytes, 0u, gl_bytes);
 }
 
 void infected_rend_arena_set_enabled(int enabled) {
@@ -238,6 +246,15 @@ void infected_rend_arena_register_walker(void) {
 
 void infected_rend_arena_unregister_walker(void) {
     g_walker_arena.owner_tp.store(0, std::memory_order_release);
+}
+
+void infected_rend_arena_register_decode(void) {
+    const uintptr_t tp = read_tpidruro();
+    if (tp && g_decode_arena.base) g_decode_arena.owner_tp.store(tp, std::memory_order_release);
+}
+
+void infected_rend_arena_unregister_decode(void) {
+    g_decode_arena.owner_tp.store(0, std::memory_order_release);
 }
 
 void infected_rend_arena_register_gl(void) {
@@ -255,6 +272,10 @@ void infected_rend_arena_stats(struct InfectedArenaStats* out) {
     out->walker_fallbacks = g_walker_arena.fallbacks.load(std::memory_order_relaxed);
     out->walker_remote_frees = g_walker_arena.remote_frees.load(std::memory_order_relaxed);
     out->walker_peak_bytes = g_walker_arena.peak_bytes;
+    out->decode_allocs = g_decode_arena.allocs;
+    out->decode_fallbacks = g_decode_arena.fallbacks.load(std::memory_order_relaxed);
+    out->decode_remote_frees = g_decode_arena.remote_frees.load(std::memory_order_relaxed);
+    out->decode_peak_bytes = g_decode_arena.peak_bytes;
     out->gl_allocs = g_gl_arena.allocs;
     out->gl_fallbacks = g_gl_arena.fallbacks.load(std::memory_order_relaxed);
     out->gl_remote_frees = g_gl_arena.remote_frees.load(std::memory_order_relaxed);

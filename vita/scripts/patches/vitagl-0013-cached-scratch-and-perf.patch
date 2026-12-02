@@ -1,0 +1,193 @@
+diff --git a/source/buffers.c b/source/buffers.c
+index 824fef8..f58dac2 100644
+--- a/source/buffers.c
++++ b/source/buffers.c
+@@ -521,7 +521,7 @@ inline void glNamedBufferSubData(GLuint buffer, GLintptr offset, GLsizeiptr size
+ 			vgl_fast_memcpy(ptr + offset, data, size);
+ 			if (gpu_buf->size - size - offset > 0)
+ 				vgl_fast_memcpy(ptr + offset + size, (uint8_t *)gpu_buf->ptr + offset + size, gpu_buf->size - size - offset);
+-			vgl_stream_touch(ptr);
++			vglStreamMarkDirty(ptr, (uint32_t)gpu_buf->size);
+ 		} else
+ #endif
+ 		{
+@@ -548,7 +548,7 @@ inline void glNamedBufferSubData(GLuint buffer, GLintptr offset, GLsizeiptr size
+ 			vgl_fast_memcpy((uint8_t *)gpu_buf->ptr + offset, data, size);
+ 		else
+ 			vgl_wr_copy((uint8_t *)gpu_buf->ptr + offset, data, size);
+-		vgl_stream_touch((uint8_t *)gpu_buf->ptr + offset);
++		vglStreamMarkDirty((uint8_t *)gpu_buf->ptr + offset, (uint32_t)size);
+ #else
+ 		vgl_wr_copy((uint8_t *)gpu_buf->ptr + offset, data, size);
+ #endif
+diff --git a/source/shared.h b/source/shared.h
+index 51303ca..92998a6 100644
+--- a/source/shared.h
++++ b/source/shared.h
+@@ -107,6 +107,7 @@ extern uint32_t circular_data_pool_size;
+ extern GLboolean vgl_stream_cached, vgl_stream_unflushed, vgl_stream_scene_mode;
+ extern uint32_t vgl_stream_scene_flushes;
+ uint8_t *vgl_reserve_stream_pool(uint32_t size);
++uint8_t *vgl_reserve_stream_pool_nodirty(uint32_t size);
+ void vgl_stream_flush(void);
+ void vgl_stream_frame_end(void);
+ void vgl_stream_next_slice(void);
+diff --git a/source/vgl.c b/source/vgl.c
+index 04d666c..b2ffda2 100644
+--- a/source/vgl.c
++++ b/source/vgl.c
+@@ -831,7 +831,8 @@ static uint32_t stream_slice_req = 0, stream_slice = 0;
+ static int stream_mem = 0;
+ static vglCacheFlushFn stream_flush_fn = NULL;
+ static SceUID stream_uid = -1;
+-static uint8_t *stream_base[DISPLAY_MAX_BUFFER_COUNT], *stream_ptr[DISPLAY_MAX_BUFFER_COUNT], *stream_flushed[DISPLAY_MAX_BUFFER_COUNT];
++static uint8_t *stream_base[DISPLAY_MAX_BUFFER_COUNT], *stream_ptr[DISPLAY_MAX_BUFFER_COUNT];
++static uint8_t *stream_dirty_lo[DISPLAY_MAX_BUFFER_COUNT], *stream_dirty_hi[DISPLAY_MAX_BUFFER_COUNT];
+ static uint32_t stream_frame_peak = 0, stream_peak = 0, stream_overruns = 0, stream_overrun_bytes = 0, stream_flushes = 0, stream_flushed_bytes = 0;
+ 
+ void vgl_stream_init(int count) {
+@@ -852,19 +853,19 @@ void vgl_stream_init(int count) {
+ 	sceGxmMapMemory(base, total, SCE_GXM_MEMORY_ATTRIB_READ);
+ 	for (int i = 0; i < count; i++) {
+ 		stream_base[i] = (uint8_t *)base + stream_slice * i;
+-		stream_ptr[i] = stream_flushed[i] = stream_base[i];
++		stream_ptr[i] = stream_dirty_lo[i] = stream_dirty_hi[i] = stream_base[i];
+ 	}
+ 	vgl_stream_cached = GL_TRUE;
+ 	vgl_log("Stream arena: %u bytes per slice, %d slices at 0x%08X, memory kind %d.\n", stream_slice, count, (unsigned)base, stream_mem);
+ }
+ 
+-uint8_t *vgl_reserve_stream_pool(uint32_t size) {
++uint8_t *vgl_reserve_stream_pool_nodirty(uint32_t size) {
+ 	size = (size + 63u) & ~63u;
+-	uint8_t *p = stream_ptr[vgl_circular_idx];
+-	if (p + size <= stream_base[vgl_circular_idx] + stream_slice) {
+-		stream_ptr[vgl_circular_idx] = p + size;
+-		if (stream_mem == VGL_STREAM_CACHED)
+-			vgl_stream_unflushed = GL_TRUE;
++	const int idx = vgl_circular_idx;
++	uint8_t *p = stream_ptr[idx];
++	uint8_t *end = stream_base[idx] + stream_slice;
++	if (p <= end && size <= (uint32_t)(end - p)) {
++		stream_ptr[idx] = p + size;
+ 		return p;
+ 	}
+ 	stream_overruns++;
+@@ -872,12 +873,20 @@ uint8_t *vgl_reserve_stream_pool(uint32_t size) {
+ 	return vgl_reserve_data_pool(size);
+ }
+ 
++uint8_t *vgl_reserve_stream_pool(uint32_t size) {
++	uint8_t *p = vgl_reserve_stream_pool_nodirty(size);
++	if (vgl_stream_is_cached_addr(p))
++		vglStreamMarkDirty(p, (size + 63u) & ~63u);
++	return p;
++}
++
+ void vgl_stream_flush(void) {
+ 	vgl_stream_unflushed = GL_FALSE;
+-	uint8_t *from = stream_flushed[vgl_circular_idx], *to = stream_ptr[vgl_circular_idx];
++	const int idx = vgl_circular_idx;
++	uint8_t *from = stream_dirty_lo[idx], *to = stream_dirty_hi[idx];
+ 	if (to <= from)
+ 		return;
+-	stream_flushed[vgl_circular_idx] = to;
++	stream_dirty_lo[idx] = stream_dirty_hi[idx] = stream_base[idx];
+ 	stream_flushes++;
+ 	stream_flushed_bytes += (uint32_t)(to - from);
+ 	if (stream_flush_fn)
+@@ -889,12 +898,10 @@ void vgl_stream_flush(void) {
+ void vgl_stream_touch(const void *addr) {
+ 	if (!vgl_stream_cached || stream_mem != VGL_STREAM_CACHED)
+ 		return;
+-	uint8_t *a = (uint8_t *)((uintptr_t)addr & ~63u);
+-	if (a >= stream_base[vgl_circular_idx] && a < stream_ptr[vgl_circular_idx]) {
+-		if (a < stream_flushed[vgl_circular_idx])
+-			stream_flushed[vgl_circular_idx] = a;
+-		vgl_stream_unflushed = GL_TRUE;
+-	}
++	const int idx = vgl_circular_idx;
++	uint8_t *a = (uint8_t *)((uintptr_t)addr & ~(uintptr_t)63u);
++	if (a >= stream_base[idx] && a < stream_ptr[idx])
++		vglStreamMarkDirty(a, (uint32_t)(stream_ptr[idx] - a));
+ }
+ 
+ GLboolean vgl_stream_is_cached_addr(const void *addr) {
+@@ -915,11 +922,52 @@ void vgl_stream_frame_end(void) {
+ }
+ 
+ void vgl_stream_next_slice(void) {
+-	if (vgl_stream_cached)
+-		stream_ptr[vgl_circular_idx] = stream_flushed[vgl_circular_idx] = stream_base[vgl_circular_idx];
++	if (vgl_stream_cached) {
++		const int idx = vgl_circular_idx;
++		stream_ptr[idx] = stream_dirty_lo[idx] = stream_dirty_hi[idx] = stream_base[idx];
++		vgl_stream_unflushed = GL_FALSE;
++	}
+ }
+ #endif
+ 
++void vglStreamMarkDirty(const void *ptr, uint32_t bytes) {
++#if !defined(DISABLE_CIRCULAR_POOL) && !defined(CIRCULAR_POOL_SPEEDHACK)
++	if (!vgl_stream_cached || stream_mem != VGL_STREAM_CACHED || !ptr || !bytes)
++		return;
++	const int idx = vgl_circular_idx;
++	const uintptr_t sbase = (uintptr_t)stream_base[idx];
++	const uintptr_t send = sbase + (uintptr_t)stream_slice;
++	const uintptr_t p = (uintptr_t)ptr;
++	if (p < sbase || p >= send)
++		return;
++	uintptr_t lo = p & ~(uintptr_t)63u;
++	if (lo < sbase)
++		lo = sbase;
++	const uintptr_t max_bytes = send - p;
++	const uintptr_t clamped = ((uintptr_t)bytes > max_bytes) ? max_bytes : (uintptr_t)bytes;
++	uintptr_t hi = (p + clamped + (uintptr_t)63u) & ~(uintptr_t)63u;
++	if (hi > send)
++		hi = send;
++	uint8_t *plo = (uint8_t *)lo;
++	uint8_t *phi = (uint8_t *)hi;
++	if (phi <= plo)
++		return;
++	if (stream_dirty_hi[idx] <= stream_dirty_lo[idx]) {
++		stream_dirty_lo[idx] = plo;
++		stream_dirty_hi[idx] = phi;
++	} else {
++		if (plo < stream_dirty_lo[idx])
++			stream_dirty_lo[idx] = plo;
++		if (phi > stream_dirty_hi[idx])
++			stream_dirty_hi[idx] = phi;
++	}
++	vgl_stream_unflushed = GL_TRUE;
++#else
++	(void)ptr;
++	(void)bytes;
++#endif
++}
++
+ void vglSetupStreamArena(uint32_t slice_bytes, int mem, vglCacheFlushFn flush) {
+ #if !defined(DISABLE_CIRCULAR_POOL) && !defined(CIRCULAR_POOL_SPEEDHACK)
+ 	stream_slice_req = slice_bytes;
+@@ -963,6 +1011,10 @@ void vglSetupScratchMemory(GLboolean scratch_for_dynamic, GLboolean scratch_for_
+ }
+ 
+ void *vglAllocFromScratch(size_t size) {
++#if !defined(DISABLE_CIRCULAR_POOL) && !defined(CIRCULAR_POOL_SPEEDHACK)
++	if (vgl_stream_cached)
++		return vgl_reserve_stream_pool_nodirty((uint32_t)size);
++#endif
+ 	return gpu_alloc_mapped_temp(size);
+ }
+ 
+diff --git a/source/vitaGL.h b/source/vitaGL.h
+index 2981bc8..c721bea 100644
+--- a/source/vitaGL.h
++++ b/source/vitaGL.h
+@@ -1434,6 +1434,7 @@ void vglSetupStreamArena(uint32_t slice_bytes, int mem, vglCacheFlushFn flush);
+ void vglSetupCachedStream(uint32_t slice_bytes, vglCacheFlushFn flush);
+ void vglSetStreamFlushAtScene(GLboolean on);
+ void vglFlushStreamArena(void);
++void vglStreamMarkDirty(const void *ptr, uint32_t bytes);
+ void vglGetStreamArenaStats(uint32_t *stats6);
+ 
+ // Single-file in-memory shader pack (VGXPACK1) support.

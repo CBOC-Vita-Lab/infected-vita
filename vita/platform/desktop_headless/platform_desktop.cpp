@@ -540,6 +540,8 @@ bool gl_is_current_thread() { return false; }
 void gl_swap() {}
 void gl_set_vsync(bool) {}
 void gl_pace_stats(PaceStats* out) { if (out) *out = PaceStats{}; }
+bool gl_stream_stats(uint32_t out6[6]) { (void)out6; return false; }
+bool gl_drawcache_stats(uint32_t out4[4]) { (void)out4; return false; }
 void gl_set_present_interval(int) {}
 void gl_shutdown() {}
 void* gl_get_proc(const char*) { return nullptr; }

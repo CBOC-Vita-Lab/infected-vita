@@ -16,6 +16,7 @@
 #include "app_stdio_lock.h"
 #include "app_ui.h"
 #include "platform.h"
+#include "vita_rend_arena.h"
 
 #include "psprecomp/allegrex_context.hpp"
 #include "psprecomp/exec.hpp"
@@ -416,6 +417,21 @@ void report(const char* why) {
                    ls.max_depth, (unsigned long long)sl.locked_calls, (unsigned long long)sl.open_calls, sl.max_wait_us, sl.max_hold_open_us,
                    (unsigned long long)portablekit::IsoImage::reopen_total(), (unsigned long long)portablekit::IsoImage::reopen_failed_total(),
                    (unsigned long long)plat::power_tick_count(), ps.suspends, ps.resumes, ps.mhz_after_resume, c3.probe_tries, c3.late_periods, c3.threads_moved);
+        InfectedArenaStats arena{};
+        infected_rend_arena_stats(&arena);
+        uint32_t s6[6] = {};
+        const bool have_stream = plat::gl_stream_stats(s6);
+        if (arena.enabled || have_stream) {
+            plat::logf("[mem-fast] arena(%s) w=%lu(fb=%lu,pk=%luK) d=%lu(fb=%lu,pk=%luK) gl=%lu(fb=%lu,pk=%luK) rem=%lu | stream(%s) peak=%uK/%uK ovr=%u flushes=%u (%uK)",
+                       arena.enabled ? "on" : "off",
+                       (unsigned long)arena.walker_allocs, (unsigned long)arena.walker_fallbacks, (unsigned long)(arena.walker_peak_bytes >> 10),
+                       (unsigned long)arena.decode_allocs, (unsigned long)arena.decode_fallbacks, (unsigned long)(arena.decode_peak_bytes >> 10),
+                       (unsigned long)arena.gl_allocs, (unsigned long)arena.gl_fallbacks, (unsigned long)(arena.gl_peak_bytes >> 10),
+                       (unsigned long)(arena.walker_remote_frees + arena.decode_remote_frees + arena.gl_remote_frees),
+                       have_stream ? "on" : "off",
+                       (unsigned)(s6[2] >> 10), (unsigned)(s6[0] >> 10),
+                       (unsigned)s6[3], (unsigned)s6[4], (unsigned)(s6[5] >> 10));
+        }
     }
     if (why && strcmp(why, "final") == 0) plat::log_flush();
     else plat::log_request_flush();   // asynchronous flush on the log writer thread: never stall Core 0 on SD card I/O

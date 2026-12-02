@@ -286,19 +286,25 @@ enum PadButton : uint32_t {
     PAD_LTRIGGER = 0x00000100, PAD_RTRIGGER = 0x00000200,
     PAD_TRIANGLE = 0x00001000, PAD_CIRCLE = 0x00002000, PAD_CROSS = 0x00004000, PAD_SQUARE = 0x00008000,
     PAD_HOME = 0x00010000,
+    // Extended Vita / PSTV (DS3/DS4) buttons above the 16-bit PSP range so PSP masks never collide.
+    PAD_L2 = 0x00020000, PAD_R2 = 0x00040000,
+    PAD_L3 = 0x00080000, PAD_R3 = 0x00100000,
 };
 struct PadState {
     uint32_t buttons = 0;                      // PadButton bits
-    uint8_t lx = 128, ly = 128;                // PSP analog stick: 0..255, 128 = centre, y grows downward (same as Vita left stick)
-    uint8_t rx = 128, ry = 128;                // Vita right stick, not visible to a PSP game (kept for debug shortcuts)
+    uint8_t lx = 128, ly = 128;                // Raw Vita left stick: 0..255, 128 = centre, y grows downward
+    uint8_t rx = 128, ry = 128;                // Raw Vita right stick: 0..255, 128 = centre, y grows downward
+    uint8_t lt = 0, rt = 0;                    // DS3/DS4 analog triggers 0..255
+    bool has_ext_triggers = false;             // true when active port is DS3 or DS4 (distinct L1/R1 & L2/R2)
+    bool rear_left = false, rear_right = false; // Vita handheld rear touchpad upper-inner trigger zones
     uint32_t raw_buttons = 0;                  // untouched Vita SceCtrlData::buttons
     uint64_t time_us = 0;                      // now_us() at poll time
 };
-// Vita mapping (sceCtrlPeekBufferPositive2(0, &pad, 1)): SELECT START D-pad TRIANGLE CIRCLE CROSS SQUARE map 1:1 (the bit
-// values are identical on Vita and PSP); the handheld's shoulder buttons arrive as SCE_CTRL_LTRIGGER/RTRIGGER (same bits as
-// the PSP) and DS4/PSTV L1/R1 are OR-ed into PAD_LTRIGGER/PAD_RTRIGGER; L3/R3, volume, headphone etc. are dropped; the PS
-// button (SCE_CTRL_PSBUTTON, only visible when not intercepted) maps to PAD_HOME. Left stick -> lx/ly with a small dead
-// zone of 8 around 128 so a worn stick does not drift the PSP analog (the PSP game applies its own dead zone as well).
+// Vita mapping (sceCtrlPeekBufferPositive2 on the active port): SELECT START D-pad TRIANGLE CIRCLE CROSS SQUARE map 1:1 (the bit
+// values are identical on Vita and PSP). On handheld Vita (`!has_ext_triggers`), L/R map to PAD_LTRIGGER/PAD_RTRIGGER and the
+// rear touchpad upper-inner zones populate rear_left/rear_right. On DS3/DS4 (`has_ext_triggers`), L1/R1 map to
+// PAD_LTRIGGER/PAD_RTRIGGER, L2/R2 (or analog lt/rt >= 64) map to PAD_L2/PAD_R2, and L3/R3 map to PAD_L3/PAD_R3. Sticks are
+// passed raw (0..255) so pad_layout applies the player's configurable radial deadzone. SCE_CTRL_PSBUTTON maps to PAD_HOME.
 // Returns false if the pad could not be read (state is then neutral).
 bool pad_poll(PadState* out);
 // The front touch screen as a button for the settings menu: true once per finger-down inside the top-right corner (about the
@@ -380,6 +386,7 @@ struct GlParams {
     int width = 960, height = 544;
     int msaa = 0;                              // 0 = off, 2 = 2x, 4 = 4x (SCE_GXM_MULTISAMPLE_*), selectable at init
     bool selective_msaa = true;                // HAVE_ACCURATE_MSAA=1: keep display FBO 0 at 1x and let the renderer enable 2x/4x MSAA per-FBO on 3D targets only
+    bool direct_fbo0_msaa = true;              // When selective_msaa=true and msaa>0, also give Display FBO 0 native MSAA for 1-scene direct rendering
     bool vsync = true;                         // vglWaitVblankStart(vsync); false = uncapped, may tear
     int display_buffers = 3;                   // vglSetDisplayBufferCount (3 = triple buffering, 2 = double)
     // vitaGL memory pools. All sizes in MiB; -1 = vitaGL default behaviour for that pool (everything minus threshold).
@@ -406,6 +413,8 @@ struct GlParams {
     // persistent GL_DYNAMIC_DRAW ring buffer must NOT use scratch. vitaGL's own default is true/true; ours is false/true.
     bool scratch_for_dynamic = false;
     bool scratch_for_stream = true;
+    bool unihist{true};                        // VGL_DRAWCACHE_UNIHIST: per-program recent uniform history cache
+    uint32_t cached_stream_kib{3072};          // cached stream arena size per slice in KiB (3 MiB/slice = 9 MiB for 3 slices)
     // Scenes per frame the render targets are created for (vglSetupRenderTargetScenesNum, before vglInit*; GXM's
     // SceGxmRenderTargetParams::scenesPerFrame, "the expected number of scenes per frame"). One for the display target,
     // one for each FBO's target. vitaGL's own default is 1/1. A mission frame draws into some targets twice (the
@@ -429,6 +438,10 @@ struct PaceStats {
     int interval = 1;                                   // the swap interval now: 0 not synchronised, 1 every vblank, 2 every second one
 };
 void gl_pace_stats(PaceStats* out);
+// Cached stream arena stats (vitaGL): [0]=slice_bytes, [1]=frame_peak, [2]=peak, [3]=overruns, [4]=flushes, [5]=flushed_bytes.
+bool gl_stream_stats(uint32_t out6[6]);
+// Draw uniform cache stats (vitaGL): [0]=vertex_copies, [1]=vertex_reuses, [2]=fragment_copies, [3]=fragment_reuses.
+bool gl_drawcache_stats(uint32_t out4[4]);
 // vblanks per presented frame: 0 off, 1 each vblank, 2 every second one (vitaGL's swap interval, a wait of that many vblanks on its
 // display queue). Replaces gl_set_vsync's on/off; 2 holds every frame for two vblanks, so it is for a 30 frames a second game.
 void gl_set_present_interval(int vblanks);

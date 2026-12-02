@@ -170,13 +170,13 @@ bool gl_init(const GlParams& p) {
     vglSetCircularPoolSize((uint32_t)p.circular_pool_mib * 1024 * 1024);
     vglSetWriteCopy(1);
     vglSetTextureCopyDma(1);
-    vglSetDrawCaches(VGL_DRAWCACHE_UNIREUSE | VGL_DRAWCACHE_UNIHIST);
+    vglSetDrawCaches(VGL_DRAWCACHE_UNIREUSE | (p.unihist ? VGL_DRAWCACHE_UNIHIST : 0u));
     vglSetUniHistCap(2048);
     vglSetRenderTargetPool(24, 0);
     vglSetFramebufferDetachKeep(GL_TRUE);
     vglSetTiledTargets(1);
-    if (p.scratch_for_stream) {
-        vglSetupCachedStream(2 * 1024 * 1024, nullptr);
+    if (p.scratch_for_stream && p.cached_stream_kib > 0) {
+        vglSetupCachedStream(p.cached_stream_kib * 1024u, nullptr);
         vglSetStreamFlushAtScene(GL_TRUE);
     }
     vglSetDisplayBufferCount(p.display_buffers);
@@ -207,7 +207,10 @@ bool gl_init(const GlParams& p) {
     fm.size = sizeof(fm);
     sceKernelGetFreeMemorySize(&fm);
     const int64_t MiB = 1024 * 1024;
-    const int64_t kInitGxmRamOverhead = (p.scratch_for_stream ? 14 : 8) * MiB;
+    const int64_t stream_arena_bytes = (p.scratch_for_stream && p.cached_stream_kib > 0)
+        ? (int64_t)p.cached_stream_kib * 1024 * (p.display_buffers > 0 ? p.display_buffers : 3)
+        : 0;
+    const int64_t kInitGxmRamOverhead = 8 * MiB + stream_arena_bytes;
     const int64_t kMinUserReserve = 76 * MiB;
     int64_t want_ram_thr = (int64_t)fm.size_user - ((int64_t)p.ram_pool_mib * MiB + kInitGxmRamOverhead);
     if (want_ram_thr < kMinUserReserve) want_ram_thr = fm.size_user > kMinUserReserve ? kMinUserReserve : (int64_t)fm.size_user;
@@ -219,14 +222,15 @@ bool gl_init(const GlParams& p) {
     int cdlg_thr = p.cdlg_pool_mib > 0 ? (int)(0x8C6000 - p.cdlg_pool_mib * MiB) : 0x8C6000;   // 0x8C6000 = SCE_KERNEL_MAX_MAIN_CDIALOG_MEM_SIZE (vitaGL-internal)
     if (cdlg_thr < 0) cdlg_thr = 0;
 
-    // With HAVE_ACCURATE_MSAA=1 (selective_msaa=true), keep Display FBO 0 at 1x MSAA (zero wasted display-surface MSAA fill or
-    // 2x depth buffer on the final blit/HUD) and let GlRenderer enable 2x/4x MSAA selectively on the 3D scene FBO only.
-    const int display_msaa = p.selective_msaa ? 0 : p.msaa;
+    // With HAVE_ACCURATE_MSAA=1 (selective_msaa=true), keep Display FBO 0 at 1x MSAA unless direct_fbo0_msaa is active
+    // with msaa > 0 (so 1-scene direct rendering onto Display FBO 0 gets native hardware MSAA without an offscreen 3D FBO).
+    const int display_msaa = (p.selective_msaa && !(p.direct_fbo0_msaa && p.msaa > 0)) ? 0 : p.msaa;
     SceGxmMultisampleMode ms = display_msaa >= 4 ? SCE_GXM_MULTISAMPLE_4X : (display_msaa >= 2 ? SCE_GXM_MULTISAMPLE_2X : SCE_GXM_MULTISAMPLE_NONE);
-    logf("GL: init %dx%d msaa=%d (display=%d selective=%d) shark=%d(%d/%d/%d) vsync=%d bufs=%d | free before: user=%d KiB cdram=%d KiB phycont=%d KiB | thresholds ram=%d cdram=%d phy=%d cdlg=%d",
-         p.width, p.height, p.msaa, display_msaa, (int)p.selective_msaa, p.shark_opt_level, (int)p.shark_fastmath,
-         (int)p.shark_fastprecision, (int)p.shark_fastint, (int)p.vsync, p.display_buffers, (int)(fm.size_user / 1024),
-         (int)(fm.size_cdram / 1024), (int)(fm.size_phycont / 1024), ram_thr, cdram_thr, phy_thr, cdlg_thr);
+    logf("GL: init %dx%d msaa=%d (display=%d selective=%d direct_fbo0=%d) shark=%d(%d/%d/%d) unihist=%d stream=%u KiB vsync=%d bufs=%d | free before: user=%d KiB cdram=%d KiB phycont=%d KiB | thresholds ram=%d cdram=%d phy=%d cdlg=%d",
+         p.width, p.height, p.msaa, display_msaa, (int)p.selective_msaa, (int)p.direct_fbo0_msaa, p.shark_opt_level, (int)p.shark_fastmath,
+         (int)p.shark_fastprecision, (int)p.shark_fastint, (int)p.unihist, (unsigned)p.cached_stream_kib, (int)p.vsync,
+         p.display_buffers, (int)(fm.size_user / 1024), (int)(fm.size_cdram / 1024), (int)(fm.size_phycont / 1024),
+         ram_thr, cdram_thr, phy_thr, cdlg_thr);
     uint64_t t0 = now_us();
     GLboolean fallback = vglInitWithCustomThreshold(p.legacy_pool_bytes, p.width, p.height, ram_thr, cdram_thr, phy_thr, cdlg_thr, ms);
     uint64_t dt = now_us() - t0;
@@ -315,6 +319,21 @@ void gl_pace_stats(PaceStats* out) {
     out->v3 = g_bins[3].load(std::memory_order_relaxed);
     out->v4 = g_bins[4].load(std::memory_order_relaxed);
     out->interval = g_present_interval.load(std::memory_order_relaxed);
+}
+bool gl_stream_stats(uint32_t out6[6]) {
+    if (!out6 || !g_gl_ready.load(std::memory_order_acquire)) return false;
+    vglGetStreamArenaStats(out6);
+    return true;
+}
+bool gl_drawcache_stats(uint32_t out4[4]) {
+    if (!out4 || !g_gl_ready.load(std::memory_order_acquire)) return false;
+    uint32_t raw[8] = {};
+    vglGetDrawCacheStats(raw);
+    out4[0] = raw[2];
+    out4[1] = raw[3];
+    out4[2] = raw[4];
+    out4[3] = raw[5];
+    return true;
 }
 // vitaGL keeps one swap interval for the display queue thread (vsync_interval, sceDisplayWaitVblankStartMulti(interval) after each
 // frame is put on screen); defer the vitaGL call to gl_swap() so calling from Core 0 never races with Core 1.

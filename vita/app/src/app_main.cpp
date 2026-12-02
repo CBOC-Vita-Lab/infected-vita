@@ -86,6 +86,8 @@ void apply_config_defaults() {
     // 40): 15 % fewer vertex and index bytes a frame in a mission, identical pictures on the PC replay. Not yet timed on the
     // console; gl_compact_vertices=0 in config.txt turns it off. The renderer's own default stays off (desktop builds).
     app::config_default("GL_COMPACT_VERTICES", "1");
+    app::config_default("GL_GPU_SKIN", "1");
+    app::config_default("GL_STATIC_VBO", "1");
     // Forward explicit config.txt gl_msaa= override into GlRenderer so selective per-FBO MSAA honours it.
     if (const char* msaa = app::cfg_get("gl_msaa"); msaa != nullptr && *msaa != '\0')
         app::config_default("GL_MSAA_OVERRIDE", msaa);
@@ -97,6 +99,7 @@ plat::GlParams gl_params_from_config(bool safe_mode) {
     p.height = 544;
     p.msaa = safe_mode ? 0 : app::settings::msaa_samples();     // gl_msaa= in config.txt, else gfx.antialiasing
     p.selective_msaa = app::cfg_bool("gl_selective_msaa", true);
+    p.direct_fbo0_msaa = !safe_mode && app::cfg_bool("gl_direct_fbo0", true);
     p.vsync = app::settings::vsync();           // gl_vsync= in config.txt, else perf.frame_cap (off = not synchronised)
     p.display_buffers = (int)app::cfg_int("gl_buffers", 3);
     p.ram_pool_mib = (int)app::cfg_int("gl_ram_pool_mib", 40);
@@ -106,7 +109,12 @@ plat::GlParams gl_params_from_config(bool safe_mode) {
     p.vertex_ring_kib = (int)app::cfg_int("gl_vertex_kib", 2048);
     p.fragment_ring_kib = (int)app::cfg_int("gl_fragment_kib", 1024);
     p.usse_ring_kib = (int)app::cfg_int("gl_usse_kib", 64);
-    p.scratch_for_stream = !safe_mode && app::cfg_bool("gl_cached_stream", true);
+    p.scratch_for_stream = !safe_mode && app::cfg_bool("gl_cached_stream", false);
+    p.unihist = app::cfg_bool("gl_unihist", true);
+    {
+        const int stream_kib = (int)app::cfg_int("gl_cached_stream_kib", 3072);
+        p.cached_stream_kib = stream_kib > 0 ? (uint32_t)stream_kib : 0u;
+    }
     p.shark_opt_level = safe_mode ? 1 : (int)app::cfg_int("gl_shark_opt", 3);
     p.shark_fastmath = app::cfg_bool("gl_shark_fastmath", true);
     p.shark_fastprecision = app::cfg_bool("gl_shark_fastprecision", true);
@@ -211,11 +219,13 @@ int main(int, char**) {
     }
 
     if (!safe_mode && app::cfg_bool("rend_arena", true)) {
-        const size_t walker_bytes = (size_t)app::cfg_int("rend_arena_walker_kib", 8192) * 1024u;
+        const size_t walker_bytes = (size_t)app::cfg_int("rend_arena_walker_kib", 16384) * 1024u;
+        const size_t default_decode_kib = app::cfg_bool("ge_core3_pipe", false) ? 8192u : 0u;
+        const size_t decode_bytes = (size_t)app::cfg_int("rend_arena_decode_kib", (int)default_decode_kib) * 1024u;
         const size_t gl_bytes = (size_t)app::cfg_int("rend_arena_gl_kib", 4096) * 1024u;
-        const int ok = infected_rend_arena_init(walker_bytes, gl_bytes);
-        plat::logf("rend_arena: %s (walker %u KiB, gl %u KiB)", ok ? "on" : "failed",
-                   (unsigned)(walker_bytes / 1024u), (unsigned)(gl_bytes / 1024u));
+        const int ok = infected_rend_arena_init3(walker_bytes, decode_bytes, gl_bytes);
+        plat::logf("rend_arena: %s (walker %u KiB, decode %u KiB, gl %u KiB)", ok ? "on" : "failed",
+                   (unsigned)(walker_bytes / 1024u), (unsigned)(decode_bytes / 1024u), (unsigned)(gl_bytes / 1024u));
     }
 
     app::settings::init();   // settings.txt (the in-game menu's file) before vitaGL: the multisampling is read from it
@@ -415,8 +425,9 @@ int main(int, char**) {
         struct InfectedArenaStats as{};
         infected_rend_arena_stats(&as);
         if (as.enabled) {
-            plat::logf("rend_arena: walker allocs=%u peak=%u KiB remote=%u fallback=%u | gl allocs=%u peak=%u KiB remote=%u fallback=%u",
+            plat::logf("rend_arena: walker allocs=%u peak=%u KiB remote=%u fallback=%u | decode allocs=%u peak=%u KiB remote=%u fallback=%u | gl allocs=%u peak=%u KiB remote=%u fallback=%u",
                        (unsigned)as.walker_allocs, (unsigned)(as.walker_peak_bytes / 1024u), (unsigned)as.walker_remote_frees, (unsigned)as.walker_fallbacks,
+                       (unsigned)as.decode_allocs, (unsigned)(as.decode_peak_bytes / 1024u), (unsigned)as.decode_remote_frees, (unsigned)as.decode_fallbacks,
                        (unsigned)as.gl_allocs, (unsigned)(as.gl_peak_bytes / 1024u), (unsigned)as.gl_remote_frees, (unsigned)as.gl_fallbacks);
         }
     }

@@ -1140,6 +1140,38 @@ SceTouchData g_touch_data{};
 int g_touch_rc = 0;
 bool g_touch_valid = false;
 
+bool g_back_touch_started = false;
+uint64_t g_back_touch_stamp_us = 0;
+SceTouchData g_back_touch_data{};
+int g_back_touch_rc = 0;
+bool g_back_touch_valid = false;
+
+void poll_rear_touch(uint64_t now, bool* rear_left, bool* rear_right) {
+    *rear_left = false;
+    *rear_right = false;
+    TbSpinGuard guard(g_touch_lock);
+    if (!g_back_touch_started) {
+        g_back_touch_started = true;
+        sceTouchSetSamplingState(SCE_TOUCH_PORT_BACK, SCE_TOUCH_SAMPLING_STATE_START);
+    }
+    if (!g_back_touch_valid || (now - g_back_touch_stamp_us) >= kHwPollCacheUs) {
+        memset(&g_back_touch_data, 0, sizeof(g_back_touch_data));
+        g_back_touch_rc = sceTouchPeek(SCE_TOUCH_PORT_BACK, &g_back_touch_data, 1);
+        g_back_touch_stamp_us = now;
+        g_back_touch_valid = (g_back_touch_rc >= 0);
+    }
+    if (g_back_touch_rc < 1) return;
+    // Standard 1920 x 1088 back touch coordinates: upper-inner left & right zones avoid accidental palm grips.
+    for (unsigned i = 0; i < g_back_touch_data.reportNum && i < SCE_TOUCH_MAX_REPORT; ++i) {
+        const int x = g_back_touch_data.report[i].x;
+        const int y = g_back_touch_data.report[i].y;
+        if (y >= 100 && y <= 660) {
+            if (x >= 180 && x <= 860) *rear_left = true;
+            if (x >= 1060 && x <= 1740) *rear_right = true;
+        }
+    }
+}
+
 void refresh_port_info_locked(uint64_t now) {
     if (g_port_info_ok && (now - g_port_info_us) < kPortInfoCacheUs) return;
     SceCtrlPortInfo info{};
@@ -1192,8 +1224,10 @@ bool pad_poll(PadState* out) {
     SceCtrlData d;
     memset(&d, 0, sizeof(d));
     bool got = false;
+    int active_port = -1;
     for (int i = 0; i < cand_count; ++i) {
         if (sceCtrlPeekBufferPositive2(cands[i], &d, 1) > 0) {
+            active_port = cands[i];
             got = true;
             break;
         }
@@ -1210,18 +1244,41 @@ bool pad_poll(PadState* out) {
         g_pad_cache.valid = false;
         return false;
     }
+
+    uint8_t port_type = SCE_CTRL_TYPE_PHY;
+    if (g_port_info_ok && active_port >= 0 && active_port <= 4) {
+        port_type = g_port_info.port[active_port];
+    }
+    const bool ext_triggers = (port_type == SCE_CTRL_TYPE_DS3 || port_type == SCE_CTRL_TYPE_DS4);
+    out->has_ext_triggers = ext_triggers;
+    out->lt = d.lt;
+    out->rt = d.rt;
     out->raw_buttons = d.buttons;
-    uint32_t b = d.buttons & (PAD_SELECT | PAD_START | PAD_UP | PAD_RIGHT | PAD_DOWN | PAD_LEFT | PAD_LTRIGGER | PAD_RTRIGGER |
+
+    uint32_t b = d.buttons & (PAD_SELECT | PAD_START | PAD_UP | PAD_RIGHT | PAD_DOWN | PAD_LEFT |
                               PAD_TRIANGLE | PAD_CIRCLE | PAD_CROSS | PAD_SQUARE);
-    if (d.buttons & SCE_CTRL_L1) b |= PAD_LTRIGGER;
-    if (d.buttons & SCE_CTRL_R1) b |= PAD_RTRIGGER;
+    if (ext_triggers) {
+        // On DS3/DS4 via sceCtrlPeekBufferPositive2, L1/R1 are bumpers and L2/R2 (which share 0x100/0x200 with
+        // handheld LTRIGGER/RTRIGGER) are triggers. Keep L1/R1 and L2/R2 distinct.
+        if (d.buttons & SCE_CTRL_L1) b |= PAD_LTRIGGER;
+        if (d.buttons & SCE_CTRL_R1) b |= PAD_RTRIGGER;
+        if ((d.buttons & SCE_CTRL_L2) || d.lt >= 64) b |= PAD_L2;
+        if ((d.buttons & SCE_CTRL_R2) || d.rt >= 64) b |= PAD_R2;
+    } else {
+        if (d.buttons & (SCE_CTRL_LTRIGGER | SCE_CTRL_L1)) b |= PAD_LTRIGGER;
+        if (d.buttons & (SCE_CTRL_RTRIGGER | SCE_CTRL_R1)) b |= PAD_RTRIGGER;
+        poll_rear_touch(poll_us, &out->rear_left, &out->rear_right);
+    }
+    if (d.buttons & SCE_CTRL_L3) b |= PAD_L3;
+    if (d.buttons & SCE_CTRL_R3) b |= PAD_R3;
     if (d.buttons & SCE_CTRL_PSBUTTON) b |= PAD_HOME;
     out->buttons = b;
-    auto dz = [](uint8_t v) -> uint8_t { return (v > 120 && v < 136) ? 128 : v; };
-    out->lx = dz(d.lx);
-    out->ly = dz(d.ly);
-    out->rx = dz(d.rx);
-    out->ry = dz(d.ry);
+
+    // Pass raw stick coordinates (0..255); pad_layout applies the player's configurable radial deadzone.
+    out->lx = d.lx;
+    out->ly = d.ly;
+    out->rx = d.rx;
+    out->ry = d.ry;
     g_pad_cache.state = *out;
     g_pad_cache.stamp_us = poll_us;
     g_pad_cache.valid = true;

@@ -4,6 +4,7 @@
 #include "app_config.h"
 #include "app_hd_movie.h"
 #include "app_settings.h"
+#include "infected_controls.hpp"
 #include "pad_layout.h"
 
 #include "audio/audio_sink.hpp"
@@ -69,29 +70,28 @@ void* io_thread_start(void (*fn)(void*), void* arg, const char* name, int core, 
 }
 void gw_pin_current(int core) { (void)plat::thread_set_core(nullptr, core); }
 
-// The way out of the game: START+SELECT+L+R held for 0.7 s, or the PS button when the system lets the application see it. The pad
-// read of the guest (executor thread) turns it into a normal stop of the scheduler; the watchdog thread (app_status.cpp) is the
-// way out when the guest does not read the pad any more.
-constexpr uint32_t kQuitCombo = plat::PAD_START | plat::PAD_SELECT | plat::PAD_LTRIGGER | plat::PAD_RTRIGGER;
+// The way out of the game: START+SELECT+L+R (or L2+R2 on PSTV) held for 0.7 s, or the PS button when the system lets the
+// application see it. The pad read of the guest (executor thread) turns it into a normal stop of the scheduler; the watchdog
+// thread (app_status.cpp) is the way out when the guest does not read the pad any more.
+constexpr uint32_t kQuitFace = plat::PAD_START | plat::PAD_SELECT;
+constexpr uint32_t kQuitShoulders = plat::PAD_LTRIGGER | plat::PAD_RTRIGGER;
+constexpr uint32_t kQuitTriggers = plat::PAD_L2 | plat::PAD_R2;
 uint64_t g_combo_since_us = 0;
 
 // The controls layout (settings controls.layout; the mapping itself is in pad_layout.h).
 padlayout::State g_layout;
 
-uint32_t apply_layout(uint32_t raw, uint8_t right_y, uint64_t now_us) {
-    namespace port = portablekit::port;
-    // The settings menu has its own buttons (L and R turn its pages, Cross changes a value): it reads the pad through this reader,
-    // so while it is open the Vita's buttons pass through unchanged.
-    const bool modern = port::control_layout() == port::ControlLayout::Modern && !portablekit::overlay_host::menu().is_open();
-    return padlayout::apply(g_layout, modern, port::auto_fire(), raw, right_y, now_us);
-}
-
 bool pad_read(portablekit::PadSample& out) {
+    namespace port = portablekit::port;
     plat::PadState s;
     if (!plat::pad_poll(&s)) return false;
     app::settings::poll_touch();   // the top-right corner of the touch screen opens the settings menu
     const uint64_t now = s.time_us ? s.time_us : plat::now_us();
-    if ((s.buttons & kQuitCombo) == kQuitCombo || (s.buttons & plat::PAD_HOME) != 0) {
+
+    const bool quit_lr = ((s.buttons & kQuitShoulders) == kQuitShoulders) ||
+                         (s.has_ext_triggers && (s.buttons & kQuitTriggers) == kQuitTriggers);
+    const bool quit_combo = ((s.buttons & kQuitFace) == kQuitFace) && quit_lr;
+    if (quit_combo || (s.buttons & plat::PAD_HOME) != 0) {
         if (g_combo_since_us == 0) g_combo_since_us = now;
         if ((s.buttons & plat::PAD_HOME) != 0 || now - g_combo_since_us >= 700000ull) {
             portablekit::Kernel& k = portablekit::kernel();
@@ -103,11 +103,57 @@ bool pad_read(portablekit::PadSample& out) {
     } else {
         g_combo_since_us = 0;
     }
-    out.buttons = apply_layout(s.buttons, s.ry, now);
-    out.analog_x = s.lx;
-    out.analog_y = s.ly;
-    out.right_x = s.rx;
-    out.right_y = s.ry;
+
+    const uint8_t dz_pct = port::stick_deadzone_percent();
+    const padlayout::StickVec left = padlayout::radial_deadzone(s.lx, s.ly, dz_pct);
+    const padlayout::StickVec right = padlayout::radial_deadzone(s.rx, s.ry, dz_pct);
+    const uint8_t packed_rx = padlayout::pack_stick_u8(right.x);
+    const uint8_t packed_ry = padlayout::pack_stick_u8(right.y);
+
+    // The settings menu has its own buttons (L and R turn its pages, Left/Right changes a value): it reads the pad through this
+    // reader, so while it is open (or outside live gameplay) the Vita's buttons pass through unchanged.
+    const bool modern = port::control_layout() == port::ControlLayout::Modern;
+    const bool menu_open = portablekit::overlay_host::menu().is_open();
+    const bool in_gameplay = infected::controls::is_live_gameplay();
+    const bool hooks = infected::controls::hooks_installed();
+
+    padlayout::Input pin;
+    pin.buttons = s.buttons;
+    pin.right_y = packed_ry;
+    pin.has_ext_triggers = s.has_ext_triggers;
+    pin.rear_left = s.rear_left;
+    pin.rear_right = s.rear_right;
+
+    padlayout::Options popt;
+    popt.modern = modern;
+    popt.in_gameplay = in_gameplay && !menu_open;
+    popt.auto_fire = port::auto_fire();
+    popt.native_auto_fire = hooks && popt.modern && popt.in_gameplay && popt.auto_fire;
+    popt.twin_stick_hooks = hooks;
+    popt.rear_touch = port::rear_touch();
+    popt.swap_triggers = port::swap_triggers();
+
+    out.buttons = padlayout::apply(g_layout, pin, popt, now);
+
+    const bool fire_held = !menu_open && padlayout::is_fire_held(pin, popt);
+    infected::controls::set_live_input(
+        menu_open ? 0.0f : left.x,
+        menu_open ? 0.0f : left.y,
+        menu_open ? 0.0f : right.x,
+        menu_open ? 0.0f : right.y,
+        fire_held);
+
+    // In unlocked Modern twin-stick gameplay, zero the PSP analog stick so CPSPStndController does not tank-turn
+    // Officer Stevens from Left Stick X while the engine hook drives true 360-degree strafe + movement.
+    if (modern && !menu_open && hooks && infected::controls::is_unlocked_gameplay()) {
+        out.analog_x = 128u;
+        out.analog_y = 128u;
+    } else {
+        out.analog_x = padlayout::pack_stick_u8(left.x);
+        out.analog_y = padlayout::pack_stick_u8(left.y);
+    }
+    out.right_x = packed_rx;
+    out.right_y = packed_ry;
     return true;
 }
 
