@@ -17,6 +17,8 @@ struct StdioLockStats {
     uint32_t max_wait_us = 0;    // the longest a caller waited for the lock
     uint32_t max_hold_open_us = 0;   // the longest an open or close held it
 };
-void stdio_lock_configure(bool stdio_on, bool fopen_on);
+void stdio_lock_configure(bool stdio_on, bool fopen_on, bool timing_on = false);
+void stdio_lock_acquire();
+void stdio_lock_release();
 StdioLockStats stdio_lock_stats();
 }  // namespace app

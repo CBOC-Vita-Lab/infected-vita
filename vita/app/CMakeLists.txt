@@ -44,7 +44,12 @@ set(LIVEAREA_DIR "${CMAKE_BINARY_DIR}/livearea" CACHE PATH "generated LiveArea t
 set(RETROFLOW_DIR "${CMAKE_BINARY_DIR}/retroflow" CACHE PATH "RetroFlow pictures (COVERS/Homebrew/<id>.png, BACKGROUNDS/Homebrew/<id>.png); the app copies them to ux0:data/RetroFlow/ on its first start when RetroFlow is installed")
 set(NEWLIB_HEAP_MIB "176" CACHE STRING "_newlib_heap_size_user in MiB (see src/app_memory.cpp for the budget)")
 set(INFECTED_TEXT_PAD 0 CACHE STRING "bytes of padding in .text (build.sh sets it so vita-elf-create finds room after the code segment)")
-set(INFECTED_SHADER_CACHE_DIR "" CACHE PATH "a vitaGL shader cache (the shader_cache folder of a run: v3/v/XX/*.gxp, v3/f/XX/*.gxp; a 1.0 cache with v2/ goes through vita/scripts/shader-cache-to-v3.sh first) to ship in the VPK; it is copied to ux0:data/infected/shader_cache on the first start")
+set(INFECTED_SHADER_CACHE_DIR "" CACHE PATH "a vitaGL shader cache (the shader_cache folder of a run: v3/v/XX/*.gxp, v3/f/XX/*.gxp; a 1.0 cache with v2/ goes through vita/scripts/shader-cache-to-v3.sh first) to ship in the VPK; packed into shaders.vgxpack when INFECTED_PACK_SHADERS=ON")
+option(INFECTED_PACK_SHADERS "Pack shipped shader cache into single-file VGXPACK1 (shaders.vgxpack) for <0.2s RAM warm-up" ON)
+set(INFECTED_PGO "OFF" CACHE STRING "Profile-guided optimisation mode: OFF | GEN | USE")
+set(INFECTED_PGO_DIR "" CACHE PATH "Merged .gcda directory when INFECTED_PGO=USE")
+set(INFECTED_ORDER_LD "" CACHE FILEPATH "Optional GNU ld --section-ordering-file (order.ld) from vita/scripts/gen_order_ld.py")
+option(INFECTED_SAMPLER_FORVM "Force-link weak SceKernel*ForVM imports for on-console 1 ms PC/LR sampling (requires CapUnlocker)" OFF)
 set(INFECTED_NO_GL OFF CACHE BOOL "build without the GL renderer (headless logging renderer only)")
 
 if(VITAGL_VARIANT STREQUAL "release")
@@ -68,11 +73,14 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 # -fshort-enums is the vitasdk default and the whole runtime is built with it; FFmpeg headers are only seen by the two decoder TUs
 # (atrac_decoder.cpp, avc_decoder.cpp), which are compiled with -fno-short-enums (see below).
-set(ARCH_FLAGS "-mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb")
+set(ARCH_FLAGS "-mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb -fomit-frame-pointer -munaligned-access -ffunction-sections -fdata-sections")
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${ARCH_FLAGS} -O2 -g")
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${ARCH_FLAGS} -O2 -g -fno-math-errno -fno-rtti")
 set(CMAKE_ASM_FLAGS "${CMAKE_ASM_FLAGS} -mfpu=neon -mfloat-abi=hard")
 set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,-q -Wl,--no-enum-size-warning")
+if(NOT INFECTED_PGO STREQUAL "GEN")
+  set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,--gc-sections")
+endif()
 
 # ---------------------------------------------------------------------------------------------------- PortableKit
 set(PORTABLEKIT_BUILD_RUNTIME_LIBRARY ON CACHE BOOL "" FORCE)
@@ -95,19 +103,39 @@ target_include_directories(pk_runtime PRIVATE "${FFMPEG_ROOT}/include" "${VITA_S
 set_source_files_properties("${PK}/host/audio/atrac_decoder.cpp" "${PK}/host/movie/avc_decoder.cpp"
                             TARGET_DIRECTORY pk_runtime PROPERTIES COMPILE_OPTIONS "-fno-short-enums")
 # Hot Core-0/Core-2 GE/vertex/texture/kernel/audio TUs benefit substantially from -O3 -funroll-loops auto-vectorization on Cortex-A9.
+# Audited single-owner GPU/GE/audio TUs also disable threadsafe-statics (__cxa_guard_acquire + dmb overhead).
 set_source_files_properties(
   "${PK}/src/exec.cpp"
   "${PK}/src/runtime.cpp"
   "${PK}/host/kernel/kernel.cpp"
   "${PK}/host/hle/hle_media.cpp"
   "${PK}/host/hle/hle_threadman.cpp"
-  "${PK}/host/gpu/ge_state.cpp"
   "${PK}/host/gpu/texture_decode.cpp"
+  TARGET_DIRECTORY pk_runtime PROPERTIES COMPILE_OPTIONS "-O3;-funroll-loops")
+set_source_files_properties(
+  "${PK}/host/gpu/ge_state.cpp"
   "${PK}/host/gpu/split_renderer.cpp"
   "${PK}/host/gpu/triangle_indices.cpp"
   "${PK}/host/audio/sas_core.cpp"
   "${PK}/host/audio/audio_sink.cpp"
-  TARGET_DIRECTORY pk_runtime PROPERTIES COMPILE_OPTIONS "-O3;-funroll-loops")
+  TARGET_DIRECTORY pk_runtime PROPERTIES COMPILE_OPTIONS "-O3;-funroll-loops;-fno-threadsafe-statics")
+if(INFECTED_PGO STREQUAL "GEN")
+  set(_pk_pgo_flags "-fprofile-generate;-fno-profile-values;-fprofile-update=atomic;-fprofile-info-section=gcov_info")
+  set_property(SOURCE
+    "${PK}/src/exec.cpp" "${PK}/host/kernel/kernel.cpp" "${PK}/host/hle/hle_media.cpp" "${PK}/host/hle/hle_threadman.cpp"
+    "${PK}/host/gpu/ge_state.cpp" "${PK}/host/gpu/split_renderer.cpp" "${PK}/host/gpu/texture_decode.cpp" "${PK}/host/gpu/triangle_indices.cpp"
+    TARGET_DIRECTORY pk_runtime APPEND PROPERTY COMPILE_OPTIONS "${_pk_pgo_flags}")
+elseif(INFECTED_PGO STREQUAL "USE")
+  if(INFECTED_PGO_DIR)
+    set(_pk_pgo_flags "-fprofile-use=${INFECTED_PGO_DIR};-fno-profile-values;-fprofile-partial-training;-fprofile-correction;-Wno-missing-profile")
+  else()
+    set(_pk_pgo_flags "-fprofile-use;-fno-profile-values;-fprofile-partial-training;-fprofile-correction;-Wno-missing-profile")
+  endif()
+  set_property(SOURCE
+    "${PK}/src/exec.cpp" "${PK}/host/kernel/kernel.cpp" "${PK}/host/hle/hle_media.cpp" "${PK}/host/hle/hle_threadman.cpp"
+    "${PK}/host/gpu/ge_state.cpp" "${PK}/host/gpu/split_renderer.cpp" "${PK}/host/gpu/texture_decode.cpp" "${PK}/host/gpu/triangle_indices.cpp"
+    TARGET_DIRECTORY pk_runtime APPEND PROPERTY COMPILE_OPTIONS "${_pk_pgo_flags}")
+endif()
 # The GE dump reader needs uncompress(); the SDK has no zlib, so a small inflate (src/tiny_zlib.cpp) stands behind a zlib.h shim.
 set_source_files_properties("${PK}/host/gpu/ge_dump.cpp" TARGET_DIRECTORY pk_runtime PROPERTIES
                             COMPILE_DEFINITIONS "PORTABLEKIT_HAS_ZLIB=1" INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/src/zlib_shim")
@@ -128,6 +156,9 @@ add_custom_command(OUTPUT "${NIDS_INC}"
 # ---------------------------------------------------------------------------------------------------- the application
 set(APP_SOURCES
   src/app_main.cpp
+  src/app_adhoc_vita.cpp
+  src/app_boot_guard.cpp
+  src/app_livearea_sync.cpp
   src/app_config.cpp
   src/app_log.cpp
   src/app_stdio_lock.cpp
@@ -147,7 +178,25 @@ set(APP_SOURCES
   src/sha256_stream.cpp
   src/tiny_zlib.cpp
   src/app_glue.cpp
+  src/vita_fasttls.c
+  src/vita_rend_arena.cpp
+  src/vita_neon_memops.cpp
+  src/vita_runtime_fixes.cpp
+  src/vita_diag_tstat.cpp
+  src/vita_pgo_rt.cpp
   src/text_pad.cpp)
+set_source_files_properties(
+  src/vita_fasttls.c
+  PROPERTIES COMPILE_OPTIONS "-fno-unwind-tables;-fno-asynchronous-unwind-tables")
+set_source_files_properties(
+  src/vita_rend_arena.cpp
+  src/vita_runtime_fixes.cpp
+  src/vita_diag_tstat.cpp
+  src/vita_pgo_rt.cpp
+  PROPERTIES COMPILE_OPTIONS "-fno-exceptions;-fno-unwind-tables;-fno-asynchronous-unwind-tables")
+set_source_files_properties(
+  src/vita_neon_memops.cpp
+  PROPERTIES COMPILE_OPTIONS "-O3;-fno-exceptions;-fno-unwind-tables;-fno-asynchronous-unwind-tables")
 
 set(GL_SOURCES)
 if(NOT INFECTED_NO_GL)
@@ -163,11 +212,21 @@ if(NOT INFECTED_NO_GL)
   list(APPEND GL_SOURCES
     "${PK}/host/gpu/renderer.cpp"
     src/gl_platform_vita.cpp)
+  set(_gl_hot_opts "-O3;-funroll-loops;-fno-threadsafe-statics")
+  if(INFECTED_PGO STREQUAL "GEN")
+    list(APPEND _gl_hot_opts "-fprofile-generate;-fno-profile-values;-fprofile-update=atomic;-fprofile-info-section=gcov_info")
+  elseif(INFECTED_PGO STREQUAL "USE")
+    if(INFECTED_PGO_DIR)
+      list(APPEND _gl_hot_opts "-fprofile-use=${INFECTED_PGO_DIR};-fno-profile-values;-fprofile-partial-training;-fprofile-correction;-Wno-missing-profile")
+    else()
+      list(APPEND _gl_hot_opts "-fprofile-use;-fno-profile-values;-fprofile-partial-training;-fprofile-correction;-Wno-missing-profile")
+    endif()
+  endif()
   set_source_files_properties(
     "${PK}/host/gpu/gl/gl_renderer.cpp"
     "${PK}/host/gpu/mip_chain.cpp"
     "${PK}/host/gpu/mmpx.cpp"
-    PROPERTIES COMPILE_OPTIONS "-O3;-funroll-loops")
+    PROPERTIES COMPILE_OPTIONS "${_gl_hot_opts}")
 endif()
 
 # renderer.cpp's default_window_title() reads this generated header (portablekit_add_game makes it for the desktop port)
@@ -210,7 +269,7 @@ add_library(infected_platform_vita STATIC
   "${VITA_TREE}/platform/vita/audio_vita.cpp"
   "${VITA_TREE}/platform/vita/gl_vita.cpp")
 target_include_directories(infected_platform_vita PUBLIC "${VITA_TREE}/platform" "${VITA_SYSROOT}/include")
-target_compile_options(infected_platform_vita PRIVATE -Wall -fno-exceptions -fno-rtti -Wno-unused-parameter)
+target_compile_options(infected_platform_vita PRIVATE -Wall -fno-exceptions -fno-rtti -fno-unwind-tables -fno-asynchronous-unwind-tables -Wno-unused-parameter)
 
 target_link_directories(infected PRIVATE "${VITA_SYSROOT}/lib" "${FFMPEG_ROOT}/lib")
 set(FFMPEG_EXTRA_LIBS "")
@@ -219,7 +278,29 @@ if(FFMPEG_VARIANT STREQUAL "pt")
 endif()
 # The lean library: g_lean_entry is only a WEAK reference of the runtime (exec.cpp), which does not pull an archive member by itself,
 # so the table is forced in with -u, and --whole-archive is not needed (every thunk is reached through the table).
-target_link_options(infected PRIVATE "LINKER:-u,g_lean_entry" "LINKER:-u,g_lean_entry_count")
+# Preserve VitaSDK startup symbols under -Wl,--gc-sections.
+target_link_options(infected PRIVATE
+  "LINKER:-u,g_lean_entry" "LINKER:-u,g_lean_entry_count"
+  "LINKER:-u,_newlib_heap_size_user"
+  "LINKER:-u,sceUserMainThreadName"
+  "LINKER:-u,sceUserMainThreadPriority"
+  "LINKER:-u,sceUserMainThreadStackSize"
+  "LINKER:-u,sceUserMainThreadCpuAffinityMask")
+if(INFECTED_TEXT_PAD GREATER 0)
+  target_link_options(infected PRIVATE "LINKER:-u,infected_text_pad")
+endif()
+if(INFECTED_SAMPLER_FORVM)
+  target_link_options(infected PRIVATE
+    "LINKER:-u,sceKernelSuspendThreadForVM"
+    "LINKER:-u,sceKernelResumeThreadForVM"
+    "LINKER:-u,sceKernelGetThreadContextForVM")
+endif()
+if(INFECTED_ORDER_LD AND EXISTS "${INFECTED_ORDER_LD}")
+  target_link_options(infected PRIVATE "LINKER:--section-ordering-file,${INFECTED_ORDER_LD}")
+endif()
+if(INFECTED_PGO STREQUAL "GEN")
+  target_compile_definitions(infected PRIVATE INFECTED_PGO_GEN=1)
+endif()
 # INFECTED_LEAN_LTO: LEAN_LIB is the link-time-optimisation archive (build_lib.sh with LEAN_LTO=1). The link then compiles the
 # game's code as one program, with the lean flags (no fused multiply-add: the guest has none) and two jobs. Only the lean
 # objects carry GIMPLE; the rest of the application is linked as before.
@@ -229,7 +310,16 @@ if(INFECTED_LEAN_LTO)
   # -frandom-seed: without a fixed seed GCC seeds the LTO partitions from the clock/temporary names, and two links of the same
   # objects differ in a few hundred bytes of code (builder/kit proves the kit's link is byte-identical to this one).
   target_link_options(infected PRIVATE -flto=${INFECTED_LTO_JOBS} -flto-partition=balanced -frandom-seed=infected -O2 -fno-math-errno -ffp-contract=off
-                      -fno-semantic-interposition -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb)
+                      -fno-semantic-interposition -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb -fomit-frame-pointer -munaligned-access)
+  if(INFECTED_PGO STREQUAL "GEN")
+    target_link_options(infected PRIVATE -fprofile-generate -fno-profile-values -fprofile-update=atomic -fprofile-info-section=gcov_info)
+  elseif(INFECTED_PGO STREQUAL "USE")
+    if(INFECTED_PGO_DIR)
+      target_link_options(infected PRIVATE "-fprofile-use=${INFECTED_PGO_DIR}" -fno-profile-values -fprofile-partial-training -fprofile-correction -Wno-missing-profile)
+    else()
+      target_link_options(infected PRIVATE -fprofile-use -fno-profile-values -fprofile-partial-training -fprofile-correction -Wno-missing-profile)
+    endif()
+  endif()
 endif()
 # libgcc and libstdc++ decide whether the program has threads by a WEAK reference to pthread_cancel (gthr-posix.h,
 # __gthread_active_p). Nothing references it strongly, so in a static link it stayed 0 and the C++ runtime ran
@@ -246,12 +336,23 @@ target_link_options(infected PRIVATE "LINKER:-u,pthread_cancel" "LINKER:-u,pthre
   "LINKER:-u,pthread_cond_init" "LINKER:-u,pthread_cond_destroy" "LINKER:-u,pthread_create" "LINKER:-u,pthread_join"
   "LINKER:-u,pthread_detach" "LINKER:-u,pthread_equal" "LINKER:-u,pthread_self" "LINKER:-u,sched_yield"
   "LINKER:-u,pthread_mutexattr_init" "LINKER:-u,pthread_mutexattr_settype" "LINKER:-u,pthread_mutexattr_destroy")
-# One lock around the stdio calls that write and the ones that open and close files (src/app_stdio_lock.cpp): newlib's FILE is not
-# safe for two threads here. --wrap redirects every caller, the libraries included.
+# One lock around the stdio calls that write and the ones that open and close files (src/app_stdio_lock.cpp), plus
+# Wave 1 fast-TLS (vita_fasttls.c), 2-owner Core 2/Core 1 slab arena (vita_rend_arena.cpp), Cortex-A9 NEON memops
+# (vita_neon_memops.cpp), and VitaSDK runtime fixes (vita_runtime_fixes.cpp).
 target_link_options(infected PRIVATE
   "LINKER:--wrap,printf" "LINKER:--wrap,vprintf" "LINKER:--wrap,puts" "LINKER:--wrap,putchar" "LINKER:--wrap,fprintf"
   "LINKER:--wrap,vfprintf" "LINKER:--wrap,fputs" "LINKER:--wrap,fputc" "LINKER:--wrap,putc" "LINKER:--wrap,fwrite"
-  "LINKER:--wrap,fflush" "LINKER:--wrap,fopen" "LINKER:--wrap,freopen" "LINKER:--wrap,fdopen" "LINKER:--wrap,fclose")
+  "LINKER:--wrap,fflush" "LINKER:--wrap,fopen" "LINKER:--wrap,freopen" "LINKER:--wrap,fdopen" "LINKER:--wrap,fclose"
+  "LINKER:--wrap,__getreent" "LINKER:--wrap,pte_osTlsGetValue" "LINKER:--wrap,__emutls_get_address"
+  "LINKER:--wrap,malloc" "LINKER:--wrap,free" "LINKER:--wrap,realloc" "LINKER:--wrap,calloc" "LINKER:--wrap,setvbuf"
+  "LINKER:--wrap,memcpy" "LINKER:--wrap,memmove" "LINKER:--wrap,memset"
+  "LINKER:--wrap,__aeabi_memcpy" "LINKER:--wrap,__aeabi_memcpy4" "LINKER:--wrap,__aeabi_memcpy8"
+  "LINKER:--wrap,__aeabi_memmove" "LINKER:--wrap,__aeabi_memmove4" "LINKER:--wrap,__aeabi_memmove8"
+  "LINKER:--wrap,__aeabi_memset" "LINKER:--wrap,__aeabi_memset4" "LINKER:--wrap,__aeabi_memset8"
+  "LINKER:--wrap,__aeabi_memclr" "LINKER:--wrap,__aeabi_memclr4" "LINKER:--wrap,__aeabi_memclr8"
+  "LINKER:--wrap,pte_osSemaphoreCancellablePend"
+  "LINKER:--wrap,__sfp" "LINKER:--wrap,__sfp_lock_acquire" "LINKER:--wrap,__sfp_lock_release"
+  "LINKER:--wrap,remove" "LINKER:--wrap,_lseek_r" "LINKER:--wrap,pthread_create")
 add_custom_command(TARGET infected POST_BUILD
   COMMAND sh -c "if ${CMAKE_NM} \"$1\" | grep -E '^ +w (pthread_|sched_)'; then echo 'error: pthread functions above are weak and undefined: add them to the -u list (vita/app/CMakeLists.txt)'; exit 1; fi" sh "$<TARGET_FILE:infected>"
   VERBATIM)
@@ -280,6 +381,10 @@ target_link_libraries(infected PRIVATE
   SceSysmodule_stub
   SceVideodec_stub
   SceCommonDialog_stub
+  SceNet_stub
+  SceNetCtl_stub
+  ScePspnetAdhoc_stub
+  SceNetAdhocMatching_stub
   SceAppMgr_stub
   SceAppUtil_stub
   SceKernelModulemgr_stub
@@ -288,18 +393,34 @@ target_link_libraries(infected PRIVATE
   SceRtc_stub
   SceProcessmgr_stub
   m)
+if(INFECTED_PGO STREQUAL "GEN")
+  target_link_libraries(infected PRIVATE gcov)
+endif()
 
 # ---------------------------------------------------------------------------------------------------- package
 set(sfo_flags "-d PARENTAL_LEVEL=1 -d ATTRIBUTE2=${VITA_ATTRIBUTE2}")
 set(VITA_MKSFOEX_FLAGS "${sfo_flags}" CACHE STRING "vita-mksfoex flags" FORCE)
 set(SHADER_CACHE_FILES "")
+set(_shader_pack_target "")
 if(INFECTED_SHADER_CACHE_DIR AND IS_DIRECTORY "${INFECTED_SHADER_CACHE_DIR}")
   file(GLOB_RECURSE _gxp RELATIVE "${INFECTED_SHADER_CACHE_DIR}" "${INFECTED_SHADER_CACHE_DIR}/*.gxp")
-  foreach(f ${_gxp})
-    list(APPEND SHADER_CACHE_FILES FILE "${INFECTED_SHADER_CACHE_DIR}/${f}" "shader_cache/${f}")
-  endforeach()
   list(LENGTH _gxp _gxp_count)
-  message(STATUS "shader cache: ${_gxp_count} compiled shaders from ${INFECTED_SHADER_CACHE_DIR} go into the VPK")
+  if(INFECTED_PACK_SHADERS AND _gxp_count GREATER 0)
+    set(SHADER_PACK_FILE "${CMAKE_CURRENT_BINARY_DIR}/shaders.vgxpack")
+    add_custom_command(OUTPUT "${SHADER_PACK_FILE}"
+      COMMAND python3 "${VITA_TREE}/scripts/pack_shaders.py" "${INFECTED_SHADER_CACHE_DIR}" "${SHADER_PACK_FILE}"
+      DEPENDS "${VITA_TREE}/scripts/pack_shaders.py"
+      COMMENT "Packing ${_gxp_count} shaders into VGXPACK1 (${SHADER_PACK_FILE})")
+    add_custom_target(shader_pack DEPENDS "${SHADER_PACK_FILE}")
+    set(_shader_pack_target shader_pack)
+    list(APPEND SHADER_CACHE_FILES FILE "${SHADER_PACK_FILE}" "shader_cache/shaders.vgxpack")
+    message(STATUS "shader cache: packing ${_gxp_count} compiled shaders from ${INFECTED_SHADER_CACHE_DIR} into shader_cache/shaders.vgxpack")
+  else()
+    foreach(f ${_gxp})
+      list(APPEND SHADER_CACHE_FILES FILE "${INFECTED_SHADER_CACHE_DIR}/${f}" "shader_cache/${f}")
+    endforeach()
+    message(STATUS "shader cache: ${_gxp_count} compiled shaders from ${INFECTED_SHADER_CACHE_DIR} go into the VPK")
+  endif()
 endif()
 # The list of shader programs the game draws with (renderer flags, one per line; gl_renderer's prepare_variants()). Shipped as
 # shader_cache/variants.txt, it lets a first start compile and link every program while the game boots instead of at the
@@ -337,3 +458,6 @@ vita_create_vpk(infected.vpk ${VITA_TITLEID} infected.self
   ${RETROFLOW_FILES}
   ${SHADER_CACHE_FILES})
 add_dependencies(infected.vpk-vpk core3_module)
+if(_shader_pack_target)
+  add_dependencies(infected.vpk-vpk ${_shader_pack_target})
+endif()

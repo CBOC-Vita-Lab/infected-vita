@@ -7,6 +7,11 @@
 #endif
 
 #if INFECTED_TEXT_PAD > 0
-extern "C" const unsigned char infected_text_pad[INFECTED_TEXT_PAD] __attribute__((used, section(".text.zz_pad"), aligned(4)));
+#if defined(__GNUC__) && __GNUC__ >= 11
+#define INFECTED_TEXT_PAD_RETAIN , retain
+#else
+#define INFECTED_TEXT_PAD_RETAIN
+#endif
+extern "C" const unsigned char infected_text_pad[INFECTED_TEXT_PAD] __attribute__((used INFECTED_TEXT_PAD_RETAIN, section(".text.zz_pad"), aligned(4)));
 extern "C" const unsigned char infected_text_pad[INFECTED_TEXT_PAD] = {0};
 #endif

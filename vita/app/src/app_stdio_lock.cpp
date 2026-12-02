@@ -37,6 +37,7 @@ std::atomic<int> g_owner{0};   // thread id of the holder: the lock is made recu
 int g_depth = 0;   // 0 not made, 1 being made, 2 ready, 3 could not be made (no locking then)
 bool g_stdio_on = true;
 bool g_fopen_on = true;
+bool g_timing_on = false;
 std::atomic<uint64_t> g_locked{0}, g_opens{0};
 std::atomic<uint32_t> g_max_wait{0}, g_max_hold_open{0};
 
@@ -58,7 +59,7 @@ struct Guard {
     bool nested = false;
     uint64_t t0 = 0;
     bool timed;
-    explicit Guard(bool enabled, bool time_hold = false) : timed(time_hold) {
+    explicit Guard(bool enabled, bool time_hold = false) : timed(time_hold && g_timing_on) {
         if (!enabled || !ready()) return;
         const int me = (int)sceKernelGetThreadId();
         if (g_owner.load(std::memory_order_acquire) == me) {   // nested (a wrapped call inside a wrapped call)
@@ -67,14 +68,17 @@ struct Guard {
             held = true;
             return;
         }
-        const uint64_t w0 = sceKernelGetProcessTimeWide();
+        const uint64_t w0 = g_timing_on ? sceKernelGetProcessTimeWide() : 0;
         sceKernelLockLwMutex(&g_mtx, 1, nullptr);
         g_owner.store(me, std::memory_order_release);
         g_depth = 1;
-        const uint32_t waited = (uint32_t)(sceKernelGetProcessTimeWide() - w0);
-        if (waited > g_max_wait.load(std::memory_order_relaxed)) g_max_wait.store(waited, std::memory_order_relaxed);
+        if (g_timing_on) {
+            const uint64_t now = sceKernelGetProcessTimeWide();
+            const uint32_t waited = (uint32_t)(now - w0);
+            if (waited > g_max_wait.load(std::memory_order_relaxed)) g_max_wait.store(waited, std::memory_order_relaxed);
+            t0 = now;
+        }
         held = true;
-        t0 = sceKernelGetProcessTimeWide();
     }
     ~Guard() {
         if (!held) return;
@@ -100,9 +104,29 @@ void count_open() { g_opens.fetch_add(1, std::memory_order_relaxed); }
 
 }  // namespace
 
-void stdio_lock_configure(bool stdio_on, bool fopen_on) {
+void stdio_lock_configure(bool stdio_on, bool fopen_on, bool timing_on) {
     g_stdio_on = stdio_on;
     g_fopen_on = fopen_on;
+    g_timing_on = timing_on;
+}
+void stdio_lock_acquire() {
+    if (!g_fopen_on || !ready()) return;
+    const int me = (int)sceKernelGetThreadId();
+    if (g_owner.load(std::memory_order_acquire) == me) {
+        g_depth++;
+        return;
+    }
+    sceKernelLockLwMutex(&g_mtx, 1, nullptr);
+    g_owner.store(me, std::memory_order_release);
+    g_depth = 1;
+}
+void stdio_lock_release() {
+    if (!g_fopen_on || !ready()) return;
+    if (g_owner.load(std::memory_order_relaxed) != (int)sceKernelGetThreadId()) return;
+    if (--g_depth > 0) return;
+    g_depth = 0;
+    g_owner.store(0, std::memory_order_release);
+    sceKernelUnlockLwMutex(&g_mtx, 1);
 }
 StdioLockStats stdio_lock_stats() {
     StdioLockStats s;
