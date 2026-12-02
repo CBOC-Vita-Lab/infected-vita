@@ -13,7 +13,7 @@ Writes into --out:
 Every guest function gets a typed or regfile body plus a t_ADDR thunk and a g_lean_entry slot; a direct call target that
 is not a known function would become an explicit pk_guest_call(pc) fallback listed in the manifest (none today).
 """
-import io, argparse, collections, json, os, pickle, sys, time
+import io, argparse, collections, json, os, pickle, re, struct, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -25,6 +25,377 @@ from leangen.mips import F, SP
 
 BASE = 0x08804000
 
+# ---------------------------------------------------------------------- --fold-rodata
+class RodataMap:
+    """Immutable ELF .rodata/.rodata.cst*/.rodata.str* ranges, excluding writable sections and relocatable words."""
+    def __init__(self, im, boot_path=None):
+        self.base = im.base
+        self.img = im.img
+        self.ranges = []
+        self.reloc_words = set()
+        if not getattr(im, 'sections', None):
+            return
+
+        writable_names = set()
+        if boot_path and os.path.isfile(boot_path):
+            try:
+                boot = open(boot_path, 'rb').read()
+                if len(boot) >= 52 and boot[:4] == b'\x7fELF':
+                    e_shoff, = struct.unpack_from('<I', boot, 32)
+                    e_shnum, e_shstrndx = struct.unpack_from('<HH', boot, 48)
+                    secs = [struct.unpack_from('<10I', boot, e_shoff + 40 * i) for i in range(e_shnum)]
+                    stroff = secs[e_shstrndx][4]
+                    for s in secs:
+                        nm = boot[stroff + s[0]:boot.index(b'\0', stroff + s[0])].decode('ascii', 'replace')
+                        if s[2] & 0x1:  # SHF_WRITE
+                            writable_names.add(nm)
+            except (OSError, ValueError, struct.error):
+                pass
+
+        for s in im.sections:
+            nm = s.get('name', '')
+            if s.get('type') != 1 or s.get('size', 0) <= 0:
+                continue
+            if nm in writable_names:
+                continue
+            if not (nm == '.rodata' or nm.startswith('.rodata.cst') or nm.startswith('.rodata.str')):
+                continue
+            va0 = self.base + s['addr']
+            va1 = va0 + s['size']
+            if va0 < self.base or va1 > self.base + len(self.img):
+                continue
+            self.ranges.append((va0, va1))
+        self.ranges.sort()
+
+        for r in getattr(im, 'relocs', ()):
+            r_addr = r[0]
+            self.reloc_words.add(r_addr & ~3)
+
+    def read_const(self, ea, width, align_req):
+        if (ea & (align_req - 1)) != 0:
+            return None
+        ok = False
+        for lo, hi in self.ranges:
+            if lo <= ea and ea + width <= hi:
+                ok = True
+                break
+        if not ok:
+            return None
+        for b in range(0, width):
+            if ((ea + b) & ~3) in self.reloc_words:
+                return None
+        off = ea - self.base
+        if off < 0 or off + width > len(self.img):
+            return None
+        if width == 4:
+            return struct.unpack_from('<I', self.img, off)[0]
+        if width == 2:
+            return struct.unpack_from('<H', self.img, off)[0]
+        if width == 1:
+            return self.img[off]
+        return None
+
+
+_RE_FUNC_HDR = re.compile(r'^(?:void|uint32_t|uint64_t|float|lean_r3)\s+(?:f|t)_[0-9A-Fa-f]+\([^)]*\)\s*\{$')
+_RE_LABEL = re.compile(r'^(L\d+|L_ret):;$')
+_RE_GOTO = re.compile(r'^goto\s+(L\d+|L_ret);$')
+_RE_IF_GOTO = re.compile(r'^if\s*\([^)]+\)\s*goto\s+(L\d+|L_ret);$')
+_RE_REG = re.compile(r'^(r\d+|sp)$')
+_RE_INT = re.compile(r'^(0[xX][0-9A-Fa-f]+|\d+)[uU]?$')
+_RE_ALIAS_ASSIGN = re.compile(r'^(?:uint8_t\*\s+const\s+)?(b\d+)\s*=\s*g_ram\s*\+\s*\((r\d+|sp)\s*&\s*LEAN_MASK\);$')
+_RE_REG_ASSIGN = re.compile(r'^(r\d+|sp)\s*=\s*(.+);$')
+_RE_LOAD_CALL = re.compile(r'^lean_(lw|lh|lhu|lb|lbu|lwc1)(_p)?\((.+)\)$')
+_RE_PTR_OFF = re.compile(r'^(b\d+)(?:\s*([+-])\s*(\d+))?$')
+
+
+def _eval_int_expr(expr, regs):
+    s = expr.strip()
+    while len(s) >= 2 and s[0] == '(' and s[-1] == ')':
+        depth = 0
+        wrapped = True
+        for i, ch in enumerate(s):
+            if ch == '(': depth += 1
+            elif ch == ')':
+                depth -= 1
+                if depth == 0 and i != len(s) - 1:
+                    wrapped = False
+                    break
+        if wrapped and depth == 0:
+            s = s[1:-1].strip()
+        else:
+            break
+
+    m = _RE_INT.match(s)
+    if m:
+        return int(m.group(1), 0) & 0xFFFFFFFF
+    m = _RE_REG.match(s)
+    if m:
+        return regs.get(m.group(1))
+    if s.startswith('~'):
+        v = _eval_int_expr(s[1:], regs)
+        return ((~v) & 0xFFFFFFFF) if v is not None else None
+    if s.startswith('(int32_t)'):
+        return _eval_int_expr(s[9:], regs)
+
+    depth = 0
+    for op in (' | ', ' ^ ', ' & ', ' + ', ' - ', ' << ', ' >> '):
+        i = 0
+        n = len(s)
+        depth = 0
+        while i < n:
+            c = s[i]
+            if c == '(': depth += 1
+            elif c == ')': depth -= 1
+            elif depth == 0 and s.startswith(op, i):
+                a = _eval_int_expr(s[:i], regs)
+                b = _eval_int_expr(s[i + len(op):], regs)
+                if a is None or b is None:
+                    return None
+                op_s = op.strip()
+                if op_s == '+': return (a + b) & 0xFFFFFFFF
+                if op_s == '-': return (a - b) & 0xFFFFFFFF
+                if op_s == '|': return (a | b) & 0xFFFFFFFF
+                if op_s == '&': return (a & b) & 0xFFFFFFFF
+                if op_s == '^': return (a ^ b) & 0xFFFFFFFF
+                if op_s == '<<': return (a << (b & 31)) & 0xFFFFFFFF
+                if op_s == '>>': return (a >> (b & 31)) & 0xFFFFFFFF
+            i += 1
+    return None
+
+
+def _resolve_load_ea(kind, is_p, arg, regs, ptrs):
+    if is_p:
+        m = _RE_PTR_OFF.match(arg.strip())
+        if not m:
+            return None
+        bname, sign, off_s = m.groups()
+        base = ptrs.get(bname)
+        if base is None:
+            return None
+        off = int(off_s, 10) if off_s else 0
+        if sign == '-':
+            return (base - off) & 0xFFFFFFFF
+        return (base + off) & 0xFFFFFFFF
+    return _eval_int_expr(arg, regs)
+
+
+def _fold_rodata_block_cfg(lines):
+    """Build basic blocks over a single function's emitted lines[1:-1]."""
+    n_lines = len(lines)
+    if n_lines <= 2:
+        return []
+    label_to_line = {}
+    for idx in range(1, n_lines - 1):
+        m = _RE_LABEL.match(lines[idx].strip())
+        if m:
+            label_to_line[m.group(1)] = idx
+
+    starts = {1}
+    i = 1
+    while i < n_lines - 1:
+        s = lines[i].strip()
+        if _RE_LABEL.match(s):
+            starts.add(i)
+        elif _RE_GOTO.match(s) or _RE_IF_GOTO.match(s) or s == 'return;' or s.startswith('return ') or s.startswith('pk_fatal('):
+            if i + 1 < n_lines - 1:
+                starts.add(i + 1)
+        elif s.startswith('switch ('):
+            j = i + 1
+            while j < n_lines - 1 and lines[j].strip() != '}':
+                j += 1
+            if j + 1 < n_lines - 1:
+                starts.add(j + 1)
+            i = j + 1
+            continue
+        i += 1
+
+    sorted_starts = sorted(starts)
+    start_to_bid = {st: bid for bid, st in enumerate(sorted_starts)}
+    blocks = []
+    for bid, bstart in enumerate(sorted_starts):
+        bend = sorted_starts[bid + 1] if bid + 1 < len(sorted_starts) else n_lines - 1
+        b_lines = []
+        succs = []
+        term = False
+        idx = bstart
+        while idx < bend:
+            s = lines[idx].strip()
+            if s.startswith('switch ('):
+                j = idx + 1
+                while j < bend and lines[j].strip() != '}':
+                    for mg in re.finditer(r'goto\s+(L\d+|L_ret);', lines[j]):
+                        tl = label_to_line.get(mg.group(1))
+                        if tl is not None and tl in start_to_bid:
+                            succs.append(start_to_bid[tl])
+                    j += 1
+                b_lines.extend(range(idx, min(j + 1, bend)))
+                term = True
+                break
+            b_lines.append(idx)
+            mg = _RE_GOTO.match(s)
+            if mg:
+                tl = label_to_line.get(mg.group(1))
+                if tl is not None and tl in start_to_bid:
+                    succs.append(start_to_bid[tl])
+                term = True
+                break
+            mig = _RE_IF_GOTO.match(s)
+            if mig:
+                tl = label_to_line.get(mig.group(1))
+                if tl is not None and tl in start_to_bid:
+                    succs.append(start_to_bid[tl])
+                if bid + 1 < len(sorted_starts):
+                    succs.append(bid + 1)
+                term = True
+                break
+            if s == 'return;' or s.startswith('return ') or s.startswith('pk_fatal('):
+                term = True
+                break
+            idx += 1
+        if not term and bid + 1 < len(sorted_starts):
+            succs.append(bid + 1)
+        uniq = []
+        seen_s = set()
+        for sc in succs:
+            if sc not in seen_s:
+                seen_s.add(sc)
+                uniq.append(sc)
+        blocks.append((bid, b_lines, uniq))
+    return blocks
+
+
+def fold_rodata_lines(lines, rmap, stats):
+    if not rmap or not rmap.ranges or len(lines) <= 2:
+        return lines
+    blocks = _fold_rodata_block_cfg(lines)
+    if not blocks:
+        return lines
+
+    def step_stmt(line, regs, ptrs, emit_fold):
+        s = line.strip()
+        if not s or _RE_LABEL.match(s):
+            return line
+        ma = _RE_ALIAS_ASSIGN.match(s)
+        if ma:
+            bname, rname = ma.groups()
+            rv = regs.get(rname)
+            if rv is not None:
+                ptrs[bname] = rv
+            else:
+                ptrs.pop(bname, None)
+            return line
+
+        # Multi-return unpack block or conditional move (`if (...) rD = ...;`): invalidate any assigned GPRs.
+        if s.startswith('{') or s.startswith('if ('):
+            for rm in re.finditer(r'\b(r\d+|sp)\s*=(?!=)', s):
+                regs.pop(rm.group(1), None)
+            return line
+
+        # Handle lwc1: fN = lean_lwc1[_p](...);
+        if s.startswith('f') and '=' in s:
+            lhs, rhs = s.split('=', 1)
+            lhs_s = lhs.strip()
+            rhs_s = rhs.strip().rstrip(';')
+            ml = _RE_LOAD_CALL.match(rhs_s)
+            if ml and ml.group(1) == 'lwc1':
+                ea = _resolve_load_ea('lwc1', bool(ml.group(2)), ml.group(3), regs, ptrs)
+                if ea is not None:
+                    val = rmap.read_const(ea, 4, 4)
+                    if val is not None:
+                        if emit_fold:
+                            stats['rodata_folded'] += 1
+                            stats['rodata_lwc1'] += 1
+                            indent = line[:len(line) - len(line.lstrip())]
+                            return f'{indent}{lhs_s} = lean_u2f(0x{val:08X}u);'
+            return line
+
+        mr = _RE_REG_ASSIGN.match(s)
+        if mr:
+            dst, rhs = mr.groups()
+            ml = _RE_LOAD_CALL.match(rhs.strip())
+            if ml:
+                kind, is_p, arg = ml.groups()
+                width_align = {'lw': (4, 4), 'lh': (2, 2), 'lhu': (2, 2), 'lb': (1, 1), 'lbu': (1, 1)}.get(kind)
+                if width_align is not None:
+                    w, al = width_align
+                    ea = _resolve_load_ea(kind, bool(is_p), arg, regs, ptrs)
+                    if ea is not None:
+                        val = rmap.read_const(ea, w, al)
+                        if val is not None:
+                            if kind == 'lh' and (val & 0x8000):
+                                val = (val | 0xFFFF0000) & 0xFFFFFFFF
+                            elif kind == 'lb' and (val & 0x80):
+                                val = (val | 0xFFFFFF00) & 0xFFFFFFFF
+                            regs[dst] = val
+                            if emit_fold:
+                                stats['rodata_folded'] += 1
+                                stats['rodata_' + kind] += 1
+                                indent = line[:len(line) - len(line.lstrip())]
+                                return f'{indent}{dst} = 0x{val:08X}u;'
+                            return line
+            val = _eval_int_expr(rhs, regs)
+            if val is not None:
+                regs[dst] = val
+            else:
+                regs.pop(dst, None)
+            return line
+
+        return line
+
+    preds = collections.defaultdict(list)
+    for bid, _bl, succs in blocks:
+        for sc in succs:
+            preds[sc].append(bid)
+
+    in_state = {}
+    out_state = {}
+    in_state[0] = ({}, {})
+    work = collections.deque([0])
+    in_work = {0}
+
+    def meet_dicts(dlist):
+        if not dlist:
+            return {}
+        common = dict(dlist[0])
+        for d in dlist[1:]:
+            for k in list(common.keys()):
+                if d.get(k) != common[k]:
+                    del common[k]
+        return common
+
+    while work:
+        bid = work.popleft()
+        in_work.discard(bid)
+        if bid != 0:
+            visited_preds = [out_state[p] for p in preds[bid] if p in out_state]
+            if not visited_preds:
+                continue
+            in_state[bid] = (
+                meet_dicts([vp[0] for vp in visited_preds]),
+                meet_dicts([vp[1] for vp in visited_preds]),
+            )
+        regs = dict(in_state[bid][0])
+        ptrs = dict(in_state[bid][1])
+        for lidx in blocks[bid][1]:
+            step_stmt(lines[lidx], regs, ptrs, False)
+        new_out = (regs, ptrs)
+        if out_state.get(bid) != new_out:
+            out_state[bid] = new_out
+            for sc in blocks[bid][2]:
+                if sc not in in_work:
+                    work.append(sc)
+                    in_work.add(sc)
+
+    out_lines = list(lines)
+    for bid, b_lines, _succs in blocks:
+        if bid not in in_state:
+            continue
+        regs = dict(in_state[bid][0])
+        ptrs = dict(in_state[bid][1])
+        for lidx in b_lines:
+            out_lines[lidx] = step_stmt(lines[lidx], regs, ptrs, True)
+    return out_lines
+
 class Emitter:
     def __init__(self, P, L, profile):
         self.P = P; self.L = L; self.profile = profile
@@ -32,6 +403,7 @@ class Emitter:
         self.fallbacks = []
         self.no_vfpu_fast = False
         self.no_alias = False
+        self.rodata = None
         self.vfpu_forms = collections.Counter(); self.vfpu_generic = collections.Counter()
         self.vfpu_issues = []
         self.yield_set = {int(x, 0) for x in profile.get('yield', [])}
@@ -66,6 +438,8 @@ class Emitter:
         s = self.P.S[e]
         fg = emit.FuncGen(self, e)
         lines = fg.gen()
+        if self.rodata is not None:
+            lines = fold_rodata_lines(lines, self.rodata, self.stats)
         if fg.has_vfpu:
             for pc, kind, st in fg.vissues: self.vfpu_issues.append(dict(func=e, pc=pc, kind=kind, state=[None if x is None else x for x in st]))
         info = dict(addr=e, size=s.size, form='typed' if s.typed else 'regfile', at=bool(s.at), reasons=list(s.why),
@@ -140,6 +514,7 @@ def main():
     ap.add_argument('--synth', help='python file with build() -> (SynthImage, profile): generate for a synthetic image (focused tests)')
     ap.add_argument('--no-vfpu-fast', action='store_true', help='lower every VFPU instruction through the generic lean_vf:: helpers')
     ap.add_argument('--no-alias', action='store_true', help='compute the masked host address of every memory access separately (no shared base pointer per register)')
+    ap.add_argument('--fold-rodata', action='store_true', help='fold constant loads from immutable ELF .rodata/.rodata.cst* sections (excluding writable/relocated ranges)')
     args = ap.parse_args()
     profile = pipeline.load_profile(args.profile)
     args.synth_image = None
@@ -153,6 +528,9 @@ def main():
     E = Emitter(P, L, profile)
     E.no_vfpu_fast = args.no_vfpu_fast
     E.no_alias = args.no_alias
+    if args.fold_rodata:
+        boot_path = None if args.synth else os.environ.get('LEAN_BOOT', 'BOOT.BIN')
+        E.rodata = RodataMap(P.im, boot_path=boot_path)
     entries = sorted(P.S)
     if args.only:
         want = {int(x, 0) for x in args.only.split(',')}

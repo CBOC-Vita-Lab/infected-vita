@@ -31,6 +31,18 @@
 #define LEAN_NOINLINE __attribute__((noinline))
 #define LEAN_LIKELY(x) __builtin_expect(!!(x), 1)
 #define LEAN_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#if defined(__clang__)
+#define LEAN_ASSUME(x) __builtin_assume(x)
+#elif defined(__GNUC__) && __GNUC__ >= 13
+#define LEAN_ASSUME(x) __attribute__((assume(x)))
+#else
+#define LEAN_ASSUME(x) ((void)0)
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+#define LEAN_RESTRICT __restrict
+#else
+#define LEAN_RESTRICT
+#endif
 
 // call tracing for the differential tests' bisection mode (-DLEAN_TRACE): function entry address, mask of valid a0..a3, a0..a3
 #ifdef LEAN_TRACE
@@ -107,7 +119,9 @@ typedef uint8_t __attribute__((may_alias)) lean_u8a;
 typedef float __attribute__((may_alias, aligned(1))) lean_f32u;
 typedef float __attribute__((may_alias, aligned(4))) lean_f32a;
 
-static LEAN_INLINE uint8_t* lean_h(uint32_t a) { return g_ram + (a & LEAN_MASK); }
+static LEAN_INLINE uint8_t* lean_h(uint32_t a) {
+    return static_cast<uint8_t*>(__builtin_assume_aligned(g_ram, 4)) + (a & LEAN_MASK);
+}
 
 // by guest address (masked)
 static LEAN_INLINE uint32_t lean_lw(uint32_t a) { return *(const lean_u32u*)lean_h(a); }
@@ -123,17 +137,17 @@ static LEAN_INLINE void lean_swc1(uint32_t a, float v) { *(lean_f32a*)lean_h(a) 
 
 // by host pointer (stack-relative accesses: the mask was applied once to sp)
 static LEAN_INLINE uint32_t lean_lw_p(const uint8_t* p) { return *(const lean_u32u*)p; }
-static LEAN_INLINE uint32_t lean_lw_a4(const uint8_t* p) { return *(const lean_u32a*)p; }
+static LEAN_INLINE uint32_t lean_lw_a4(const uint8_t* p) { return *(const lean_u32a*)__builtin_assume_aligned(p, 4); }
 static LEAN_INLINE uint32_t lean_lhu_p(const uint8_t* p) { return *(const lean_u16u*)p; }
 static LEAN_INLINE uint32_t lean_lh_p(const uint8_t* p) { return (uint32_t)(int32_t)*(const lean_s16u*)p; }
 static LEAN_INLINE uint32_t lean_lbu_p(const uint8_t* p) { return *(const lean_u8a*)p; }
 static LEAN_INLINE uint32_t lean_lb_p(const uint8_t* p) { return (uint32_t)(int32_t)*(const lean_s8a*)p; }
-static LEAN_INLINE float lean_lwc1_p(const uint8_t* p) { return *(const lean_f32a*)p; }
+static LEAN_INLINE float lean_lwc1_p(const uint8_t* p) { return *(const lean_f32a*)__builtin_assume_aligned(p, 4); }
 static LEAN_INLINE void lean_sw_p(uint8_t* p, uint32_t v) { *(lean_u32u*)p = v; }
-static LEAN_INLINE void lean_sw_a4(uint8_t* p, uint32_t v) { *(lean_u32a*)p = v; }
+static LEAN_INLINE void lean_sw_a4(uint8_t* p, uint32_t v) { *(lean_u32a*)__builtin_assume_aligned(p, 4) = v; }
 static LEAN_INLINE void lean_sh_p(uint8_t* p, uint32_t v) { *(lean_u16u*)p = (uint16_t)v; }
 static LEAN_INLINE void lean_sb_p(uint8_t* p, uint32_t v) { *(lean_u8a*)p = (uint8_t)v; }
-static LEAN_INLINE void lean_swc1_p(uint8_t* p, float v) { *(lean_f32a*)p = v; }
+static LEAN_INLINE void lean_swc1_p(uint8_t* p, float v) { *(lean_f32a*)__builtin_assume_aligned(p, 4) = v; }
 
 // lwl / lwr / swl / swr, exactly the interpreter's (GuestMemory::aot_load_word_left ...) formulas on aligned words
 static LEAN_INLINE uint32_t lean_lwl(uint32_t a, uint32_t existing) {
@@ -381,10 +395,14 @@ static LEAN_INLINE bool lean_range_ok(uint32_t a, uint32_t n) { return n != 0u &
 static inline uint32_t lean_hook_memcpy(uint32_t dst, uint32_t src, uint32_t n) {
     if (n == 0u) return dst;
     if (LEAN_LIKELY(lean_range_ok(dst, n) && lean_range_ok(src, n))) {
+        LEAN_ASSUME(n > 0u);
         uint8_t* d = lean_h(dst); const uint8_t* s = lean_h(src);
         if (d > s && (uintptr_t)(d - s) < n) { for (uint32_t i = 0; i < n; ++i) d[i] = s[i]; }
-        else if (d + n <= s || s + n <= d) memcpy(d, s, n);
-        else memmove(d, s, n);
+        else if (d + n <= s || s + n <= d) {
+            uint8_t* LEAN_RESTRICT rd = d;
+            const uint8_t* LEAN_RESTRICT rs = s;
+            memcpy(rd, rs, n);
+        } else memmove(d, s, n);
         return dst;
     }
     for (uint32_t i = 0; i < n; ++i) lean_sb(dst + i, lean_lbu(src + i));
@@ -393,7 +411,12 @@ static inline uint32_t lean_hook_memcpy(uint32_t dst, uint32_t src, uint32_t n) 
 // 0x08A2F2FC: stores the low byte of a1, n times; returns dst
 static inline uint32_t lean_hook_memset(uint32_t dst, uint32_t c, uint32_t n) {
     if (n == 0u) return dst;
-    if (LEAN_LIKELY(lean_range_ok(dst, n))) { memset(lean_h(dst), (int)(c & 0xFFu), n); return dst; }
+    if (LEAN_LIKELY(lean_range_ok(dst, n))) {
+        LEAN_ASSUME(n > 0u);
+        uint8_t* LEAN_RESTRICT rd = lean_h(dst);
+        memset(rd, (int)(c & 0xFFu), n);
+        return dst;
+    }
     for (uint32_t i = 0; i < n; ++i) lean_sb(dst + i, c);
     return dst;
 }
@@ -443,8 +466,11 @@ static inline uint32_t lean_hook_strcpy(uint32_t dst, uint32_t src) {
         if (LEAN_LIKELY(lean_range_ok(dst, n))) {
             uint8_t* d = lean_h(dst);
             if (!(d > s && (uintptr_t)(d - s) < n)) {
-                if (d + n <= s || s + n <= d) memcpy(d, s, n);
-                else memmove(d, s, n);
+                if (d + n <= s || s + n <= d) {
+                    uint8_t* LEAN_RESTRICT rd = d;
+                    const uint8_t* LEAN_RESTRICT rs = s;
+                    memcpy(rd, rs, n);
+                } else memmove(d, s, n);
                 return dst;
             }
         }

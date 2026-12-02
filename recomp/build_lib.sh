@@ -16,6 +16,7 @@
 #                then links with -DINFECTED_LEAN_LTO=ON, which inlines across the 73 units at link time (the generated functions
 #                are small and call across units all the time). Objects go to OUT/lto. Each unit gets a fixed -frandom-seed=<its name>:
 #                without it GCC seeds the LTO objects from the clock and two builds of the same sources link to slightly different code.
+#   LEAN_PGO=GEN|USE  vita: profile-guided optimisation (USE requires LEAN_PGO_DIR=<merged gcda dir>).
 #   LEAN_STAGE=DIR  the staging folder the units are compiled in (default OUT/lto/stage; its name ends up in the objects).
 #   LEAN_PRINT_FLAGS=1  print the compiler flags (one line) and stop (builder/kit/make-kit.sh records them in the builder kit).
 #
@@ -37,7 +38,23 @@ case $TARGET in
     SDK=${VITASDK:?set VITASDK to the root of the Vita SDK}
     CXX=$SDK/bin/arm-vita-eabi-g++
     AR=$SDK/bin/arm-vita-eabi-ar
-    FLAGS="$COMMON -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb"
+    FLAGS="$COMMON -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb -fno-unwind-tables -fno-asynchronous-unwind-tables -fomit-frame-pointer -munaligned-access -ffunction-sections -fdata-sections"
+    case ${LEAN_PGO:-} in
+      GEN|gen)
+        FLAGS="$FLAGS -fprofile-generate -fno-profile-values -fprofile-update=atomic -fprofile-info-section=gcov_info"
+        ;;
+      USE|use)
+        PGO_DIR=${LEAN_PGO_DIR:-}
+        if [ -n "$PGO_DIR" ] && [ -d "$PGO_DIR" ]; then PGO_DIR=$(cd "$PGO_DIR" && pwd); fi
+        if [ -n "$PGO_DIR" ]; then
+          FLAGS="$FLAGS -fprofile-use=$PGO_DIR -fno-profile-values -fprofile-partial-training -fprofile-correction -Wno-missing-profile"
+        else
+          FLAGS="$FLAGS -fprofile-use -fno-profile-values -fprofile-partial-training -fprofile-correction -Wno-missing-profile"
+        fi
+        ;;
+      "") ;;
+      *) echo "unknown LEAN_PGO=$LEAN_PGO (expected GEN or USE)" >&2; exit 2 ;;
+    esac
     if [ "${LEAN_LTO:-0}" = 1 ]; then
       AR=$SDK/bin/arm-vita-eabi-gcc-ar
       # The LTO streams carry the file names of the headers, and the final link lays the code out differently for different names

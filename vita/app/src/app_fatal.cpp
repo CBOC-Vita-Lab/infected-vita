@@ -7,6 +7,7 @@
 #include "app_config.h"
 #include "app_ui.h"
 #include "platform.h"
+#include "vita_diag_tstat.h"
 
 namespace app {
 namespace {
@@ -15,6 +16,8 @@ std::atomic<bool> g_in_fatal{false};
 
 void fatal(const char* title, const std::string& message, bool has_guest_pc, uint32_t guest_pc) {
     if (g_in_fatal.exchange(true, std::memory_order_acq_rel)) plat::exit_process(3);   // a fault while reporting a fault: leave
+    plat::power_set_keep_awake_mode(plat::KeepAwakeMode::Idle);   // allow OLED dimming on fatal screen
+    infected_dump_crash_backtrace(title ? title : "fatal");
     std::string body = message;
     if (has_guest_pc) {
         char pc[64];
