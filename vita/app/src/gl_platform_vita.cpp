@@ -36,6 +36,10 @@ bool create_context(std::string& error) {
         p.shark_fastint = app::cfg_bool("gl_shark_fastint", true);
         p.rt_scenes_display = (int)app::cfg_int("gl_rt_scenes", 4);
         p.rt_scenes_fbo = (int)app::cfg_int("gl_rt_scenes_fbo", p.rt_scenes_display);
+        p.vdm_ring_kib = (int)app::cfg_int("gl_vdm_ring_kib", 256);
+        p.vertex_ring_kib = (int)app::cfg_int("gl_vertex_ring_kib", 2048);
+        p.fragment_ring_kib = (int)app::cfg_int("gl_fragment_ring_kib", 1024);
+        p.usse_ring_kib = (int)app::cfg_int("gl_usse_ring_kib", 64);
         p.shader_cache_dir = "shader_cache";
         if (!plat::gl_init(p)) {
             error = "plat::gl_init failed (see log.txt)";

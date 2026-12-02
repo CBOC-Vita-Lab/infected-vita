@@ -131,6 +131,21 @@ bool gl_init(const GlParams& p) {
 
     // 2. vitaGL options that must be set before vglInit*
     vglSetSceneFailCallback(scene_fail_cb);
+    {
+        const char* cache_rel = (p.shader_cache_dir && p.shader_cache_dir[0]) ? p.shader_cache_dir : "shader_cache";
+        char pack_rel[200];
+        snprintf(pack_rel, sizeof(pack_rel), "%s/shaders.vgxpack", cache_rel);
+        char pack_path[256];
+        if (path_resolve(Root::App, pack_rel, pack_path, sizeof(pack_path)) && vglSetupShaderPack(pack_path)) {
+            uint32_t entries = 0;
+            vglGetShaderPackStats(&entries, nullptr, nullptr);
+            logf("GL: loaded shader pack %s (%u shaders)", pack_path, (unsigned)entries);
+        } else if (path_resolve_data_fallback(pack_rel, pack_path, sizeof(pack_path)) && vglSetupShaderPack(pack_path)) {
+            uint32_t entries = 0;
+            vglGetShaderPackStats(&entries, nullptr, nullptr);
+            logf("GL: loaded shader pack %s (%u shaders)", pack_path, (unsigned)entries);
+        }
+    }
     if (p.shader_cache_dir) {
         char path[200];
         if (path_resolve(Root::Data, p.shader_cache_dir, path, sizeof(path))) {
@@ -141,14 +156,29 @@ bool gl_init(const GlParams& p) {
             logf("GL: shader cache root %s", path);
         }
     }
-    if (p.vdm_ring_kib > 0) vglSetVDMBufferSize((uint32_t)p.vdm_ring_kib * 1024);
-    if (p.vertex_ring_kib > 0) vglSetVertexBufferSize((uint32_t)p.vertex_ring_kib * 1024);
-    if (p.fragment_ring_kib > 0) vglSetFragmentBufferSize((uint32_t)p.fragment_ring_kib * 1024);
-    if (p.usse_ring_kib > 0) vglSetUSSEBufferSize((uint32_t)p.usse_ring_kib * 1024);
+    const int vdm_ring_kib = p.vdm_ring_kib > 0 ? p.vdm_ring_kib : 256;
+    const int vertex_ring_kib = p.vertex_ring_kib > 0 ? p.vertex_ring_kib : 2048;
+    const int fragment_ring_kib = p.fragment_ring_kib > 0 ? p.fragment_ring_kib : 1024;
+    const int usse_ring_kib = p.usse_ring_kib > 0 ? p.usse_ring_kib : 64;
+    vglSetVDMBufferSize((uint32_t)vdm_ring_kib * 1024);
+    vglSetVertexBufferSize((uint32_t)vertex_ring_kib * 1024);
+    vglSetFragmentBufferSize((uint32_t)fragment_ring_kib * 1024);
+    vglSetUSSEBufferSize((uint32_t)usse_ring_kib * 1024);
     if (p.param_buffer_mib > 0) vglSetParamBufferSize((uint32_t)p.param_buffer_mib * 1024 * 1024);
     vglUseCachedMem(p.use_cached_mem ? GL_TRUE : GL_FALSE);
     vglSetupScratchMemory(p.scratch_for_dynamic ? GL_TRUE : GL_FALSE, p.scratch_for_stream ? GL_TRUE : GL_FALSE);   // no-op unless libvitaGL_fast.a
     vglSetCircularPoolSize((uint32_t)p.circular_pool_mib * 1024 * 1024);
+    vglSetWriteCopy(1);
+    vglSetTextureCopyDma(1);
+    vglSetDrawCaches(VGL_DRAWCACHE_UNIREUSE | VGL_DRAWCACHE_UNIHIST);
+    vglSetUniHistCap(2048);
+    vglSetRenderTargetPool(24, 0);
+    vglSetFramebufferDetachKeep(GL_TRUE);
+    vglSetTiledTargets(1);
+    if (p.scratch_for_stream) {
+        vglSetupCachedStream(2 * 1024 * 1024, nullptr);
+        vglSetStreamFlushAtScene(GL_TRUE);
+    }
     vglSetDisplayBufferCount(p.display_buffers);
     if (p.gc_on_core2) vglSetupGarbageCollector(0x10000100 + 8, helper_core() == 3 ? 0x80000 : SCE_KERNEL_CPU_MASK_USER_2);   // a bit less urgent than default; on core 3 when the system lets us
     {
@@ -177,7 +207,7 @@ bool gl_init(const GlParams& p) {
     fm.size = sizeof(fm);
     sceKernelGetFreeMemorySize(&fm);
     const int64_t MiB = 1024 * 1024;
-    const int64_t kInitGxmRamOverhead = 8 * MiB;
+    const int64_t kInitGxmRamOverhead = (p.scratch_for_stream ? 14 : 8) * MiB;
     const int64_t kMinUserReserve = 76 * MiB;
     int64_t want_ram_thr = (int64_t)fm.size_user - ((int64_t)p.ram_pool_mib * MiB + kInitGxmRamOverhead);
     if (want_ram_thr < kMinUserReserve) want_ram_thr = fm.size_user > kMinUserReserve ? kMinUserReserve : (int64_t)fm.size_user;

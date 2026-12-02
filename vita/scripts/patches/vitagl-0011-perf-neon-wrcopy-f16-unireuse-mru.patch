@@ -1,0 +1,904 @@
+diff --git a/source/buffers.c b/source/buffers.c
+index 9ef4257..520d403 100644
+--- a/source/buffers.c
++++ b/source/buffers.c
+@@ -433,7 +433,7 @@ inline void glNamedBufferData(GLuint buffer, GLsizei size, const void *data, GLe
+ 	gpu_buf->last_frame = OBJ_NOT_USED;
+ 
+ 	if (data)
+-		vgl_fast_memcpy(gpu_buf->ptr, data, size);
++		vgl_wr_copy(gpu_buf->ptr, data, size);
+ }
+ 
+ void glBufferData(GLenum target, GLsizei size, const GLvoid *data, GLenum usage) {
+@@ -507,7 +507,7 @@ inline void glNamedBufferSubData(GLuint buffer, GLintptr offset, GLsizeiptr size
+ 	} else
+ #endif
+ 	{
+-		vgl_memcpy((uint8_t *)gpu_buf->ptr + offset, data, size);
++		vgl_wr_copy((uint8_t *)gpu_buf->ptr + offset, data, size);
+ 	}
+ }
+ 
+diff --git a/source/custom_shaders.c b/source/custom_shaders.c
+index d6cf616..e7f07e4 100644
+--- a/source/custom_shaders.c
++++ b/source/custom_shaders.c
+@@ -78,7 +78,7 @@ char vgl_file_cache_path[256];
+ 				ptrs[i] = (void *)cur_vao->vertex_attrib_offsets[attr_idx] + first * streams[i].stride; \
+ 			} else { \
+ 				ptrs[i] = gpu_alloc_mapped_temp(count * streams[i].stride); \
+-				vgl_fast_memcpy(ptrs[i], (void *)cur_vao->vertex_attrib_offsets[attr_idx] + first * streams[i].stride, count * streams[i].stride); \
++				vgl_wr_copy(ptrs[i], (void *)cur_vao->vertex_attrib_offsets[attr_idx] + first * streams[i].stride, count * streams[i].stride); \
+ 				attributes[i].offset = 0; \
+ 			} \
+ 		} \
+@@ -95,7 +95,7 @@ char vgl_file_cache_path[256];
+ 			attributes[i].offset = 0; \
+ 		} else { \
+ 			ptrs[i] = gpu_alloc_mapped_temp(count * streams[i].stride); \
+-			vgl_fast_memcpy(ptrs[i], (void *)cur_vao->vertex_attrib_offsets[attr_idx] + first * streams[i].stride, count * streams[i].stride); \
++			vgl_wr_copy(ptrs[i], (void *)cur_vao->vertex_attrib_offsets[attr_idx] + first * streams[i].stride, count * streams[i].stride); \
+ 			attributes[i].offset = 0; \
+ 		} \
+ 	} else { \
+@@ -139,13 +139,11 @@ char vgl_file_cache_path[256];
+ #ifndef HAVE_FFP_SHADER_SUPPORT
+ #define upload_uniforms() \
+ 	if (p->vert_uniforms && dirty_shader_vert_unifs) { \
+-		void *buffer = vglReserveVertexUniformBuffer(p->vshader->unif_buf_size); \
+-		vgl_fast_memcpy(buffer, p->unif_vbuffer, p->vshader->unif_buf_size); \
++		vgl_upload_vert_unifs(p); \
+ 		dirty_shader_vert_unifs = GL_FALSE; \
+ 	} \
+ 	if (p->frag_uniforms && dirty_shader_frag_unifs) { \
+-		void *buffer = vglReserveFragmentUniformBuffer(p->fshader->unif_buf_size); \
+-		vgl_fast_memcpy(buffer, p->unif_fbuffer, p->fshader->unif_buf_size); \
++		vgl_upload_frag_unifs(p); \
+ 		dirty_shader_frag_unifs = GL_FALSE; \
+ 	} \
+ 	if (p->vert_ubos) { \
+@@ -191,12 +189,12 @@ char vgl_file_cache_path[256];
+ 				vglSetUniformData(p->ffp_binds[FFP_NORMAL_MATRIX]->vptr, SCE_GXM_PARAMETER_TYPE_F32, 0, 3, 3, (const float *)normal_matrix, SCE_GXM_PARAMETER_TYPE_F32); \
+ 			} \
+ 		} \
+-		vgl_fast_memcpy(buffer, p->unif_vbuffer, p->vshader->unif_buf_size); \
++		vgl_wr_copy(buffer, p->unif_vbuffer, p->vshader->unif_buf_size); \
+ 		dirty_shader_vert_unifs = GL_FALSE; \
+ 	} \
+ 	if (p->frag_uniforms && dirty_shader_frag_unifs) { \
+ 		void *buffer = vglReserveFragmentUniformBuffer(p->fshader->unif_buf_size); \
+-		vgl_fast_memcpy(buffer, p->unif_fbuffer, p->fshader->unif_buf_size); \
++		vgl_wr_copy(buffer, p->unif_fbuffer, p->fshader->unif_buf_size); \
+ 		dirty_shader_frag_unifs = GL_FALSE; \
+ 	} \
+ 	if (p->vert_ubos) { \
+@@ -396,6 +394,14 @@ typedef struct {
+ 	attr_mapping *glsl_attr_map;
+ 	void *unif_fbuffer;
+ 	void *unif_vbuffer;
++	void *ring_v, *ring_f;
++	uint32_t ring_gen_v, ring_gen_f, ring_epoch_v, ring_epoch_f;
++#define VGL_UNI_HIST 4
++	void *unif_hptr[2][VGL_UNI_HIST];
++	uint32_t unif_hgen[2][VGL_UNI_HIST];
++	uint8_t *unif_hdata[2];
++	uint32_t unif_hsize[2];
++	uint8_t unif_hnext[2];
+ #if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+ 	uint32_t vertex_layout_version;
+ #endif
+@@ -644,7 +650,7 @@ static inline __attribute__((always_inline)) void vertex_layout_setup_ptrs(progr
+ #endif
+ 			{
+ 				ptrs[0] = gpu_alloc_mapped_temp(size);
+-				vgl_fast_memcpy(ptrs[0], (void *)cur_vao->vertex_attrib_offsets[first_attr_idx] + first * stride, size);
++				vgl_wr_copy(ptrs[0], (void *)cur_vao->vertex_attrib_offsets[first_attr_idx] + first * stride, size);
+ 			}
+ 		}
+ 	} else {
+@@ -665,7 +671,7 @@ static inline __attribute__((always_inline)) void vertex_layout_setup_ptrs(progr
+ #endif
+ 					{
+ 						ptrs[i] = gpu_alloc_mapped_temp(size);
+-						vgl_fast_memcpy(ptrs[i], (void *)cur_vao->vertex_attrib_offsets[attr_idx] + first * stride, size);
++						vgl_wr_copy(ptrs[i], (void *)cur_vao->vertex_attrib_offsets[attr_idx] + first * stride, size);
+ 					}
+ 				}
+ 			}
+@@ -678,6 +684,172 @@ static inline __attribute__((always_inline)) void vertex_layout_setup_ptrs(progr
+ static shader *shaders[MAX_CUSTOM_SHADERS];
+ static program progs[MAX_CUSTOM_PROGRAMS];
+ 
++#define VGL_UNI_HIST_BUDGET (512u * 1024u)
++static uint32_t vgl_drawcache_flags = 0;
++static uint32_t vgl_unif_epoch = 1;
++static uint32_t vgl_uni_hist_cap = 0;
++static uint32_t vgl_uni_hist_bytes = 0;
++static uint32_t vgl_dc_stats[8] = {0}; // patched, memo hits, vertex copies, vertex re-uses, fragment copies, fragment re-uses, vertex bytes, fragment bytes
++
++void vglSetDrawCaches(uint32_t flags) {
++#if defined(HAVE_GLSL_TEXTURE_SIZE) || defined(HAVE_FFP_SHADER_SUPPORT)
++	flags &= ~(VGL_DRAWCACHE_UNIREUSE | VGL_DRAWCACHE_UNIHIST);
++#endif
++	if ((flags & (VGL_DRAWCACHE_UNIREUSE | VGL_DRAWCACHE_UNIHIST)) && !(vgl_drawcache_flags & (VGL_DRAWCACHE_UNIREUSE | VGL_DRAWCACHE_UNIHIST)))
++		vgl_unif_epoch++;
++	vgl_drawcache_flags = flags;
++}
++
++void vglSetUniHistCap(uint32_t bytes) {
++	vgl_uni_hist_cap = bytes;
++}
++
++void vglGetDrawCacheStats(uint32_t *stats) {
++	for (int i = 0; i < 8; i++)
++		stats[i] = vgl_dc_stats[i];
++}
++
++static inline __attribute__((always_inline)) int uni_hist_eq(const void *a, const void *b, uint32_t n) {
++	const uint32_t *x = (const uint32_t *)a, *y = (const uint32_t *)b;
++	uint32_t w = n >> 2;
++	while (w >= 8) {
++		if ((x[0] ^ y[0]) | (x[1] ^ y[1]) | (x[2] ^ y[2]) | (x[3] ^ y[3]) | (x[4] ^ y[4]) | (x[5] ^ y[5]) | (x[6] ^ y[6]) | (x[7] ^ y[7]))
++			return 0;
++		x += 8;
++		y += 8;
++		w -= 8;
++	}
++	while (w--) {
++		if (*x++ != *y++)
++			return 0;
++	}
++	return 1;
++}
++
++static inline __attribute__((always_inline)) void *uni_hist_find(program *p, int st, const void *buf, uint32_t n) {
++	if (!p->unif_hdata[st] || p->unif_hsize[st] != n || (vgl_uni_hist_cap && n > vgl_uni_hist_cap))
++		return NULL;
++	for (int i = 0; i < VGL_UNI_HIST; i++) {
++		if (p->unif_hgen[st][i] == vgl_unif_pool_gen && uni_hist_eq(p->unif_hdata[st] + (size_t)i * n, buf, n))
++			return p->unif_hptr[st][i];
++	}
++	return NULL;
++}
++
++static inline __attribute__((always_inline)) void uni_hist_add(program *p, int st, void *ring, const void *buf, uint32_t n) {
++	if ((vgl_uni_hist_cap && n > vgl_uni_hist_cap) || (n & 3u) != 0)
++		return;
++	if (!p->unif_hdata[st]) {
++		if (n == 0 || n > 65536 || vgl_uni_hist_bytes + n * VGL_UNI_HIST > VGL_UNI_HIST_BUDGET)
++			return;
++		p->unif_hdata[st] = (uint8_t *)vglMalloc(n * VGL_UNI_HIST);
++		if (!p->unif_hdata[st])
++			return;
++		p->unif_hsize[st] = n;
++		vgl_uni_hist_bytes += n * VGL_UNI_HIST;
++		vgl_memset(p->unif_hgen[st], 0, sizeof(p->unif_hgen[st]));
++		p->unif_hnext[st] = 0;
++	}
++	if (p->unif_hsize[st] != n)
++		return;
++	const uint8_t i = p->unif_hnext[st];
++	vgl_fast_memcpy(p->unif_hdata[st] + (size_t)i * n, buf, n);
++	p->unif_hptr[st][i] = ring;
++	p->unif_hgen[st][i] = vgl_unif_pool_gen;
++	p->unif_hnext[st] = (uint8_t)((i + 1) % VGL_UNI_HIST);
++}
++
++static inline __attribute__((always_inline)) void vgl_reset_draw_caches(program *p) {
++	p->ring_v = p->ring_f = NULL;
++	p->ring_gen_v = p->ring_gen_f = 0;
++	p->ring_epoch_v = p->ring_epoch_f = 0;
++	for (int st = 0; st < 2; st++) {
++		if (p->unif_hdata[st]) {
++			vgl_uni_hist_bytes -= p->unif_hsize[st] * VGL_UNI_HIST;
++			vgl_free(p->unif_hdata[st]);
++		}
++		p->unif_hdata[st] = NULL;
++		p->unif_hsize[st] = 0;
++		p->unif_hnext[st] = 0;
++		vgl_memset(p->unif_hgen[st], 0, sizeof(p->unif_hgen[st]));
++	}
++}
++
++static inline __attribute__((always_inline)) void vgl_note_unif_write(const void *vptr, const void *fptr) {
++	program *cp = cur_program ? &progs[cur_program - 1] : NULL;
++	if (cp) {
++		const uint8_t *vb = (const uint8_t *)cp->unif_vbuffer, *fb = (const uint8_t *)cp->unif_fbuffer;
++		const GLboolean v_ok = !vptr || (vb && (const uint8_t *)vptr >= vb && (const uint8_t *)vptr < vb + cp->vshader->unif_buf_size);
++		const GLboolean f_ok = !fptr || (fb && (const uint8_t *)fptr >= fb && (const uint8_t *)fptr < fb + cp->fshader->unif_buf_size);
++		if (v_ok && f_ok) {
++			if (vptr)
++				cp->ring_gen_v = 0;
++			if (fptr)
++				cp->ring_gen_f = 0;
++			return;
++		}
++	}
++	vgl_unif_epoch++;
++}
++
++static inline __attribute__((always_inline)) void vgl_upload_vert_unifs(program *p) {
++	const uint32_t size = p->vshader->unif_buf_size;
++	if ((vgl_drawcache_flags & VGL_DRAWCACHE_UNIREUSE) && p->ring_v && p->ring_gen_v == vgl_unif_pool_gen && p->ring_epoch_v == vgl_unif_epoch) {
++		vgl_def_vert_buf = p->ring_v;
++		sceGxmSetVertexDefaultUniformBuffer(gxm_context, p->ring_v);
++		vgl_dc_stats[3]++;
++		return;
++	}
++	void *hit = NULL;
++	if ((vgl_drawcache_flags & VGL_DRAWCACHE_UNIHIST) && (hit = uni_hist_find(p, 0, p->unif_vbuffer, size))) {
++		vgl_def_vert_buf = hit;
++		sceGxmSetVertexDefaultUniformBuffer(gxm_context, hit);
++		p->ring_v = hit;
++		p->ring_gen_v = vgl_unif_pool_gen;
++		p->ring_epoch_v = vgl_unif_epoch;
++		vgl_dc_stats[3]++;
++		return;
++	}
++	void *buffer = vglReserveVertexUniformBuffer(size);
++	vgl_wr_copy(buffer, p->unif_vbuffer, size);
++	if (vgl_drawcache_flags & VGL_DRAWCACHE_UNIHIST)
++		uni_hist_add(p, 0, buffer, p->unif_vbuffer, size);
++	p->ring_v = buffer;
++	p->ring_gen_v = vgl_unif_pool_gen;
++	p->ring_epoch_v = vgl_unif_epoch;
++	vgl_dc_stats[2]++;
++	vgl_dc_stats[6] += size;
++}
++
++static inline __attribute__((always_inline)) void vgl_upload_frag_unifs(program *p) {
++	const uint32_t size = p->fshader->unif_buf_size;
++	if ((vgl_drawcache_flags & VGL_DRAWCACHE_UNIREUSE) && p->ring_f && p->ring_gen_f == vgl_unif_pool_gen && p->ring_epoch_f == vgl_unif_epoch) {
++		vgl_def_frag_buf = p->ring_f;
++		sceGxmSetFragmentDefaultUniformBuffer(gxm_context, p->ring_f);
++		vgl_dc_stats[5]++;
++		return;
++	}
++	void *hit = NULL;
++	if ((vgl_drawcache_flags & VGL_DRAWCACHE_UNIHIST) && (hit = uni_hist_find(p, 1, p->unif_fbuffer, size))) {
++		vgl_def_frag_buf = hit;
++		sceGxmSetFragmentDefaultUniformBuffer(gxm_context, hit);
++		p->ring_f = hit;
++		p->ring_gen_f = vgl_unif_pool_gen;
++		p->ring_epoch_f = vgl_unif_epoch;
++		vgl_dc_stats[5]++;
++		return;
++	}
++	void *buffer = vglReserveFragmentUniformBuffer(size);
++	vgl_wr_copy(buffer, p->unif_fbuffer, size);
++	if (vgl_drawcache_flags & VGL_DRAWCACHE_UNIHIST)
++		uni_hist_add(p, 1, buffer, p->unif_fbuffer, size);
++	p->ring_f = buffer;
++	p->ring_gen_f = vgl_unif_pool_gen;
++	p->ring_epoch_f = vgl_unif_epoch;
++	vgl_dc_stats[4]++;
++	vgl_dc_stats[7] += size;
++}
++
+ #ifdef HAVE_SHARK_LOG
+ static char *shark_log = NULL;
+ #endif
+@@ -1263,7 +1435,7 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
+ 	// Gathering real attribute data pointers
+ 	if (is_packed[0]) {
+ 		ptrs[0] = gpu_alloc_mapped_temp(highest * streams[0].stride);
+-		vgl_fast_memcpy(ptrs[0], (void *)cur_vao->vertex_attrib_offsets[p->attr_map[0]] + lowest * streams[0].stride, highest * streams[0].stride);
++		vgl_wr_copy(ptrs[0], (void *)cur_vao->vertex_attrib_offsets[p->attr_map[0]] + lowest * streams[0].stride, highest * streams[0].stride);
+ 	}
+ 	for (int i = 0; i < p->attr_num; i++) {
+ 		uint8_t attr_idx = p->attr_map[i];
+@@ -1289,7 +1461,7 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
+ 			}
+ 		} else {
+ 			ptrs[0] = gpu_alloc_mapped_temp((highest - lowest) * streams[0].stride);
+-			vgl_fast_memcpy(ptrs[0], (void *)cur_vao->vertex_attrib_offsets[p->attr_map[0]] + lowest * streams[0].stride, (highest - lowest) * streams[0].stride);		
++			vgl_wr_copy(ptrs[0], (void *)cur_vao->vertex_attrib_offsets[p->attr_map[0]] + lowest * streams[0].stride, (highest - lowest) * streams[0].stride);		
+ 			for (int i = 0; i < p->attr_num; i++) {
+ 				uint8_t attr_idx = p->attr_map[i];
+ 				attributes[i].regIndex = p->attr[attr_idx].regIndex;
+@@ -1553,7 +1725,7 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean
+ #endif
+ 		{
+ 			ptrs[0] = gpu_alloc_mapped_temp(count * streams[0].stride);
+-			vgl_fast_memcpy(ptrs[0], (void *)cur_vao->vertex_attrib_offsets[p->attr_map[0]] + first * streams[0].stride, count * streams[0].stride);
++			vgl_wr_copy(ptrs[0], (void *)cur_vao->vertex_attrib_offsets[p->attr_map[0]] + first * streams[0].stride, count * streams[0].stride);
+ 		}
+ 	}
+ 	for (int i = 0; i < p->attr_num; i++) {
+@@ -1586,7 +1758,7 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean
+ #endif
+ 			{
+ 				ptrs[0] = gpu_alloc_mapped_temp(count * streams[0].stride);
+-				vgl_fast_memcpy(ptrs[0], (void *)cur_vao->vertex_attrib_offsets[p->attr_map[0]] + first * streams[0].stride, count * streams[0].stride);
++				vgl_wr_copy(ptrs[0], (void *)cur_vao->vertex_attrib_offsets[p->attr_map[0]] + first * streams[0].stride, count * streams[0].stride);
+ 			}
+ 			for (int i = 0; i < p->attr_num; i++) {
+ 				uint8_t attr_idx = p->attr_map[i];
+@@ -1920,7 +2092,7 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
+ #endif
+ 		{
+ 			ptrs[0] = gpu_alloc_mapped_temp(top_idx * streams[0].stride);
+-			vgl_fast_memcpy(ptrs[0], (void *)cur_vao->vertex_attrib_offsets[p->attr_map[0]], top_idx * streams[0].stride);
++			vgl_wr_copy(ptrs[0], (void *)cur_vao->vertex_attrib_offsets[p->attr_map[0]], top_idx * streams[0].stride);
+ 		}
+ 	}
+ 	for (int i = 0; i < p->attr_num; i++) {
+@@ -1953,7 +2125,7 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
+ #endif
+ 			{
+ 				ptrs[0] = gpu_alloc_mapped_temp(top_idx * streams[0].stride);
+-				vgl_fast_memcpy(ptrs[0], (void *)cur_vao->vertex_attrib_offsets[p->attr_map[0]], top_idx * streams[0].stride);
++				vgl_wr_copy(ptrs[0], (void *)cur_vao->vertex_attrib_offsets[p->attr_map[0]], top_idx * streams[0].stride);
+ 			}
+ 			for (int i = 0; i < p->attr_num; i++) {
+ 				uint8_t attr_idx = p->attr_map[i];
+@@ -2518,6 +2690,7 @@ GLuint glCreateProgram(void) {
+ 			progs[i].attr_idx = 0;
+ 			progs[i].max_frag_texunit_idx = 0;
+ 			progs[i].max_vert_texunit_idx = 0;
++			vgl_reset_draw_caches(&progs[i]);
+ #ifdef HAVE_FFP_SHADER_SUPPORT
+ 			for (int j = 0; j < FFP_BINDS_NUM; j++) {
+ 				progs[i].ffp_binds[j] = NULL;
+@@ -2628,6 +2801,7 @@ void glDeleteProgram(GLuint prog) {
+ 	// Releasing both vertex and fragment programs from sceGxmShaderPatcher
+ 	if (p->status) {
+ 		sceGxmFinish(gxm_context);
++		vgl_reset_draw_caches(p);
+ 		for (uint8_t k = 0; k < p->fprog_cache_count; k++) {
+ 			if (p->fprog_cache[k].fprog) {
+ 				sceGxmShaderPatcherReleaseFragmentProgram(gxm_shader_patcher, p->fprog_cache[k].fprog);
+@@ -2678,6 +2852,10 @@ void glDeleteProgram(GLuint prog) {
+ 		}
+ 	}
+ 	p->status = PROG_INVALID;
++	if (prog == cur_program) {
++		dirty_shader_frag_unifs = GL_TRUE;
++		dirty_shader_vert_unifs = GL_TRUE;
++	}
+ }
+ 
+ void glGetProgramInfoLog(GLuint program, GLsizei maxLength, GLsizei *length, GLchar *infoLog) {
+@@ -2848,6 +3026,7 @@ void glLinkProgram(GLuint progr) {
+ 	p->fprog = NULL;
+ 	p->fprog_cache_count = 0;
+ 	p->fprog_cache_next = 0;
++	vgl_reset_draw_caches(p);
+ 	
+ 	// Set up uniform buffers
+ 	if (p->vshader->unif_buf_size) {
+@@ -3229,6 +3408,7 @@ GLint glGetUniformLocation(GLuint prog, const GLchar *name) {
+ }
+ 
+ #define vgl_fill_uniform_data(p, type, size, count) { \
++	vgl_note_unif_write(u->vptr, u->fptr); \
+ 	if (count == 1 && size >= 1 && size <= 4 && offs == 0 && (type == SCE_GXM_PARAMETER_TYPE_F32 || type == SCE_GXM_PARAMETER_TYPE_S32)) { \
+ 		const SceGxmParameterType dst_type = sceGxmProgramParameterGetType(u->ptr); \
+ 		if (dst_type == type) { \
+diff --git a/source/gxm.c b/source/gxm.c
+index 2ed5bf1..c8c4cd5 100644
+--- a/source/gxm.c
++++ b/source/gxm.c
+@@ -590,6 +590,7 @@ static inline __attribute__((always_inline)) void scene_end(void) {
+ 	query_fence.value++;
+ 	vgl_gxm_state_touched(); // Infected port (patch 0003)
+ 	sceGxmEndScene(gxm_context, NULL, &query_fence);
++	vgl_unif_pool_gen++;
+ 	if (system_app_mode && vsync_interval)
+ 		sceDisplayWaitVblankStartMulti(vsync_interval);
+ }
+diff --git a/source/textures.c b/source/textures.c
+index 8aea1e1..413e98a 100644
+--- a/source/textures.c
++++ b/source/textures.c
+@@ -1247,7 +1247,7 @@ static inline __attribute__((always_inline)) void _glTexSubImage2D(texture *tex,
+ 			uint32_t line_size = width * bpp;
+ 			uint32_t src_stride = (unpack_row_len ? unpack_row_len : width) * bpp;
+ 			if (xoffset == 0 && src_stride == mip_w * bpp && src_stride == mip_stride) {
+-				vgl_fast_memcpy(ptr, data, line_size * height);
++				vgl_tex_copy(ptr, data, line_size * height);
+ 			} else {
+ 				for (int i = 0; i < height; i++) {
+ 					vgl_fast_memcpy(ptr, data, line_size);
+diff --git a/source/utils/gpu_utils.c b/source/utils/gpu_utils.c
+index 44ee1e4..c01943a 100644
+--- a/source/utils/gpu_utils.c
++++ b/source/utils/gpu_utils.c
+@@ -455,8 +455,8 @@ void gpu_alloc_texture(uint32_t w, uint32_t h, SceGxmTextureFormat format, const
+ 			uint8_t *src = (uint8_t *)data;
+ 			uint8_t *dst;
+ 			if (fast_store) { // Internal Format and Data Format are the same, we can just use vgl_fast_memcpy for better performance
+-				if (aligned_w == w) // Texture size is already aligned, we can use a single vgl_fast_memcpy for better performance
+-					vgl_fast_memcpy(texture_data, src, tex_size);
++				if (aligned_w == w) // Texture size is already aligned, we can use a single copy for better performance
++					vgl_tex_copy(texture_data, src, tex_size);
+ 				else {
+ 					uint32_t line_size = w * bpp;
+ 					for (int i = 0; i < h; i++) {
+diff --git a/source/utils/gxm_utils.c b/source/utils/gxm_utils.c
+index 30b6248..fd5fa65 100644
+--- a/source/utils/gxm_utils.c
++++ b/source/utils/gxm_utils.c
+@@ -23,6 +23,7 @@
+ #include "../shared.h"
+ #include <stdio.h>
+ #include <stddef.h>
++#include <arm_neon.h>
+ 
+ #define XXH_INLINE_ALL
+ #define XXH_memcpy vgl_fast_memcpy
+@@ -33,6 +34,7 @@
+ 
+ void *vgl_def_frag_buf = NULL;
+ void *vgl_def_vert_buf = NULL;
++uint32_t vgl_unif_pool_gen = 1;
+ static uint8_t *unif_pool = NULL;
+ static uint32_t unif_idx = 0;
+ 
+@@ -82,12 +84,37 @@ static inline __attribute__((always_inline)) void vertex_program_cache_profile_e
+ }
+ #endif
+ 
++static inline __attribute__((always_inline)) GLboolean vgl_fast_memcmp(const void *a, const void *b, uint32_t size) {
++	switch (size) {
++	case 4: {
++		uint32_t x, y;
++		__builtin_memcpy(&x, a, 4);
++		__builtin_memcpy(&y, b, 4);
++		return x == y;
++	}
++	case 8: {
++		uint32_t x[2], y[2];
++		__builtin_memcpy(x, a, 8);
++		__builtin_memcpy(y, b, 8);
++		return x[0] == y[0] && x[1] == y[1];
++	}
++	case 16: {
++		uint32_t x[4], y[4];
++		__builtin_memcpy(x, a, 16);
++		__builtin_memcpy(y, b, 16);
++		return x[0] == y[0] && x[1] == y[1] && x[2] == y[2] && x[3] == y[3];
++	}
++	default:
++		return sceClibMemcmp(a, b, size) == 0;
++	}
++}
++
+ static inline __attribute__((always_inline)) GLboolean vertex_program_is_mru(const vertex_program_cache_mru_entry *entry, SceGxmShaderPatcherId id, const SceGxmVertexAttribute *attr, uint32_t attr_num, const SceGxmVertexStream *stream, uint32_t stream_num) {
+ 	if (entry->id != id || entry->attr_num != attr_num || entry->stream_num != stream_num) {
+ 		return GL_FALSE;
+-	} else if (attr_num && sceClibMemcmp(entry->attr, attr, attr_num * sizeof(SceGxmVertexAttribute))) {
++	} else if (attr_num && !vgl_fast_memcmp(entry->attr, attr, attr_num * sizeof(SceGxmVertexAttribute))) {
+ 		return GL_FALSE;
+-	} else if (stream_num && sceClibMemcmp(entry->stream, stream, stream_num * sizeof(SceGxmVertexStream))) {
++	} else if (stream_num && !vgl_fast_memcmp(entry->stream, stream, stream_num * sizeof(SceGxmVertexStream))) {
+ 		return GL_FALSE;
+ 	}
+ 	return GL_TRUE;
+@@ -237,6 +264,7 @@ void *vglReserveUniformCircularPoolBuffer(uint32_t size) {
+ #endif
+ 		r = unif_pool;
+ 		unif_idx = size;
++		vgl_unif_pool_gen++;
+ 	} else {
+ 		r = (unif_pool + unif_idx);
+ 		unif_idx += size;
+@@ -256,48 +284,85 @@ void *vglReserveUniformCircularPoolBuffer(uint32_t size) {
+ 		dst += align_size; \
+ 	}
+ 
+-// Allowing for fast load/store on small copies where this would be faster than sceClibMemcpy
+-static __attribute__((noinline)) void vgl_fast_uniform_copy(void *dst, const void *src, size_t size) {
+-	switch (size) {
+-	case 1:
+-		__builtin_memcpy(dst, src, 1);
+-		break;
+-	case 2:
+-		__builtin_memcpy(dst, src, 2);
+-		break;
+-	case 3:
+-		__builtin_memcpy(dst, src, 3);
+-		break;
+-	case 4:
+-		__builtin_memcpy(dst, src, 4);
+-		break;
+-	case 6:
+-		__builtin_memcpy(dst, src, 6);
+-		break;
+-	case 8:
+-		__builtin_memcpy(dst, src, 8);
+-		break;
+-	case 12:
+-		__builtin_memcpy(dst, src, 12);
+-		break;
+-	case 16:
+-		__builtin_memcpy(dst, src, 16);
+-		break;
+-	case 24:
+-		__builtin_memcpy(dst, src, 24);
+-		break;
+-	case 48:
+-		__builtin_memcpy(dst, src, 48);
+-		break;
+-	default:
+-		vgl_fast_memcpy(dst, src, size);
+-		break;
++// NEON float -> half conversion for F16 uniform arrays, bit-identical to __gnu_f2h_ieee.
++static __attribute__((noinline)) uint16_t vgl_f32_to_f16(uint32_t x) {
++	const uint32_t sign = (x >> 16) & 0x8000u;
++	const uint32_t a = x & 0x7fffffffu;
++	if (a >= 0x47800000u)
++		return (uint16_t)(sign | (a > 0x7f800000u ? (0x7e00u | ((a & 0x7fffffu) >> 13)) : 0x7c00u));
++	if (a >= 0x38800000u)
++		return (uint16_t)(sign | ((a - 0x38000000u + 0xfffu + ((a >> 13) & 1u)) >> 13));
++	if (a < 0x33000000u)
++		return (uint16_t)sign;
++	const uint32_t m = (a & 0x7fffffu) | 0x800000u;
++	const uint32_t sh = 126u - (a >> 23);
++	return (uint16_t)(sign | ((m + (1u << (sh - 1)) - 1u + ((m >> sh) & 1u)) >> sh));
++}
++
++static void vgl_f32x4_to_f16x4_array(uint16_t *dst, const float *src, uint32_t count) {
++	const uint32x4_t absmask = vdupq_n_u32(0x7fffffffu);
++	const uint32x4_t signmask = vdupq_n_u32(0x80000000u);
++	const uint32x4_t lo = vdupq_n_u32(0x38800000u);
++	const uint32x4_t span = vdupq_n_u32(0x47800000u - 0x38800000u);
++	const uint32x4_t rebias = vdupq_n_u32(0x38000000u - 0xfffu);
++	const uint32x4_t one = vdupq_n_u32(1u);
++	uint32x4_t bad = vdupq_n_u32(0u);
++	uint16_t *d = dst;
++	const uint32_t *s = (const uint32_t *)src;
++	for (uint32_t i = 0; i < count; i++, s += 4, d += 4) {
++		const uint32x4_t x = vld1q_u32(s);
++		const uint32x4_t a = vandq_u32(x, absmask);
++		const uint32x4_t sign = vshrq_n_u32(vandq_u32(x, signmask), 16);
++		const uint32x4_t nz = vtstq_u32(a, a);
++		const uint32x4_t out = vcgeq_u32(vsubq_u32(a, lo), span);
++		bad = vorrq_u32(bad, vandq_u32(nz, out));
++		const uint32x4_t odd = vandq_u32(vshrq_n_u32(a, 13), one);
++		uint32x4_t r = vshrq_n_u32(vaddq_u32(vsubq_u32(a, rebias), odd), 13);
++		r = vorrq_u32(vandq_u32(r, nz), sign);
++		vst1_u16(d, vmovn_u32(r));
++	}
++	const uint32x2_t b2 = vorr_u32(vget_low_u32(bad), vget_high_u32(bad));
++	if (__builtin_expect((vget_lane_u32(b2, 0) | vget_lane_u32(b2, 1)) != 0, 0)) {
++		const uint32_t *t = (const uint32_t *)src;
++		for (uint32_t i = 0; i < count * 4; i++)
++			dst[i] = vgl_f32_to_f16(t[i]);
+ 	}
+ }
+ 
++// Keep common vec2/vec4 copies as direct fast paths, then inline other small sizes.
+ static inline __attribute__((always_inline)) void vgl_uniform_copy(void *dst, const void *src, size_t size) {
+-	if (size <= 16 || size == 24 || size == 48) {
+-		vgl_fast_uniform_copy(dst, src, size);
++	if (size == 8) {
++		__builtin_memcpy(dst, src, 8);
++	} else if (size == 16) {
++		__builtin_memcpy(dst, src, 16);
++	} else if (size <= 16) {
++		switch (size) {
++		case 1:
++			__builtin_memcpy(dst, src, 1);
++			break;
++		case 2:
++			__builtin_memcpy(dst, src, 2);
++			break;
++		case 3:
++			__builtin_memcpy(dst, src, 3);
++			break;
++		case 4:
++			__builtin_memcpy(dst, src, 4);
++			break;
++		case 6:
++			__builtin_memcpy(dst, src, 6);
++			break;
++		case 12:
++			__builtin_memcpy(dst, src, 12);
++			break;
++		default:
++			vgl_fast_memcpy(dst, src, size);
++			break;
++		}
++	} else if (size == 24) {
++		__builtin_memcpy(dst, src, 24);
++	} else if (size == 48) {
++		__builtin_memcpy(dst, src, 48);
+ 	} else {
+ 		vgl_fast_memcpy(dst, src, size);
+ 	}
+@@ -420,7 +485,18 @@ void vglSetUniformData(uint8_t *uniformBuffer, const SceGxmParameterType t, cons
+ 			break;
+ 		case SCE_GXM_PARAMETER_TYPE_F16:
+ 			if (input_type == SCE_GXM_PARAMETER_TYPE_F32) {
+-				decode_unif_component_simple(4, float, __fp16)
++				if (componentCount == 4) {
++					vgl_f32x4_to_f16x4_array((uint16_t *)uniformBuffer, (const float *)sourceData, count);
++				} else {
++					const uint32_t *src = (const uint32_t *)sourceData;
++					uint16_t *dst = (uint16_t *)uniformBuffer;
++					for (int i = 0; i < count; i++) {
++						for (int j = 0; j < componentCount; j++)
++							dst[j] = vgl_f32_to_f16(src[j]);
++						src += componentCount;
++						dst += 4;
++					}
++				}
+ 			} else {
+ 				decode_unif_component_simple(4, int32_t, __fp16)
+ 			}
+diff --git a/source/utils/gxm_utils.h b/source/utils/gxm_utils.h
+index e297278..2bc44c1 100644
+--- a/source/utils/gxm_utils.h
++++ b/source/utils/gxm_utils.h
+@@ -26,6 +26,7 @@
+ 
+ extern void *vgl_def_frag_buf;
+ extern void *vgl_def_vert_buf;
++extern uint32_t vgl_unif_pool_gen;
+ extern SceGxmContext *gxm_context;
+ 
+ void vglSetupUniformCircularPool(void);
+diff --git a/source/utils/mem_utils.h b/source/utils/mem_utils.h
+index 5c97685..179dd07 100644
+--- a/source/utils/mem_utils.h
++++ b/source/utils/mem_utils.h
+@@ -35,6 +35,10 @@
+ #define vgl_fast_memcpy sceClibMemcpy
+ #endif
+ 
++// Write-combining NEON/DMA copies into uncached pools and DMA texture uploads (utils/wrcopy.c)
++void vgl_wr_copy(void *dst, const void *src, uint32_t n);
++void vgl_tex_copy(void *dst, const void *src, uint32_t n);
++
+ extern vglMemType VGL_MEM_MAIN; // Flag for VRAM usage for allocations
+ 
+ // Support for older vitasdk versions for CI based on ancient builds
+diff --git a/source/utils/wrcopy.c b/source/utils/wrcopy.c
+new file mode 100644
+index 0000000..f0c84c9
+--- /dev/null
++++ b/source/utils/wrcopy.c
+@@ -0,0 +1,188 @@
++/*
++ * wrcopy.c:
++ *  - vgl_wr_copy: NEON 64B / vstm 128B / DMA copies into uncached pools (stream buffers, uniform ring, client arrays)
++ *    with mode 3 -> mode 1 NEON fallback.
++ *  - vgl_tex_copy: DMA engine contiguous linear texture upload copy (8 KiB+, full span strictly below 0x81000000).
++ */
++#include <stdint.h>
++#include <string.h>
++#include <psp2/kernel/clib.h>
++#include <psp2/kernel/dmac.h>
++#include <psp2/kernel/processmgr.h>
++#include "wrcopy.h"
++
++#ifdef DISABLE_CLIB
++#define vgl_wr_memcpy memcpy
++#else
++#define vgl_wr_memcpy sceClibMemcpy
++#endif
++
++#define VGL_WRCOPY_MIN 192u
++#define VGL_DMA_ADDR_LIMIT 0x81000000u
++#ifndef VGL_WR_ADDR
++#define VGL_WR_ADDR(p) ((uint32_t)(uintptr_t)(p))
++#endif
++#define VGL_DMA_SPAN_OK(p, n) ((n) <= VGL_DMA_ADDR_LIMIT && VGL_WR_ADDR(p) <= VGL_DMA_ADDR_LIMIT - (n))
++
++static volatile int vgl_wr_mode = 0;
++static volatile int vgl_wr_fb = 1; // mode 3 fallback: 1 = mode 1 NEON stores (default), 0 = vgl_wr_memcpy
++uint32_t vgl_wr_stat[8];           // [0..1] NEON copies/bytes, [2..3] clib copies/bytes, [4..5] DMA copies/bytes, [6] 8KiB+ >=0x81000000 skips, [7] DMA errors
++
++static inline void wr_neon64(uint8_t *d, const uint8_t *s, uint32_t blocks) {
++	__asm__ volatile(
++		"1:\n\t"
++		"pld [%1, #256]\n\t"
++		"vld1.8 {d0-d3}, [%1]!\n\t"
++		"vld1.8 {d4-d7}, [%1]!\n\t"
++		"subs %2, %2, #1\n\t"
++		"vst1.64 {d0-d3}, [%0:256]!\n\t"
++		"vst1.64 {d4-d7}, [%0:256]!\n\t"
++		"bne 1b\n\t"
++		: "+r"(d), "+r"(s), "+r"(blocks)
++		:
++		: "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "memory", "cc");
++}
++
++static inline void wr_vstm128(uint8_t *d, const uint8_t *s, uint32_t blocks) {
++	__asm__ volatile(
++		"1:\n\t"
++		"pld [%1, #256]\n\t"
++		"vld1.8 {d0-d3}, [%1]!\n\t"
++		"vld1.8 {d4-d7}, [%1]!\n\t"
++		"vld1.8 {d8-d11}, [%1]!\n\t"
++		"vld1.8 {d12-d15}, [%1]!\n\t"
++		"subs %2, %2, #1\n\t"
++		"vstmia %0!, {d0-d15}\n\t"
++		"bne 1b\n\t"
++		: "+r"(d), "+r"(s), "+r"(blocks)
++		:
++		: "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9", "d10", "d11", "d12", "d13", "d14", "d15", "memory", "cc");
++}
++
++void vglSetWriteCopyFallback(int on) {
++	vgl_wr_fb = on ? 1 : 0;
++}
++int vglGetWriteCopyFallback(void) {
++	return vgl_wr_fb;
++}
++
++void vglWriteCopyVariant(int mode, void *dst, const void *src, uint32_t n) {
++	uint8_t *d = (uint8_t *)dst;
++	const uint8_t *s = (const uint8_t *)src;
++	if (mode == 3) {
++#ifndef DISABLE_DMAC
++		if (n >= 0x2000u) {
++			if (VGL_DMA_SPAN_OK(s, n) && VGL_DMA_SPAN_OK(d, n)) {
++				if (sceDmacMemcpy(d, s, n) >= 0) {
++					vgl_wr_stat[4]++;
++					vgl_wr_stat[5] += n;
++					return;
++				}
++				vgl_wr_stat[7]++;
++			} else {
++				vgl_wr_stat[6]++;
++			}
++		}
++#endif
++		if (!vgl_wr_fb) {
++			vgl_wr_stat[2]++;
++			vgl_wr_stat[3] += n;
++			vgl_wr_memcpy(d, s, n);
++			return;
++		}
++		mode = 1;
++	}
++	if (mode != 1 && mode != 2) {
++		vgl_wr_stat[2]++;
++		vgl_wr_stat[3] += n;
++		vgl_wr_memcpy(d, s, n);
++		return;
++	}
++	const uint32_t unit = mode == 1 ? 64u : 128u;
++	uint32_t head = (uint32_t)(-(intptr_t)d) & 63u;
++	if (n < head + unit) {
++		vgl_wr_stat[2]++;
++		vgl_wr_stat[3] += n;
++		vgl_wr_memcpy(d, s, n);
++		return;
++	}
++	vgl_wr_stat[0]++;
++	vgl_wr_stat[1] += n;
++	if (head) {
++		vgl_wr_memcpy(d, s, head);
++		d += head;
++		s += head;
++		n -= head;
++	}
++	const uint32_t blocks = n >> (mode == 1 ? 6 : 7);
++	if (mode == 1)
++		wr_neon64(d, s, blocks);
++	else
++		wr_vstm128(d, s, blocks);
++	d += blocks * unit;
++	s += blocks * unit;
++	n -= blocks * unit;
++	if (n)
++		vgl_wr_memcpy(d, s, n);
++}
++
++void vglSetWriteCopy(int mode) {
++	vgl_wr_mode = (mode >= 1 && mode <= 3) ? mode : 0;
++}
++int vglGetWriteCopy(void) {
++	return vgl_wr_mode;
++}
++void vglWriteCopyStats(uint32_t *out4) {
++	for (int i = 0; i < 4; i++)
++		out4[i] = vgl_wr_stat[i];
++}
++void vglWriteCopyStats8(uint32_t *out8) {
++	for (int i = 0; i < 8; i++)
++		out8[i] = vgl_wr_stat[i];
++}
++
++static volatile int vgl_tex_mode = 0;
++static uint32_t vgl_tex_stat[6]; // dma copies, dma bytes, dma us, cpu copies, differences (mode 2), refusals
++void vglSetTextureCopyDma(int mode) {
++	vgl_tex_mode = (mode == 1 || mode == 2) ? mode : 0;
++}
++void vglTextureCopyStats(uint32_t *out6) {
++	for (int i = 0; i < 6; i++)
++		out6[i] = vgl_tex_stat[i];
++}
++void vgl_tex_copy(void *dst, const void *src, uint32_t n) {
++	const int m = vgl_tex_mode;
++	if (m == 0) {
++		vgl_wr_memcpy(dst, src, n);
++		return;
++	}
++#ifndef DISABLE_DMAC
++	if (n >= 0x2000u && VGL_DMA_SPAN_OK(src, n) && VGL_DMA_SPAN_OK(dst, n)) {
++		const uint64_t t0 = sceKernelGetProcessTimeWide();
++		if (sceDmacMemcpy(dst, src, n) >= 0) {
++			vgl_tex_stat[0]++;
++			vgl_tex_stat[1] += n;
++			vgl_tex_stat[2] += (uint32_t)(sceKernelGetProcessTimeWide() - t0);
++			if (m == 2 && memcmp(dst, src, n) != 0) {
++				vgl_tex_stat[4]++;
++				vgl_wr_memcpy(dst, src, n);
++			}
++			return;
++		}
++		vgl_tex_stat[5]++;
++	}
++#endif
++	vgl_tex_stat[3]++;
++	vgl_wr_memcpy(dst, src, n);
++}
++
++void vgl_wr_copy(void *dst, const void *src, uint32_t n) {
++	const int m = vgl_wr_mode;
++	if (m == 0 || n < VGL_WRCOPY_MIN) {
++		vgl_wr_stat[2]++;
++		vgl_wr_stat[3] += n;
++		vgl_wr_memcpy(dst, src, n);
++		return;
++	}
++	vglWriteCopyVariant(m, dst, src, n);
++}
+diff --git a/source/utils/wrcopy.h b/source/utils/wrcopy.h
+new file mode 100644
+index 0000000..820c348
+--- /dev/null
++++ b/source/utils/wrcopy.h
+@@ -0,0 +1,18 @@
++#ifndef _WRCOPY_H_
++#define _WRCOPY_H_
++#include <stdint.h>
++
++// NEON/vstm/DMA write-combining copies into uncached pools and DMA linear texture uploads.
++void vgl_wr_copy(void *dst, const void *src, uint32_t n);
++void vglSetWriteCopy(int mode);
++int vglGetWriteCopy(void);
++void vglWriteCopyVariant(int mode, void *dst, const void *src, uint32_t n);
++void vglWriteCopyStats(uint32_t *out4);
++void vglWriteCopyStats8(uint32_t *out8);
++void vglSetWriteCopyFallback(int on);
++int vglGetWriteCopyFallback(void);
++
++void vgl_tex_copy(void *dst, const void *src, uint32_t n);
++void vglSetTextureCopyDma(int mode);
++void vglTextureCopyStats(uint32_t *out6);
++#endif
+diff --git a/source/vitaGL.h b/source/vitaGL.h
+index 8284a11..0f24f10 100644
+--- a/source/vitaGL.h
++++ b/source/vitaGL.h
+@@ -1391,6 +1391,24 @@ void vglUseExtraMem(GLboolean usage);
+ // Simplified function to enable or disable V-Sync. For more fine granularity on the swap interval use eglSwapInterval.
+ void vglWaitVblankStart(GLboolean enable);
+ 
++// Write-combining NEON/DMA copies and DMA texture upload (default off).
++void vglSetWriteCopy(int mode);
++int vglGetWriteCopy(void);
++void vglSetWriteCopyFallback(int on);
++int vglGetWriteCopyFallback(void);
++void vglWriteCopyStats(uint32_t *out4);
++void vglWriteCopyStats8(uint32_t *out8);
++void vglSetTextureCopyDma(int mode);
++void vglTextureCopyStats(uint32_t *out6);
++
++// Uniform-ring reuse caches (custom_shaders.c; off by default).
++#define VGL_DRAWCACHE_FRAGMEMO 1
++#define VGL_DRAWCACHE_UNIREUSE 2
++#define VGL_DRAWCACHE_UNIHIST  4
++void vglSetDrawCaches(uint32_t flags);
++void vglSetUniHistCap(uint32_t bytes);
++void vglGetDrawCacheStats(uint32_t *stats);
++
+ #ifdef __cplusplus
+ }
+ #endif
