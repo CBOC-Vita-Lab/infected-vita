@@ -42,6 +42,9 @@ constexpr uint32_t Vt(uint32_t w) { return (w >> 16u) & 0x7Fu; }
 constexpr uint32_t Ix(uint32_t reg, uint32_t len, uint32_t lane) {
     return static_cast<uint32_t>(AllegrexContext::vfpu_vector_lane_index(reg, len, lane));
 }
+constexpr bool Contig3(uint32_t reg) {
+    return Ix(reg, 3, 1) == Ix(reg, 3, 0) + 1 && Ix(reg, 3, 2) == Ix(reg, 3, 0) + 2;
+}
 constexpr bool Contig4(uint32_t reg) {
     return Ix(reg, 4, 1) == Ix(reg, 4, 0) + 1 && Ix(reg, 4, 2) == Ix(reg, 4, 0) + 2 && Ix(reg, 4, 3) == Ix(reg, 4, 0) + 3;
 }
@@ -55,6 +58,19 @@ constexpr uint32_t MIx(uint32_t reg, uint32_t side, uint32_t j, uint32_t i) {
     else if (side == 3u) row = (reg >> 6u) & 1u;
     const uint32_t base = matrix * 16u;
     return transpose ? base + (((row + i) & 3u) * 4u + ((column + j) & 3u)) : base + (((column + j) & 3u) * 4u + ((row + i) & 3u));
+}
+// a side-3 matrix register stored with element (j, i) at base + 4 j + i (M-registers) or 4 i + j (E-registers)
+constexpr bool ContigM3(uint32_t reg) {
+    for (uint32_t j = 0; j < 3; ++j)
+        for (uint32_t i = 0; i < 3; ++i)
+            if (MIx(reg, 3, j, i) != MIx(reg, 3, 0, 0) + j * 4u + i) return false;
+    return true;
+}
+constexpr bool ContigM3T(uint32_t reg) {
+    for (uint32_t j = 0; j < 3; ++j)
+        for (uint32_t i = 0; i < 3; ++i)
+            if (MIx(reg, 3, j, i) != MIx(reg, 3, 0, 0) + i * 4u + j) return false;
+    return true;
 }
 // a side-4 matrix register that is stored as 16 consecutive floats with element (j, i) at 4 j + i
 constexpr bool ContigM4(uint32_t reg) {
@@ -252,7 +268,13 @@ template <uint32_t W, uint32_t S, uint32_t T, uint32_t D, bool DoEat = true> sta
 #if LEAN_HAVE_NEON
         if constexpr (L == 4u && Contig4(vs) && Contig4(vt)) {
             const float32x4_t p = vmulq_f32(vld1q_f32(&V(Ix(vs, 4, 0))), vld1q_f32(&V(Ix(vt, 4, 0))));
+#if defined(__ARM_NEON) && defined(__arm__)
+            float32x2_t s = vadd_f32(vget_low_f32(p), vget_high_f32(p));
+            s = vpadd_f32(s, s);
+            r = vget_lane_f32(s, 0);
+#else
             r += vgetq_lane_f32(p, 0); r += vgetq_lane_f32(p, 1); r += vgetq_lane_f32(p, 2); r += vgetq_lane_f32(p, 3);
+#endif
         } else
 #endif
         {
@@ -684,6 +706,45 @@ template <uint32_t W, uint32_t S, uint32_t T, uint32_t D, bool DoEat = true> sta
         }
 #endif
         if constexpr (side == 3u) {
+#if LEAN_HAVE_NEON
+            if constexpr ((ContigM3(vs) && MIx(vs, 3, 0, 0) <= 112u) || (ContigM3T(vs) && MIx(vs, 3, 0, 2) <= 124u)) {
+                float32x4_t col[3];
+                if constexpr (ContigM3T(vs)) {
+                    col[0] = vld1q_f32(&V(MIx(vs, 3, 0, 0)));
+                    col[1] = vld1q_f32(&V(MIx(vs, 3, 0, 1)));
+                    col[2] = vld1q_f32(&V(MIx(vs, 3, 0, 2)));
+                } else {
+                    const float32x4x4_t cm = vld4q_f32(&V(MIx(vs, 3, 0, 0)));
+                    col[0] = cm.val[0]; col[1] = cm.val[1]; col[2] = cm.val[2];
+                }
+                float32x4_t acc;
+                if constexpr (input_length == 3u && Contig3(vt) && Ix(vt, 3, 0) <= 124u) {
+                    const float32x4_t tv = vld1q_f32(&V(Ix(vt, 3, 0)));
+                    const float32x2_t lo = vget_low_f32(tv), hi = vget_high_f32(tv);
+                    acc = vaddq_f32(vdupq_n_f32(0.0f), vmulq_lane_f32(col[0], lo, 0));
+                    acc = vaddq_f32(acc, vmulq_lane_f32(col[1], lo, 1));
+                    acc = vaddq_f32(acc, vmulq_lane_f32(col[2], hi, 0));
+                } else {
+                    const float t0 = input_length >= 1u ? V(Ix(vt, 3, 0)) : 0.0f;
+                    const float t1 = input_length >= 2u ? V(Ix(vt, 3, 1)) : 0.0f;
+                    const float t2 = input_length >= 3u ? V(Ix(vt, 3, 2)) : 1.0f;
+                    acc = vaddq_f32(vdupq_n_f32(0.0f), vmulq_n_f32(col[0], t0));
+                    acc = vaddq_f32(acc, vmulq_n_f32(col[1], t1));
+                    acc = vaddq_f32(acc, vmulq_n_f32(col[2], t2));
+                }
+#if defined(__ARM_NEON)
+                if constexpr (Contig3(vd)) {
+                    vst1_f32(&V(Ix(vd, 3, 0)), vget_low_f32(acc));
+                    vst1q_lane_f32(&V(Ix(vd, 3, 2)), acc, 2);
+                    return;
+                }
+#endif
+                V(Ix(vd, 3, 0)) = vgetq_lane_f32(acc, 0);
+                V(Ix(vd, 3, 1)) = vgetq_lane_f32(acc, 1);
+                V(Ix(vd, 3, 2)) = vgetq_lane_f32(acc, 2);
+                return;
+            }
+#endif
             const float t0 = input_length >= 1u ? V(Ix(vt, 3, 0)) : 0.0f;
             const float t1 = input_length >= 2u ? V(Ix(vt, 3, 1)) : 0.0f;
             const float t2 = input_length >= 3u ? V(Ix(vt, 3, 2)) : 1.0f;
@@ -774,6 +835,345 @@ template <uint32_t W, uint32_t S, uint32_t T, uint32_t D, bool DoEat = true> sta
     }
     for (uint32_t j = 0; j < side; ++j)
         for (uint32_t i = 0; i < side; ++i) V(MIx(vd, side, j, i)) = result[j * 4u + i];
+    if constexpr (DoEat) Eat<S, T, D>();
+}
+
+// vcst
+template <uint32_t W, uint32_t S, uint32_t T, uint32_t D, bool DoEat = true> static LEAN_INLINE void vcst() {
+    static constexpr uint32_t kCstBits[32] = {
+        0x00000000u, 0x7F7FFFFFu, 0x3FB504F3u, 0x3F3504F3u, 0x3F906EBAu, 0x3F22F983u, 0x3EA2F983u, 0x3F490FDBu,
+        0x3FC90FDBu, 0x40490FDBu, 0x402DF854u, 0x3FB8AA3Bu, 0x3EDE5BD9u, 0x3F317218u, 0x40135D8Eu, 0x40C90FDBu,
+        0x3F060A92u, 0x3E9A209Bu, 0x40549A78u, 0x3F5DB3D7u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+    };
+    constexpr uint32_t L = Len(W), vd = Vd(W);
+    constexpr float c = __builtin_bit_cast(float, kCstBits[(W >> 16u) & 31u]);
+#if LEAN_HAVE_NEON
+    if constexpr (L == 4u && D == kD0 && Contig4(vd)) {
+        vst1q_f32(&V(Ix(vd, 4, 0)), vdupq_n_f32(c));
+        if constexpr (DoEat) Eat<S, T, D>();
+        return;
+    }
+#endif
+    const float v[4] = {c, c, c, c};
+    Wr<vd, L, D>(v);
+    if constexpr (DoEat) Eat<S, T, D>();
+}
+
+// vocp (1 - s)
+template <uint32_t W, uint32_t S, uint32_t T, uint32_t D, bool DoEat = true> static LEAN_INLINE void vocp() {
+    constexpr uint32_t L = Len(W), vd = Vd(W), vs = Vs(W);
+#if LEAN_HAVE_NEON
+    if constexpr (L == 4u && S == kS0 && T == kT0 && D == kD0 && Contig4(vs) && Contig4(vd)) {
+        const float32x4_t a = vld1q_f32(&V(Ix(vs, 4, 0)));
+        vst1q_f32(&V(Ix(vd, 4, 0)), vsubq_f32(vdupq_n_f32(1.0f), a));
+        return;
+    }
+#endif
+    if constexpr (S == kS0 && T == kT0 && D == kD0) {
+        float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        Rd<vs, L>(s);
+        V(Ix(vd, L, 0)) = __builtin_isnan(s[0]) ? __builtin_fabsf(s[0]) : 1.0f - s[0];
+        if constexpr (L >= 2) V(Ix(vd, L, 1)) = __builtin_isnan(s[1]) ? __builtin_fabsf(s[1]) : 1.0f - s[1];
+        if constexpr (L >= 3) V(Ix(vd, L, 2)) = __builtin_isnan(s[2]) ? __builtin_fabsf(s[2]) : 1.0f - s[2];
+        if constexpr (L >= 4) V(Ix(vd, L, 3)) = __builtin_isnan(s[3]) ? __builtin_fabsf(s[3]) : 1.0f - s[3];
+        return;
+    }
+    float s[4] = {0.0f, 0.0f, 0.0f, 0.0f}, t[4] = {0.0f, 0.0f, 0.0f, 0.0f}, r[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    Rd<vs, L>(s);
+    Spfx<S | 0x000F0000u, L>(s);
+    Spfx<(T & ~0x000000FFu) | 0x0000F055u, L>(t);
+    auto lane = [&](auto idx) {
+        constexpr uint32_t i = decltype(idx)::value;
+        constexpr uint32_t ssw = (S >> (i * 2u)) & 3u, tsw = (T >> (i * 2u)) & 3u;
+        constexpr bool sc = ((S >> (12u + i)) & 1u) != 0u, tc = ((T >> (12u + i)) & 1u) != 0u;
+        if constexpr ((!sc && ssw >= L) || (!tc && tsw >= L)) {
+            r[i] = 0.0f;
+        } else {
+            r[i] = __builtin_isnan(s[i]) ? __builtin_fabsf(s[i]) : t[i] + s[i];
+        }
+    };
+    lane(std::integral_constant<uint32_t, 0>{});
+    if constexpr (L >= 2) lane(std::integral_constant<uint32_t, 1>{});
+    if constexpr (L >= 3) lane(std::integral_constant<uint32_t, 2>{});
+    if constexpr (L >= 4) lane(std::integral_constant<uint32_t, 3>{});
+    Wr<vd, L, D>(r);
+    if constexpr (DoEat) Eat<S, T, D>();
+}
+
+// vcrs.t
+template <uint32_t W, uint32_t S, uint32_t T, uint32_t D, bool DoEat = true> static LEAN_INLINE void vcrs() {
+    constexpr uint32_t vd = Vd(W), vs = Vs(W), vt = Vt(W);
+    float s[4] = {0.0f, 0.0f, 0.0f, 0.0f}, t[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    Rd<vs, 3>(s); Spfx<S, 3>(s);
+    Rd<vt, 3>(t); Spfx<T, 3>(t);
+    const float r[4] = {s[1] * t[2], s[2] * t[0], s[0] * t[1], 0.0f};
+    Wr<vd, 3, D>(r);
+    if constexpr (DoEat) Eat<S, T, D>();
+}
+
+// vmidt
+template <uint32_t W, uint32_t S, uint32_t T, uint32_t D, bool DoEat = true> static LEAN_INLINE void vmidt() {
+    constexpr uint32_t side = Len(W), vd = Vd(W);
+    if constexpr ((S & ~0xFFu) == 0u && (D & 0xF00u) == 0u) {
+#if LEAN_HAVE_NEON
+        if constexpr (side == 4u && (ContigM4(vd) || ContigM4T(vd))) {
+            static constexpr float kId[4][4] = {
+                {1.0f, 0.0f, 0.0f, 0.0f},
+                {0.0f, 1.0f, 0.0f, 0.0f},
+                {0.0f, 0.0f, 1.0f, 0.0f},
+                {0.0f, 0.0f, 0.0f, 1.0f},
+            };
+            const uint32_t db = MIx(vd, 4, 0, 0);
+            vst1q_f32(&V(db + 0u), vld1q_f32(kId[0]));
+            vst1q_f32(&V(db + 4u), vld1q_f32(kId[1]));
+            vst1q_f32(&V(db + 8u), vld1q_f32(kId[2]));
+            vst1q_f32(&V(db + 12u), vld1q_f32(kId[3]));
+            if constexpr (DoEat) Eat<S, T, D>();
+            return;
+        }
+#endif
+        for (uint32_t row = 0u; row < side; ++row)
+            for (uint32_t col = 0u; col < side; ++col)
+                V(MIx(vd, side, row, col)) = (row == col) ? 1.0f : 0.0f;
+        if constexpr (DoEat) Eat<S, T, D>();
+        return;
+    }
+    float mat[16] = {};
+    for (uint32_t row = 0u; row < side; ++row)
+        for (uint32_t col = 0u; col < side; ++col)
+            mat[row * 4u + col] = (row == col) ? 1.0f : 0.0f;
+    constexpr uint32_t last_row = side - 1u;
+    constexpr uint32_t Sm = (S & ~0xFFu) | 0xF000u |
+        ((last_row == 0u ? 1u : 0u) << 0u) | ((last_row == 1u ? 1u : 0u) << 2u) |
+        ((last_row == 2u ? 1u : 0u) << 4u) | ((last_row == 3u ? 1u : 0u) << 6u);
+    float frow[4] = {mat[last_row * 4u + 0u], mat[last_row * 4u + 1u], mat[last_row * 4u + 2u], mat[last_row * 4u + 3u]};
+    Spfx<Sm, 4>(frow);
+    for (uint32_t col = 0u; col < side; ++col) {
+        if (((D >> (8u + col)) & 1u) == 0u) mat[last_row * 4u + col] = frow[col];
+        else mat[last_row * 4u + col] = V(MIx(vd, side, last_row, col));
+    }
+    for (uint32_t row = 0u; row < side; ++row)
+        for (uint32_t col = 0u; col < side; ++col)
+            V(MIx(vd, side, row, col)) = mat[row * 4u + col];
+    if constexpr (DoEat) Eat<S, T, D>();
+}
+
+// vmmov
+template <uint32_t W, uint32_t S, uint32_t T, uint32_t D, bool DoEat = true> static LEAN_INLINE void vmmov() {
+    constexpr uint32_t side = Len(W), vd = Vd(W), vs = Vs(W);
+    if constexpr (S == kS0 && D == kD0) {
+#if LEAN_HAVE_NEON
+        if constexpr (side == 4u && ((ContigM4(vs) && ContigM4(vd)) || (ContigM4T(vs) && ContigM4T(vd)))) {
+            const uint32_t sb = MIx(vs, 4, 0, 0), db = MIx(vd, 4, 0, 0);
+            const float32x4_t q0 = vld1q_f32(&V(sb + 0u)), q1 = vld1q_f32(&V(sb + 4u));
+            const float32x4_t q2 = vld1q_f32(&V(sb + 8u)), q3 = vld1q_f32(&V(sb + 12u));
+            vst1q_f32(&V(db + 0u), q0); vst1q_f32(&V(db + 4u), q1);
+            vst1q_f32(&V(db + 8u), q2); vst1q_f32(&V(db + 12u), q3);
+            if constexpr (DoEat) Eat<S, T, D>();
+            return;
+        }
+#endif
+        float r[16];
+        for (uint32_t j = 0; j < side; ++j)
+            for (uint32_t i = 0; i < side; ++i) r[j * 4u + i] = V(MIx(vs, side, j, i));
+        for (uint32_t j = 0; j < side; ++j)
+            for (uint32_t i = 0; i < side; ++i) V(MIx(vd, side, j, i)) = r[j * 4u + i];
+        if constexpr (DoEat) Eat<S, T, D>();
+        return;
+    }
+    float source[16] = {}, prev[16] = {};
+    for (uint32_t j = 0; j < side; ++j)
+        for (uint32_t i = 0; i < side; ++i) { source[j * 4u + i] = V(MIx(vs, side, j, i)); prev[j * 4u + i] = V(MIx(vd, side, j, i)); }
+    constexpr uint32_t last_row = side - 1u;
+    float frow[4] = {source[last_row * 4u + 0u], source[last_row * 4u + 1u], source[last_row * 4u + 2u], source[last_row * 4u + 3u]};
+    Spfx<S, 4>(frow);
+    for (uint32_t col = 0u; col < side; ++col) {
+        float value = frow[col];
+        if (((D >> (8u + col)) & 1u) != 0u) value = prev[last_row * 4u + col];
+        else {
+            const uint32_t sat = (D >> (col * 2u)) & 3u;
+            if (sat == 1u) value = fminf(1.0f, fmaxf(0.0f, value));
+            else if (sat == 3u) value = fminf(1.0f, fmaxf(-1.0f, value));
+        }
+        source[last_row * 4u + col] = value;
+    }
+    for (uint32_t j = 0; j < side; ++j)
+        for (uint32_t i = 0; i < side; ++i) V(MIx(vd, side, j, i)) = source[j * 4u + i];
+    if constexpr (DoEat) Eat<S, T, D>();
+}
+
+// ---------------------------------------------------------------------------------------------------- vminmax (vmin / vmax)
+template <bool Maximum> static LEAN_INLINE float MinMaxLane(float s, float t) {
+    const uint32_t sb = B(s), tb = B(t);
+    if (((sb & 0x7F800000u) == 0x7F800000u) || ((tb & 0x7F800000u) == 0x7F800000u)) {
+        const int32_t ss = static_cast<int32_t>(sb);
+        const int32_t ts = static_cast<int32_t>(tb);
+        const bool both_neg = ss < 0 && ts < 0;
+        const int32_t sel = Maximum
+            ? (both_neg ? (ts < ss ? ts : ss) : (ts > ss ? ts : ss))
+            : (both_neg ? (ts > ss ? ts : ss) : (ts < ss ? ts : ss));
+        return F(static_cast<uint32_t>(sel));
+    }
+    if constexpr (Maximum) return t < s ? s : t;
+    else return s < t ? s : t;
+}
+template <uint32_t W, uint32_t S, uint32_t T, uint32_t D, bool DoEat = true> static LEAN_INLINE void vminmax() {
+    constexpr uint32_t L = Len(W), vd = Vd(W), vs = Vs(W), vt = Vt(W);
+    constexpr bool maximum = ((W >> 23u) & 7u) == 3u;
+    float s[4] = {0.0f, 0.0f, 0.0f, 0.0f}, t[4] = {0.0f, 0.0f, 0.0f, 0.0f}, r[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    Rd<vs, L>(s); Spfx<S, L>(s);
+    Rd<vt, L>(t); Spfx<T, L>(t);
+    auto lane = [&](auto idx) {
+        constexpr uint32_t i = decltype(idx)::value;
+        constexpr uint32_t ssw = (S >> (i * 2u)) & 3u, tsw = (T >> (i * 2u)) & 3u;
+        constexpr bool sc = ((S >> (12u + i)) & 1u) != 0u, tc = ((T >> (12u + i)) & 1u) != 0u;
+        if constexpr ((!sc && ssw >= L) || (!tc && tsw >= L)) {
+            r[i] = 0.0f;
+        } else {
+            r[i] = MinMaxLane<maximum>(s[i], t[i]);
+        }
+    };
+    lane(std::integral_constant<uint32_t, 0>{});
+    if constexpr (L >= 2) lane(std::integral_constant<uint32_t, 1>{});
+    if constexpr (L >= 3) lane(std::integral_constant<uint32_t, 2>{});
+    if constexpr (L >= 4) lane(std::integral_constant<uint32_t, 3>{});
+    Wr<vd, L, D>(r);
+    if constexpr (DoEat) Eat<S, T, D>();
+}
+
+// ---------------------------------------------------------------------------------------------------- vx2i / vi2us / vi2s
+template <uint32_t W, uint32_t S, uint32_t T, uint32_t D, bool DoEat = true> static LEAN_INLINE void vx2i() {
+    constexpr uint32_t L = Len(W), vd = Vd(W), vs = Vs(W), op = (W >> 16u) & 3u;
+    float s[4] = {0.0f, 0.0f, 0.0f, 0.0f}, r[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    Rd<vs, L>(s); Spfx<S, L>(s);
+    uint32_t bits_out[4] = {0u, 0u, 0u, 0u};
+    constexpr uint32_t DL = (op <= 1u) ? 4u : ((L == 1u) ? 2u : 4u);
+    if constexpr (op == 0u) {
+        uint32_t val = B(s[0]);
+        for (uint32_t lane = 0u; lane < 4u; ++lane) {
+            bits_out[lane] = ((val & 0xFFu) * 0x01010101u) >> 1u;
+            val >>= 8u;
+        }
+    } else if constexpr (op == 1u) {
+        const uint32_t val = B(s[0]);
+        bits_out[0] = (val & 0x000000FFu) << 24u;
+        bits_out[1] = (val & 0x0000FF00u) << 16u;
+        bits_out[2] = (val & 0x00FF0000u) << 8u;
+        bits_out[3] = val & 0xFF000000u;
+    } else {
+        constexpr uint32_t input_count = L < 2u ? L : 2u;
+        for (uint32_t lane = 0u; lane < input_count; ++lane) {
+            const uint32_t val = B(s[lane]);
+            if constexpr (op == 2u) {
+                bits_out[lane * 2u] = (val & 0x0000FFFFu) << 15u;
+                bits_out[lane * 2u + 1u] = (val & 0xFFFF0000u) >> 1u;
+            } else {
+                bits_out[lane * 2u] = (val & 0x0000FFFFu) << 16u;
+                bits_out[lane * 2u + 1u] = val & 0xFFFF0000u;
+            }
+        }
+    }
+    for (uint32_t lane = 0u; lane < DL; ++lane) r[lane] = F(bits_out[lane]);
+    Wr<vd, DL, D>(r);
+    if constexpr (DoEat) Eat<S, T, D>();
+}
+
+template <uint32_t W, uint32_t S, uint32_t T, uint32_t D, bool DoEat = true> static LEAN_INLINE void vi2us() {
+    constexpr uint32_t L = Len(W), vd = Vd(W), vs = Vs(W);
+    constexpr uint32_t DL = (L + 1u) / 2u;
+    float s[4] = {0.0f, 0.0f, 0.0f, 0.0f}, r[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    Rd<vs, L>(s); Spfx<S, L>(s);
+    for (uint32_t lane = 0u; lane < DL; ++lane) {
+        const int32_t lo_s = static_cast<int32_t>(B(s[lane * 2u]));
+        const uint32_t lo = lo_s > 0 ? (static_cast<uint32_t>(lo_s) >> 15u) : 0u;
+        const int32_t hi_s = (lane * 2u + 1u < L) ? static_cast<int32_t>(B(s[lane * 2u + 1u])) : 0;
+        const uint32_t hi = hi_s > 0 ? (static_cast<uint32_t>(hi_s) >> 15u) : 0u;
+        r[lane] = F(lo | (hi << 16u));
+    }
+    Wr<vd, DL, D>(r);
+    if constexpr (DoEat) Eat<S, T, D>();
+}
+
+template <uint32_t W, uint32_t S, uint32_t T, uint32_t D, bool DoEat = true> static LEAN_INLINE void vi2s() {
+    constexpr uint32_t L = Len(W), vd = Vd(W), vs = Vs(W);
+    constexpr uint32_t DL = (L + 1u) / 2u;
+    float s[4] = {0.0f, 0.0f, 0.0f, 0.0f}, r[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    Rd<vs, L>(s); Spfx<S, L>(s);
+    for (uint32_t lane = 0u; lane < DL; ++lane) {
+        const uint32_t low = B(s[lane * 2u]) >> 16u;
+        const uint32_t high = (lane * 2u + 1u < L) ? (B(s[lane * 2u + 1u]) & 0xFFFF0000u) : 0u;
+        r[lane] = F(low | high);
+    }
+    Wr<vd, DL, D>(r);
+    if constexpr (DoEat) Eat<S, T, D>();
+}
+
+// ---------------------------------------------------------------------------------------------------- vcmp / vcmov
+template <uint32_t W, uint32_t S, uint32_t T, uint32_t D, bool DoEat = true> static LEAN_INLINE void vcmp() {
+    constexpr uint32_t L = Len(W), vs = Vs(W), vt = Vt(W), cond = W & 15u;
+    float s[4] = {0.0f, 0.0f, 0.0f, 0.0f}, t[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    Rd<vs, L>(s); Spfx<S, L>(s);
+    Rd<vt, L>(t); Spfx<T, L>(t);
+    auto cmp_lane = [](float sv, float tv) -> bool {
+        if constexpr (cond == 0u) return false;
+        else if constexpr (cond == 1u) return sv == tv;
+        else if constexpr (cond == 2u) return sv < tv;
+        else if constexpr (cond == 3u) return sv <= tv;
+        else if constexpr (cond == 4u) return true;
+        else if constexpr (cond == 5u) return sv != tv;
+        else if constexpr (cond == 6u) return sv >= tv;
+        else if constexpr (cond == 7u) return sv > tv;
+        else if constexpr (cond == 8u) return sv == 0.0f;
+        else if constexpr (cond == 9u) return __builtin_isnan(sv);
+        else if constexpr (cond == 10u) return __builtin_isinf(sv);
+        else if constexpr (cond == 11u) return __builtin_isnan(sv) || __builtin_isinf(sv);
+        else if constexpr (cond == 12u) return sv != 0.0f;
+        else if constexpr (cond == 13u) return !__builtin_isnan(sv);
+        else if constexpr (cond == 14u) return !__builtin_isinf(sv);
+        else return !(__builtin_isnan(sv) || __builtin_isinf(sv));
+    };
+    const bool r0 = cmp_lane(s[0], t[0]);
+    const bool r1 = (L >= 2u) ? cmp_lane(s[1], t[1]) : false;
+    const bool r2 = (L >= 3u) ? cmp_lane(s[2], t[2]) : false;
+    const bool r3 = (L >= 4u) ? cmp_lane(s[3], t[3]) : false;
+    uint32_t lane_bits = static_cast<uint32_t>(r0);
+    if constexpr (L >= 2u) lane_bits |= static_cast<uint32_t>(r1) << 1u;
+    if constexpr (L >= 3u) lane_bits |= static_cast<uint32_t>(r2) << 2u;
+    if constexpr (L >= 4u) lane_bits |= static_cast<uint32_t>(r3) << 3u;
+    bool any = r0, all = r0;
+    if constexpr (L >= 2u) { any = any || r1; all = all && r1; }
+    if constexpr (L >= 3u) { any = any || r2; all = all && r2; }
+    if constexpr (L >= 4u) { any = any || r3; all = all && r3; }
+    constexpr uint32_t affected = ((1u << L) - 1u) | (1u << 4u) | (1u << 5u);
+    const uint32_t update = lane_bits | (static_cast<uint32_t>(any) << 4u) | (static_cast<uint32_t>(all) << 5u);
+    g_cpu.vfpu_ctrl[3] = (g_cpu.vfpu_ctrl[3] & ~affected) | (update & affected);
+    if constexpr (DoEat) Eat<S, T, D>();
+}
+
+template <uint32_t W, uint32_t S, uint32_t T, uint32_t D, bool DoEat = true> static LEAN_INLINE void vcmov() {
+    constexpr uint32_t L = Len(W), vd = Vd(W), vs = Vs(W);
+    constexpr uint32_t cond_idx = (W >> 16u) & 7u;
+    constexpr bool move_if_false = ((W >> 19u) & 1u) != 0u;
+    float s[4] = {0.0f, 0.0f, 0.0f, 0.0f}, d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    Rd<vs, L>(s); Spfx<S, L>(s);
+    Rd<vd, L>(d); Spfx<T, L>(d);
+    const uint32_t cc = g_cpu.vfpu_ctrl[3];
+    if constexpr (cond_idx < 6u) {
+        const bool bit = ((cc >> cond_idx) & 1u) != 0u;
+        if (bit == !move_if_false) {
+            d[0] = s[0];
+            if constexpr (L >= 2u) d[1] = s[1];
+            if constexpr (L >= 3u) d[2] = s[2];
+            if constexpr (L >= 4u) d[3] = s[3];
+        }
+    } else if constexpr (cond_idx == 6u) {
+        constexpr bool want = !move_if_false;
+        if ((((cc >> 0u) & 1u) != 0u) == want) d[0] = s[0];
+        if constexpr (L >= 2u) if ((((cc >> 1u) & 1u) != 0u) == want) d[1] = s[1];
+        if constexpr (L >= 3u) if ((((cc >> 2u) & 1u) != 0u) == want) d[2] = s[2];
+        if constexpr (L >= 4u) if ((((cc >> 3u) & 1u) != 0u) == want) d[3] = s[3];
+    }
+    Wr<vd, L, D>(d);
     if constexpr (DoEat) Eat<S, T, D>();
 }
 

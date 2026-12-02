@@ -33,6 +33,154 @@
     "0x08A24A98": {
       "name": "highbit9",
       "enabled": true
+    },
+    "0x08A3C0CC": {
+      "name": "muldf3",
+      "enabled": true
+    },
+    "0x08A3CB0C": {
+      "name": "truncdfsf2",
+      "enabled": true
+    },
+    "0x08A3BFF0": {
+      "name": "adddf3",
+      "enabled": true
+    },
+    "0x08A3BC5C": {
+      "name": "extendsfdf2",
+      "enabled": true
+    },
+    "0x08A3C058": {
+      "name": "subdf3",
+      "enabled": true
+    },
+    "0x08A3C668": {
+      "name": "cmpdf2",
+      "enabled": true
+    },
+    "0x08A3C444": {
+      "name": "divdf3",
+      "enabled": true
+    },
+    "0x08A3C8E4": {
+      "name": "floatsidf",
+      "enabled": true
+    },
+    "0x08A3CA94": {
+      "name": "negdf2",
+      "enabled": true
+    },
+    "0x08A3C9C0": {
+      "name": "fixdfsi",
+      "enabled": true
+    },
+    "0x08A3B124": {
+      "name": "udivdi3",
+      "enabled": true
+    },
+    "0x08A3AB50": {
+      "name": "divdi3",
+      "enabled": true
+    },
+    "0x08A3C6C4": {
+      "name": "cmpdf2",
+      "enabled": true
+    },
+    "0x08A3C7D4": {
+      "name": "cmpdf2",
+      "enabled": true
+    },
+    "0x08A3C85C": {
+      "name": "cmpdf2",
+      "enabled": true
+    },
+    "0x08A3C74C": {
+      "name": "gtdf2",
+      "enabled": true
+    },
+    "0x089B2598": {
+      "name": "sqrtf",
+      "enabled": true
+    },
+    "0x089B0294": {
+      "name": "cosf",
+      "enabled": true
+    },
+    "0x089B04D0": {
+      "name": "sinf",
+      "enabled": true
+    },
+    "0x089B03A4": {
+      "name": "fabsf",
+      "enabled": true
+    },
+    "0x089B1AA4": {
+      "name": "atan2f",
+      "enabled": true
+    },
+    "0x089B0F14": {
+      "name": "pow",
+      "enabled": true
+    },
+    "0x089B0004": {
+      "name": "fabs",
+      "enabled": true
+    },
+    "0x089B16AC": {
+      "name": "sqrt",
+      "enabled": true
+    },
+    "0x089B1C08": {
+      "name": "logf",
+      "enabled": true
+    },
+    "0x089B05E4": {
+      "name": "tanf",
+      "enabled": true
+    },
+    "0x089B1DAC": {
+      "name": "powf",
+      "enabled": true
+    },
+    "0x089B0D38": {
+      "name": "log",
+      "enabled": true
+    },
+    "0x089B96E0": {
+      "name": "atanf",
+      "enabled": true
+    },
+    "0x089B0938": {
+      "name": "exp",
+      "enabled": true
+    },
+    "0x089B29E0": {
+      "name": "acos",
+      "enabled": true
+    },
+    "0x089B336C": {
+      "name": "asin",
+      "enabled": true
+    },
+    "0x089B1834": {
+      "name": "acosf",
+      "enabled": true
+    },
+    "0x089B196C": {
+      "name": "asinf",
+      "enabled": true
+    },
+    "0x089B0B7C": {
+      "name": "fmod",
+      "enabled": true
+    },
+    "0x089B003C": {
+      "name": "floor",
+      "enabled": true
+    },
+    "0x089B03BC": {
+      "name": "floorf",
+      "enabled": true
     }
   },
   "extra_inputs": {},

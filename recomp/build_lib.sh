@@ -11,7 +11,8 @@
 #   PK_INCLUDE   PortableKit include dir (psprecomp/allegrex_context.hpp); default: $LEAN_PK/include, ../third_party/PortableKit/include or ../../PortableKit/include
 #   VITASDK      Vita SDK root (required for the vita target)
 #   LEAN_EXTRA   extra compiler flags, e.g. -DLEAN_NO_HOOKS or -DLEAN_CHECK_VFPU_ENTRY
-#   LEAN_OPT     optimisation level (default -O2)
+#   LEAN_OPT     optimisation level (default -O3)
+#   LEAN_CLANG=1 vita: build with clang++-20 targeting arm-vita-eabi (default: GCC arm-vita-eabi-g++)
 #   LEAN_LTO=1   vita: link-time optimisation objects (GCC GIMPLE, archived with gcc-ar as liblean_vita_lto.a). The application
 #                then links with -DINFECTED_LEAN_LTO=ON, which inlines across the 73 units at link time (the generated functions
 #                are small and call across units all the time). Objects go to OUT/lto. Each unit gets a fixed -frandom-seed=<its name>:
@@ -31,14 +32,20 @@ JOBS=${4:-1}
 PK=${PK_INCLUDE:-${LEAN_PK:+$LEAN_PK/include}}
 PK=${PK:-$HERE/../third_party/PortableKit/include}
 [ -d "$PK" ] || PK=$HERE/../../PortableKit/include
-OPT=${LEAN_OPT:--O2}
+OPT=${LEAN_OPT:--O3}
 COMMON="-std=c++20 $OPT -fno-exceptions -fno-rtti -fno-math-errno -ffp-contract=off -fno-semantic-interposition -I$PK -I$HERE -I$GEN ${LEAN_EXTRA:-}"
 case $TARGET in
   vita)
     SDK=${VITASDK:?set VITASDK to the root of the Vita SDK}
-    CXX=$SDK/bin/arm-vita-eabi-g++
-    AR=$SDK/bin/arm-vita-eabi-ar
-    FLAGS="$COMMON -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb -fno-unwind-tables -fno-asynchronous-unwind-tables -fomit-frame-pointer -munaligned-access -ffunction-sections -fdata-sections"
+    if [ "${LEAN_CLANG:-0}" = 1 ]; then
+      CXX=${LEAN_CLANG_CXX:-clang++-20}
+      AR=${AR:-$SDK/bin/arm-vita-eabi-ar}
+      FLAGS="$COMMON --target=arm-vita-eabi --gcc-toolchain=$SDK --sysroot=$SDK/arm-vita-eabi -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb -fno-unwind-tables -fno-asynchronous-unwind-tables -fomit-frame-pointer -munaligned-access -ffunction-sections -fdata-sections"
+    else
+      CXX=$SDK/bin/arm-vita-eabi-g++
+      AR=$SDK/bin/arm-vita-eabi-ar
+      FLAGS="$COMMON -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb -fno-unwind-tables -fno-asynchronous-unwind-tables -fomit-frame-pointer -munaligned-access -ffunction-sections -fdata-sections"
+    fi
     case ${LEAN_PGO:-} in
       GEN|gen)
         FLAGS="$FLAGS -fprofile-generate -fno-profile-values -fprofile-update=atomic -fprofile-info-section=gcov_info"

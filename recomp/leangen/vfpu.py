@@ -21,7 +21,9 @@ NO_PREFIX_EXTRA = {'lvl.q', 'lvr.q', 'svl.q', 'svr.q', 'll', 'sc', 'vmfvc'}
 # kinds with a specialised form (name of the lean_vk template); all of them end by resetting the prefixes (Eat<>)
 FAST_STATE = {'VfpuVec3': 'vvec3', 'Vdot': 'vdot', 'Vscl': 'vscl', 'VfpuHorizontal': 'vhoriz', 'VfpuCompare3': 'vcmp3',
               'VfpuUnary': 'vunary', 'Vidt': 'vidt', 'VfpuVectorInit': 'vinit', 'Viim': 'viim', 'Vf2i': 'vf2i', 'Vi2f': 'vi2f',
-              'Vmmul': 'vmmul', 'Vtfm': 'vtfm', 'Vmscl': 'vmscl'}
+              'Vmmul': 'vmmul', 'Vtfm': 'vtfm', 'Vmscl': 'vmscl',
+              'Vcst': 'vcst', 'VmidT': 'vmidt', 'Vmmov': 'vmmov', 'Vocp': 'vocp', 'Vcrs': 'vcrs',
+              'Vminmax': 'vminmax', 'Vx2i': 'vx2i', 'Vcmp': 'vcmp', 'Vcmov': 'vcmov'}
 # kinds the generic helper is known (tests/vfpu_test.cpp, model check) to always reset the prefixes after
 GENERIC_EATS = set()
 
@@ -35,8 +37,13 @@ def fast_name(d):
     """name of the lean_vk template for this instruction, or None"""
     k = d.kind
     if k in FAST_STATE: return FAST_STATE[k]
-    if k == 'Vi2x': return 'vi2uc' if ((d.w >> 16) & 31) == 28 else None
-    if k == 'Extra' and d.mn == 'vi2c': return 'vi2c'
+    if k == 'Vi2x':
+        op = (d.w >> 16) & 31
+        if op == 28: return 'vi2uc'
+        if op == 30: return 'vi2us'
+        if op == 31: return 'vi2s'
+        return None
+    if k == 'Extra' and d.mn in ('vi2c', 'vi2us'): return d.mn
     return None
 
 def step(d, st):

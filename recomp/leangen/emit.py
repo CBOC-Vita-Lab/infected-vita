@@ -582,6 +582,95 @@ class FuncGen:
                         may_write |= self.L.rp(ts) & 0xFFFFFFFF
         self.inv_gprs = entry_gprs & ~may_write
 
+        # Per-node alias definitions and GPR kills for forward available-pointer dataflow.
+        # Preserves loop-invariant b<r> pointers across loop headers when every forward entry path
+        # already materialized b<r> and no path around the loop writes r (or re-materializes it).
+        entry_id = self.f.by_key[self.f.entry].id
+        alias_universe = 0xFFFFFFFF & ~((1 << 0) | (1 << 28) | self.inv_gprs)
+        defs_alias = [0] * len(nodes)
+        kills_gpr = [0] * len(nodes)
+        use_vfast = self.vst is not None and not self.E.no_vfpu_fast
+        for nid in order:
+            n = nodes[nid]
+            k = n.kind
+            if k in ('n', 'slot'):
+                if self.is_dead(nid):
+                    continue
+                d = n.insn
+                dk = d.kind
+                if d.fuse == 1 and dk in ('Lwl', 'Lwr', 'Swl', 'Swr'):
+                    continue
+                m = self.fa.mem.get(nid)
+                if not self.E.no_alias:
+                    if dk in ('Lw', 'Lh', 'Lhu', 'Lb', 'Lbu', 'Lwc1', 'Sw', 'Sh', 'Sb', 'Swc1'):
+                        if m is None and d.rs not in (0, 28):
+                            defs_alias[nid] |= 1 << d.rs
+                    elif dk in ('Lwl', 'Lwr', 'Swl', 'Swr') and d.fuse == 2:
+                        if m is None and d.rs not in (0, 28):
+                            defs_alias[nid] |= 1 << d.rs
+                    elif use_vfast and dk in ('Lvs', 'Svs', 'Lvq', 'Svq'):
+                        if d.rs not in (0, 28):
+                            defs_alias[nid] |= 1 << d.rs
+                defs_alias[nid] &= alias_universe
+                if dk in ('Cfc1', 'Ctc1') and d.rd != 31:
+                    pass
+                else:
+                    kills_gpr[nid] = self.fl.defs[nid] & 0xFFFFFFFF
+                    if dk == 'Mfv' and d.rt:
+                        kills_gpr[nid] |= 1 << d.rt
+                    elif dk == 'Extra' and d.mn in ('ll', 'sc') and d.rt:
+                        kills_gpr[nid] |= 1 << d.rt
+            elif k == 'call':
+                d = n.insn
+                out_live = 0
+                for sx in n.succ:
+                    out_live |= self.live_in[sx]
+                if d.mn == 'jalr':
+                    if d.rd and ((out_live >> d.rd) & 1):
+                        kills_gpr[nid] |= 1 << d.rd
+                else:
+                    if (out_live >> RA) & 1:
+                        kills_gpr[nid] |= 1 << RA
+            elif k in ('cont', 'tail'):
+                d = n.insn
+                t = n.tgt
+                if (k == 'cont' and d.mn == 'jalr') or t in P.imports or P.S.get(t) is None:
+                    kills_gpr[nid] = (1 << V0) | (1 << V1)
+                else:
+                    ts = P.S[t]
+                    if ts.typed:
+                        for r in rset(self.L, ts):
+                            if r < 32:
+                                kills_gpr[nid] |= 1 << r
+                    else:
+                        kills_gpr[nid] = self.L.rp(ts) & 0xFFFFFFFF & ~((1 << SP) | (1 << RA))
+
+        order_set = set(order)
+        avail_in = [0] * len(nodes)
+        avail_out = [0] * len(nodes)
+        for nid in order:
+            avail_in[nid] = 0 if nid == entry_id else alias_universe
+            avail_out[nid] = (avail_in[nid] | defs_alias[nid]) & ~kills_gpr[nid]
+        changed = True
+        while changed:
+            changed = False
+            for nid in order:
+                if nid == entry_id:
+                    in_mask = 0
+                else:
+                    rpreds = [p for p in nodes[nid].pred if p in order_set]
+                    if rpreds:
+                        in_mask = alias_universe
+                        for p in rpreds:
+                            in_mask &= avail_out[p]
+                    else:
+                        in_mask = 0
+                out_mask = (in_mask | defs_alias[nid]) & ~kills_gpr[nid]
+                if in_mask != avail_in[nid] or out_mask != avail_out[nid]:
+                    avail_in[nid] = in_mask
+                    avail_out[nid] = out_mask
+                    changed = True
+
         def goto(src_idx, tgt):
             """control transfer to node tgt from the node emitted at position src_idx"""
             nxt = order[src_idx + 1] if src_idx + 1 < len(order) else None
@@ -593,15 +682,7 @@ class FuncGen:
             n = nodes[nid]
             k = n.kind
             L_ = []
-            # alias state: inherited from predecessor(s) when ALL predecessors have already been emitted (forward joins keep live aliases)
-            if len(n.pred) == 1 and n.pred[0] in self.alias_out:
-                self.al = dict(self.alias_out[n.pred[0]])
-            elif len(n.pred) > 1 and all(p in self.alias_out for p in n.pred):
-                common = set(self.alias_out[n.pred[0]].keys())
-                for p in n.pred[1:]: common &= self.alias_out[p].keys()
-                self.al = {r: 'b%d' % r for r in common}
-            else:
-                self.al = {}
+            self.al = {r: 'b%d' % r for r in regs_in(avail_in[nid])}
             if k in ('n', 'slot'):
                 if not self.is_dead(nid):
                     L_ += self.lower(nid, n)
@@ -614,6 +695,7 @@ class FuncGen:
                         self.targets.add(t_)
                         L_.append('if (%s) goto L%d;' % (cv, t_))
                         L_ += goto(i, f_)
+                        assert self.al == {r: 'b%d' % r for r in regs_in(avail_out[nid])}, 'alias mismatch at %08x' % n.pc
                         body.append((nid, L_)); self.alias_out[nid] = dict(self.al); continue
                 if len(n.succ) == 1: L_ += goto(i, n.succ[0])
                 elif len(n.succ) == 0: L_.append('pk_fatal("fell off the function", %s);' % hexw(n.pc))
@@ -681,6 +763,7 @@ class FuncGen:
             else:
                 raise AssertionError(k)
             body.append((nid, L_))
+            assert self.al == {r: 'b%d' % r for r in regs_in(avail_out[nid])}, 'alias mismatch at %08x' % n.pc
             self.alias_out[nid] = dict(self.al)
         self.body = body
         self.heads = heads

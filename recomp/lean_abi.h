@@ -75,13 +75,28 @@ extern uint8_t g_lean_fast_ok;                       // 1 when g_lean_entry[] ca
 
 #define LEAN_BASE 0x08804000u
 
+// 256-entry direct-mapped L1-resident jalr target cache (2 KiB on 32-bit ARM Vita).
+// Single-threaded Core 0 guest execution only; bypassed whenever g_lean_fast_ok == 0.
+struct LeanJalrSlot {
+    uint32_t pc;
+    void (*fn)();
+};
+inline LeanJalrSlot g_lean_jalr_cache[256] = {};
+
 static LEAN_INLINE void lean_call_ind(uint32_t pc) {
     if (LEAN_LIKELY(g_lean_fast_ok != 0u)) {
+        LeanJalrSlot& slot = g_lean_jalr_cache[(pc >> 2u) & 255u];
+        if (LEAN_LIKELY(slot.pc == pc && slot.fn != nullptr)) {
+            slot.fn();
+            return;
+        }
         const uint32_t delta = (pc & 0x1FFFFFFFu) - LEAN_BASE;
         const uint32_t idx = delta >> 2u;
         if (LEAN_LIKELY((delta & 3u) == 0u && idx < g_lean_entry_count)) {
             void (*const fn)() = g_lean_entry[idx];
             if (LEAN_LIKELY(fn != nullptr)) {
+                slot.pc = pc;
+                slot.fn = fn;
                 fn();
                 return;
             }
@@ -96,6 +111,17 @@ typedef int32_t s32;
 
 static LEAN_INLINE float lean_u2f(uint32_t x) { return __builtin_bit_cast(float, x); }
 static LEAN_INLINE uint32_t lean_f2u(float x) { return __builtin_bit_cast(uint32_t, x); }
+static LEAN_INLINE double lean_u2d(uint32_t lo, uint32_t hi) {
+    const uint64_t u = (uint64_t)lo | ((uint64_t)hi << 32);
+    double d;
+    memcpy(&d, &u, sizeof(d));
+    return d;
+}
+static LEAN_INLINE uint64_t lean_d2u(double d) {
+    uint64_t u;
+    memcpy(&u, &d, sizeof(u));
+    return u;
+}
 static LEAN_INLINE uint64_t lean_pk2(uint32_t lo, uint32_t hi) { return (uint64_t)lo | ((uint64_t)hi << 32); }
 static LEAN_INLINE uint32_t lean_lo(uint64_t x) { return (uint32_t)x; }
 static LEAN_INLINE uint32_t lean_hi(uint64_t x) { return (uint32_t)(x >> 32); }
@@ -384,7 +410,9 @@ enum : uint32_t {
     LEAN_HOOK_STRLEN = 8u,
     LEAN_HOOK_STRCPY = 16u,
     LEAN_HOOK_MEMZERO_CHECK = 32u,
-    LEAN_HOOK_HIGHBIT9 = 64u
+    LEAN_HOOK_HIGHBIT9 = 64u,
+    LEAN_HOOK_SOFTFP = 128u,
+    LEAN_HOOK_LIBM = 256u
 };
 
 // ranges are handled natively only when they stay inside one 16 MiB window (no mask wrap, no 32-bit overflow)
@@ -516,6 +544,131 @@ static inline uint32_t lean_hook_memzero_check(uint32_t ptr, uint32_t n) {
 static inline uint32_t lean_hook_highbit9(uint32_t x) {
     const uint32_t m = x & 0x3FEu;
     return m ? (31u - (uint32_t)__builtin_clz(m)) : 0u;
+}
+
+// Soft-double / 64-bit integer division hooks (LEAN_HOOK_SOFTFP)
+static inline uint64_t lean_hook_adddf3(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
+    return lean_d2u(lean_u2d(a0, a1) + lean_u2d(a2, a3));
+}
+static inline uint64_t lean_hook_subdf3(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
+    return lean_d2u(lean_u2d(a0, a1) - lean_u2d(a2, a3));
+}
+static inline uint64_t lean_hook_muldf3(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
+    return lean_d2u(lean_u2d(a0, a1) * lean_u2d(a2, a3));
+}
+static inline uint64_t lean_hook_divdf3(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
+    return lean_d2u(lean_u2d(a0, a1) / lean_u2d(a2, a3));
+}
+static inline uint64_t lean_hook_extendsfdf2(float f) {
+    return lean_d2u((double)f);
+}
+static inline uint64_t lean_hook_truncdfsf2_pk(uint32_t a0, uint32_t a1) {
+    return lean_pk2(0u, lean_f2u((float)lean_u2d(a0, a1)));
+}
+static inline uint64_t lean_hook_floatsidf(uint32_t a0) {
+    return lean_d2u((double)(int32_t)a0);
+}
+static inline uint64_t lean_hook_negdf2(uint32_t a0, uint32_t a1) {
+    const double d = lean_u2d(a0, a1);
+    return d != d ? ((uint64_t)a0 | ((uint64_t)(a1 | 0x00080000u) << 32)) : lean_d2u(-d);
+}
+static inline uint32_t lean_hook_fixdfsi(uint32_t a0, uint32_t a1) {
+    const double d = lean_u2d(a0, a1);
+    if (d != d) return 0u;
+    if (d >= 2147483648.0) return 0x7FFFFFFFu;
+    if (d <= -2147483648.0) return 0x80000000u;
+    return (uint32_t)(int32_t)d;
+}
+static inline uint32_t lean_hook_cmpdf2_ge(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
+    const double a = lean_u2d(a0, a1), b = lean_u2d(a2, a3);
+    if (a == b) return 0u;
+    if (a < b) return 0xFFFFFFFFu;
+    return 1u;
+}
+static inline uint32_t lean_hook_gtdf2(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
+    const double a = lean_u2d(a0, a1), b = lean_u2d(a2, a3);
+    if (a == b) return 0u;
+    if (a > b) return 1u;
+    return 0xFFFFFFFFu;
+}
+static inline uint64_t lean_hook_udivdi3(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
+    const uint64_t b = (uint64_t)a2 | ((uint64_t)a3 << 32);
+    return b ? (((uint64_t)a0 | ((uint64_t)a1 << 32)) / b) : 0ull;
+}
+static inline uint64_t lean_hook_divdi3(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
+    const int64_t a = (int64_t)((uint64_t)a0 | ((uint64_t)a1 << 32));
+    const int64_t b = (int64_t)((uint64_t)a2 | ((uint64_t)a3 << 32));
+    if (b == 0) return 0ull;
+    if (a == INT64_MIN && b == -1) return (uint64_t)INT64_MIN;
+    return (uint64_t)(a / b);
+}
+
+// Native libm hooks (LEAN_HOOK_LIBM)
+static inline uint64_t lean_hook_sqrtf_pk(float x) {
+    return lean_pk2(0u, lean_f2u(sqrtf(x)));
+}
+static inline uint64_t lean_hook_cosf_pk(float x) {
+    const uint32_t ax = lean_f2u(x) & 0x7FFFFFFFu;
+    return lean_pk2(0u, lean_f2u(LEAN_UNLIKELY(ax >= 0x7F800000u) ? 0.0f : cosf(x)));
+}
+static inline float lean_hook_sinf(float x) {
+    const uint32_t ax = lean_f2u(x) & 0x7FFFFFFFu;
+    return LEAN_UNLIKELY(ax >= 0x7F800000u) ? 0.0f : sinf(x);
+}
+static inline float lean_hook_tanf(float x) {
+    const uint32_t ax = lean_f2u(x) & 0x7FFFFFFFu;
+    return LEAN_UNLIKELY(ax >= 0x7F800000u) ? 0.0f : tanf(x);
+}
+static inline float lean_hook_fabsf(float x) {
+    return fabsf(x);
+}
+static inline uint64_t lean_hook_atan2f_pk(float y, float x) {
+    return lean_pk2(0u, lean_f2u(atan2f(y, x)));
+}
+static inline float lean_hook_atanf(float x) {
+    return atanf(x);
+}
+static inline float lean_hook_logf(float x) {
+    return logf(x);
+}
+static inline float lean_hook_powf(float x, float y) {
+    return powf(x, y);
+}
+static inline float lean_hook_acosf(float x) {
+    return acosf(x);
+}
+static inline uint64_t lean_hook_asinf_pk(float x) {
+    return lean_pk2(0u, lean_f2u(asinf(x)));
+}
+static inline float lean_hook_floorf(float x) {
+    return floorf(x);
+}
+static inline uint64_t lean_hook_fabs(uint32_t a0, uint32_t a1) {
+    return (uint64_t)a0 | ((uint64_t)(a1 & 0x7FFFFFFFu) << 32);
+}
+static inline uint64_t lean_hook_sqrt(uint32_t a0, uint32_t a1) {
+    return lean_d2u(sqrt(lean_u2d(a0, a1)));
+}
+static inline uint64_t lean_hook_pow(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
+    return lean_d2u(pow(lean_u2d(a0, a1), lean_u2d(a2, a3)));
+}
+static inline uint64_t lean_hook_log(uint32_t a0, uint32_t a1) {
+    return lean_d2u(log(lean_u2d(a0, a1)));
+}
+static inline uint64_t lean_hook_exp(uint32_t a0, uint32_t a1) {
+    return lean_d2u(exp(lean_u2d(a0, a1)));
+}
+static inline uint64_t lean_hook_acos(uint32_t a0, uint32_t a1) {
+    return lean_d2u(acos(lean_u2d(a0, a1)));
+}
+static inline uint64_t lean_hook_asin(uint32_t a0, uint32_t a1) {
+    return lean_d2u(asin(lean_u2d(a0, a1)));
+}
+static inline uint64_t lean_hook_fmod(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
+    return lean_d2u(fmod(lean_u2d(a0, a1), lean_u2d(a2, a3)));
+}
+static inline uint64_t lean_hook_floor(uint32_t a0, uint32_t a1) {
+    return lean_d2u(floor(lean_u2d(a0, a1)));
 }
 
 // function-entry check of the VFPU prefix assumption (lean_vfpu_fast.h): only in the test build (-DLEAN_CHECK_VFPU_ENTRY)

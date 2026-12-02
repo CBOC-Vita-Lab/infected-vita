@@ -412,26 +412,68 @@ class Emitter:
             self.hooks[int(k, 0)] = v
 
     # ------------------------------------------------------------------ hooks
-    HOOKS = {'memcpy': ('LEAN_HOOK_MEMCPY', 'lean_hook_memcpy', (4, 5, 6)),
-             'memset': ('LEAN_HOOK_MEMSET', 'lean_hook_memset', (4, 5, 6)),
-             'strcmp': ('LEAN_HOOK_STRCMP', 'lean_hook_strcmp', (4, 5)),
-             'strlen': ('LEAN_HOOK_STRLEN', 'lean_hook_strlen', (4,)),
-             'strcpy': ('LEAN_HOOK_STRCPY', 'lean_hook_strcpy', (4, 5)),
-             'memzero_check': ('LEAN_HOOK_MEMZERO_CHECK', 'lean_hook_memzero_check', (4, 5)),
-             'highbit9': ('LEAN_HOOK_HIGHBIT9', 'lean_hook_highbit9', (4,))}
+    HOOKS = {
+        'memcpy': ('LEAN_HOOK_MEMCPY', 'lean_hook_memcpy', (4, 5, 6), [analysis.V0]),
+        'memset': ('LEAN_HOOK_MEMSET', 'lean_hook_memset', (4, 5, 6), [analysis.V0]),
+        'strcmp': ('LEAN_HOOK_STRCMP', 'lean_hook_strcmp', (4, 5), [analysis.V0]),
+        'strlen': ('LEAN_HOOK_STRLEN', 'lean_hook_strlen', (4,), [analysis.V0]),
+        'strcpy': ('LEAN_HOOK_STRCPY', 'lean_hook_strcpy', (4, 5), [analysis.V0]),
+        'memzero_check': ('LEAN_HOOK_MEMZERO_CHECK', 'lean_hook_memzero_check', (4, 5), [analysis.V0]),
+        'highbit9': ('LEAN_HOOK_HIGHBIT9', 'lean_hook_highbit9', (4,), [analysis.V0]),
+        # soft-double / 64-bit integer division (libgcc)
+        'adddf3': ('LEAN_HOOK_SOFTFP', 'lean_hook_adddf3', (4, 5, 6, 7), [analysis.V0, analysis.V1]),
+        'subdf3': ('LEAN_HOOK_SOFTFP', 'lean_hook_subdf3', (4, 5, 6, 7), [analysis.V0, analysis.V1]),
+        'muldf3': ('LEAN_HOOK_SOFTFP', 'lean_hook_muldf3', (4, 5, 6, 7), [analysis.V0, analysis.V1]),
+        'divdf3': ('LEAN_HOOK_SOFTFP', 'lean_hook_divdf3', (4, 5, 6, 7), [analysis.V0, analysis.V1]),
+        'extendsfdf2': ('LEAN_HOOK_SOFTFP', 'lean_hook_extendsfdf2', (F(12),), [analysis.V0, analysis.V1]),
+        'truncdfsf2': ('LEAN_HOOK_SOFTFP', 'lean_hook_truncdfsf2_pk', (4, 5), [analysis.V0, analysis.F0]),
+        'floatsidf': ('LEAN_HOOK_SOFTFP', 'lean_hook_floatsidf', (4,), [analysis.V0, analysis.V1]),
+        'negdf2': ('LEAN_HOOK_SOFTFP', 'lean_hook_negdf2', (4, 5), [analysis.V0, analysis.V1]),
+        'fixdfsi': ('LEAN_HOOK_SOFTFP', 'lean_hook_fixdfsi', (4, 5), [analysis.V0]),
+        'cmpdf2': ('LEAN_HOOK_SOFTFP', 'lean_hook_cmpdf2_ge', (4, 5, 6, 7), [analysis.V0]),
+        'gtdf2': ('LEAN_HOOK_SOFTFP', 'lean_hook_gtdf2', (4, 5, 6, 7), [analysis.V0]),
+        'udivdi3': ('LEAN_HOOK_SOFTFP', 'lean_hook_udivdi3', (4, 5, 6, 7), [analysis.V0, analysis.V1]),
+        'divdi3': ('LEAN_HOOK_SOFTFP', 'lean_hook_divdi3', (4, 5, 6, 7), [analysis.V0, analysis.V1]),
+        # native libm
+        'sqrtf': ('LEAN_HOOK_LIBM', 'lean_hook_sqrtf_pk', (F(12),), [analysis.V0, analysis.F0]),
+        'cosf': ('LEAN_HOOK_LIBM', 'lean_hook_cosf_pk', (F(12),), [analysis.V0, analysis.F0]),
+        'sinf': ('LEAN_HOOK_LIBM', 'lean_hook_sinf', (F(12),), [analysis.F0]),
+        'tanf': ('LEAN_HOOK_LIBM', 'lean_hook_tanf', (F(12),), [analysis.F0]),
+        'fabsf': ('LEAN_HOOK_LIBM', 'lean_hook_fabsf', (F(12),), [analysis.F0]),
+        'atan2f': ('LEAN_HOOK_LIBM', 'lean_hook_atan2f_pk', (F(12), F(13)), [analysis.V0, analysis.F0]),
+        'atanf': ('LEAN_HOOK_LIBM', 'lean_hook_atanf', (F(12),), [analysis.F0]),
+        'logf': ('LEAN_HOOK_LIBM', 'lean_hook_logf', (F(12),), [analysis.F0]),
+        'powf': ('LEAN_HOOK_LIBM', 'lean_hook_powf', (F(12), F(13)), [analysis.F0]),
+        'acosf': ('LEAN_HOOK_LIBM', 'lean_hook_acosf', (F(12),), [analysis.F0]),
+        'asinf': ('LEAN_HOOK_LIBM', 'lean_hook_asinf_pk', (F(12),), [analysis.V0, analysis.F0]),
+        'floorf': ('LEAN_HOOK_LIBM', 'lean_hook_floorf', (F(12),), [analysis.F0]),
+        'fabs': ('LEAN_HOOK_LIBM', 'lean_hook_fabs', (4, 5), [analysis.V0, analysis.V1]),
+        'sqrt': ('LEAN_HOOK_LIBM', 'lean_hook_sqrt', (4, 5), [analysis.V0, analysis.V1]),
+        'pow': ('LEAN_HOOK_LIBM', 'lean_hook_pow', (4, 5, 6, 7), [analysis.V0, analysis.V1]),
+        'log': ('LEAN_HOOK_LIBM', 'lean_hook_log', (4, 5), [analysis.V0, analysis.V1]),
+        'exp': ('LEAN_HOOK_LIBM', 'lean_hook_exp', (4, 5), [analysis.V0, analysis.V1]),
+        'acos': ('LEAN_HOOK_LIBM', 'lean_hook_acos', (4, 5), [analysis.V0, analysis.V1]),
+        'asin': ('LEAN_HOOK_LIBM', 'lean_hook_asin', (4, 5), [analysis.V0, analysis.V1]),
+        'fmod': ('LEAN_HOOK_LIBM', 'lean_hook_fmod', (4, 5, 6, 7), [analysis.V0, analysis.V1]),
+        'floor': ('LEAN_HOOK_LIBM', 'lean_hook_floor', (4, 5), [analysis.V0, analysis.V1]),
+    }
 
     def hook_prologue(self, fg):
         h = self.hooks.get(fg.e)
         if not h or not h.get('enabled', True): return []
-        flag, fn, regs = self.HOOKS[h['name']]
-        if not fg.typed or fg.rs_ret != [analysis.V0]:
-            raise SystemExit('hook %s at %08x needs a typed function returning v0 only' % (h['name'], fg.e))
+        entry = self.HOOKS[h['name']]
+        flag, fn, regs = entry[:3]
+        expected_ret = entry[3] if len(entry) > 3 else [analysis.V0]
+        if not fg.typed or fg.rs_ret != expected_ret:
+            raise SystemExit('hook %s at %08x: expected typed return %s, got %s' % (
+                h['name'], fg.e, [abi.reg_name(r) for r in expected_ret],
+                [abi.reg_name(r) for r in fg.rs_ret] if fg.typed else 'regfile'))
         for r in regs:
-            if r not in fg.ps: raise SystemExit('hook %s at %08x: parameter r%d missing from the signature' % (h['name'], fg.e, r))
+            if r not in fg.ps: raise SystemExit('hook %s at %08x: parameter %s missing from the signature' % (h['name'], fg.e, abi.reg_name(r)))
         for r in regs: fg.R(r)
-        fg.R(analysis.V0)
+        for r in fg.rs_ret: fg.R(r)
         self.stats['hooks'] += 1
-        return ['if (LEAN_LIKELY(!(g_lean_hook_off & %s))) return %s(%s);' % (flag, fn, ', '.join('r%d' % r for r in regs))]
+        return ['if (LEAN_LIKELY(!(g_lean_hook_off & %s))) return %s(%s);' % (flag, fn, ', '.join(abi.reg_name(r) for r in regs))]
 
     # ------------------------------------------------------------------ one function
     def function(self, e):
@@ -624,7 +666,9 @@ def write_table(out, P, entries):
                  '  if (strstr(v, "strlen") || strstr(v, "all")) g_lean_hook_off |= LEAN_HOOK_STRLEN;\n'
                  '  if (strstr(v, "strcpy") || strstr(v, "all")) g_lean_hook_off |= LEAN_HOOK_STRCPY;\n'
                  '  if (strstr(v, "memzero_check") || strstr(v, "all")) g_lean_hook_off |= LEAN_HOOK_MEMZERO_CHECK;\n'
-                 '  if (strstr(v, "highbit9") || strstr(v, "all")) g_lean_hook_off |= LEAN_HOOK_HIGHBIT9;\n}\n')
+                 '  if (strstr(v, "highbit9") || strstr(v, "all")) g_lean_hook_off |= LEAN_HOOK_HIGHBIT9;\n'
+                 '  if (strstr(v, "softfp") || strstr(v, "all")) g_lean_hook_off |= LEAN_HOOK_SOFTFP;\n'
+                 '  if (strstr(v, "libm") || strstr(v, "all")) g_lean_hook_off |= LEAN_HOOK_LIBM;\n}\n')
         fh.write('void (*const g_lean_entry[%d])() = {\n' % words)
         row = []
         for i in range(words):
