@@ -1,0 +1,423 @@
+From 45c152dbee61a10a60085e515513ca95c4c8d49d Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 14:27:26 -0500
+Subject: [PATCH 97/97] hle/kernel: zero-alloc GeListTable and inline
+ WaiterList
+
+---
+ host/hle/hle_media.cpp | 182 +++++++++++++++++++++++++++++++++++++----
+ host/kernel/kernel.cpp |   4 +-
+ host/kernel/kernel.hpp |  76 +++++++++++++++--
+ 3 files changed, 237 insertions(+), 25 deletions(-)
+
+diff --git a/host/hle/hle_media.cpp b/host/hle/hle_media.cpp
+index dcb2506..81135fd 100644
+--- a/host/hle/hle_media.cpp
++++ b/host/hle/hle_media.cpp
+@@ -125,6 +125,146 @@ struct GeList {
+     bool done{};
+ };
+ 
++// Fixed-capacity open-addressed table for live GE display lists, avoiding
++// per-list std::map node allocations on Core 0. Falls back to std::map only if
++// more than 256 lists are simultaneously active.
++class GeListTable {
++public:
++    GeList &emplace(std::uint32_t id, GeList list) {
++        if (!overflow_.empty()) {
++            if (const auto it = overflow_.find(id); it != overflow_.end()) {
++                it->second = std::move(list);
++                return it->second;
++            }
++        }
++        const std::size_t base = id & 255u;
++        for (std::size_t step = 0u; step < 256u; ++step) {
++            Slot &slot = slots_[(base + step) & 255u];
++            if (!slot.active) {
++                slot.id = id;
++                slot.active = true;
++                slot.list = std::move(list);
++                ++count_;
++                return slot.list;
++            }
++            if (slot.id == id) {
++                slot.list = std::move(list);
++                return slot.list;
++            }
++        }
++        return overflow_.insert_or_assign(id, std::move(list)).first->second;
++    }
++
++    [[nodiscard]] GeList *find(std::uint32_t id) noexcept {
++        if (count_ != 0u) {
++            const std::size_t base = id & 255u;
++            for (std::size_t step = 0u; step < 256u; ++step) {
++                Slot &slot = slots_[(base + step) & 255u];
++                if (!slot.active) break;
++                if (slot.id == id) return &slot.list;
++            }
++        }
++        if (!overflow_.empty()) {
++            if (const auto it = overflow_.find(id); it != overflow_.end()) return &it->second;
++        }
++        return nullptr;
++    }
++
++    [[nodiscard]] const GeList *find(std::uint32_t id) const noexcept {
++        if (count_ != 0u) {
++            const std::size_t base = id & 255u;
++            for (std::size_t step = 0u; step < 256u; ++step) {
++                const Slot &slot = slots_[(base + step) & 255u];
++                if (!slot.active) break;
++                if (slot.id == id) return &slot.list;
++            }
++        }
++        if (!overflow_.empty()) {
++            if (const auto it = overflow_.find(id); it != overflow_.end()) return &it->second;
++        }
++        return nullptr;
++    }
++
++    void erase(std::uint32_t id) {
++        if (count_ != 0u) {
++            const std::size_t base = id & 255u;
++            for (std::size_t step = 0u; step < 256u; ++step) {
++                const std::size_t pos = (base + step) & 255u;
++                if (!slots_[pos].active) break;
++                if (slots_[pos].id == id) {
++                    erase_slot(pos);
++                    return;
++                }
++            }
++        }
++        if (!overflow_.empty()) overflow_.erase(id);
++    }
++
++    void clear() noexcept {
++        if (count_ != 0u) {
++            slots_.fill(Slot{});
++            count_ = 0u;
++        }
++        overflow_.clear();
++    }
++
++    template <typename Pred>
++    void erase_if(Pred pred) {
++        if (count_ == 0u && overflow_.empty()) return;
++        bool need_rehash = false;
++        if (count_ != 0u) {
++            for (auto &slot : slots_) {
++                if (slot.active && pred(slot.id, slot.list)) {
++                    slot.active = false;
++                    slot.id = 0u;
++                    slot.list = GeList{};
++                    --count_;
++                    need_rehash = true;
++                }
++            }
++            if (need_rehash && count_ != 0u) {
++                std::array<Slot, 256> tmp = slots_;
++                slots_.fill(Slot{});
++                count_ = 0u;
++                for (auto &slot : tmp) {
++                    if (slot.active) emplace(slot.id, std::move(slot.list));
++                }
++            }
++        }
++        if (!overflow_.empty()) {
++            std::erase_if(overflow_, [&pred](const auto &item) { return pred(item.first, item.second); });
++        }
++    }
++
++private:
++    struct Slot {
++        std::uint32_t id{};
++        bool active{};
++        GeList list{};
++    };
++
++    void erase_slot(std::size_t pos) noexcept {
++        std::size_t hole = pos;
++        for (std::size_t step = 1u; step < 256u; ++step) {
++            const std::size_t cur = (pos + step) & 255u;
++            if (!slots_[cur].active) break;
++            const std::size_t home = slots_[cur].id & 255u;
++            if (((hole - home) & 255u) < ((cur - home) & 255u)) {
++                slots_[hole] = slots_[cur];
++                hole = cur;
++            }
++        }
++        slots_[hole].active = false;
++        slots_[hole].id = 0u;
++        slots_[hole].list = GeList{};
++        --count_;
++    }
++
++    std::array<Slot, 256> slots_{};
++    std::size_t count_{0u};
++    std::map<std::uint32_t, GeList> overflow_;
++};
++
+ struct AudioChannel {
+     bool reserved{};
+     std::uint32_t samples{};
+@@ -144,7 +284,7 @@ struct MediaState {
+     std::uint32_t ctrl_mode{};
+     std::map<std::int32_t, GeCallback> ge_callbacks;
+     std::int32_t next_ge_callback{};
+-    std::map<std::uint32_t, GeList> ge_lists;
++    GeListTable ge_lists;
+     std::uint32_t next_ge_list{1u};
+     // With the GE thread (gpu::ge_worker().active()): ge_lists is the guest's view of the lists (they exist, which
+     // callback), the GE thread keeps the ones it is running in ge_thread_lists (it alone touches that map and the GeState),
+@@ -266,6 +406,9 @@ void execute_list(Runtime &rt, std::uint32_t id, GeList &list, const GeCallback
+         const psprecomp::GuestMemory &memory = rt.memory();
+         renderer.begin_display_list();
+         media().ge.set_raw_vertices(renderer.gpu_decode(), renderer.check_gpu_decode());
++        media().ge.set_compact_decode(renderer.compact_decode());
++        media().ge.set_gpu_skinning(renderer.gpu_skinning());
++        media().ge.set_static_vbo_directory(renderer.static_vbo_directory());
+         const bool statistics = bringup::wants_draws();
+         // With the split GE thread the submission is timed where it runs (the GL thread, SplitRenderer::run_draw).
+         gpu::SplitRenderer *split_renderer = gpu::split_of(&renderer);
+@@ -314,6 +457,9 @@ void execute_list(Runtime &rt, std::uint32_t id, GeList &list, const GeCallback
+     }
+     list.done = finished;
+     media().ge.set_defer_raw_decode(false);
++    media().ge.set_compact_decode(false);
++    media().ge.set_gpu_skinning(false);
++    media().ge.set_static_vbo_directory(nullptr);
+     media().ge.set_draw_sink(nullptr);
+     media().ge.set_skip_probe(nullptr, nullptr);
+     media().ge.set_transfer_sink(nullptr);
+@@ -322,9 +468,9 @@ void execute_list(Runtime &rt, std::uint32_t id, GeList &list, const GeCallback
+ 
+ // The synchronous path: the list runs where the guest asked for it.
+ void run_ge_list(Runtime &rt, std::uint32_t id) {
+-    auto found = media().ge_lists.find(id);
+-    if (found == media().ge_lists.end()) return;
+-    GeList &list = found->second;
++    GeList *found = media().ge_lists.find(id);
++    if (found == nullptr) return;
++    GeList &list = *found;
+     const GeCallback *callback = nullptr;
+     if (const auto cb = media().ge_callbacks.find(list.callback); cb != media().ge_callbacks.end())
+         callback = &cb->second;
+@@ -1214,10 +1360,10 @@ void register_ge(HleRegistrar &hle) {
+         perf::count_display_list();
+         trace_pacing("sceGeListEnQueue", static_cast<std::int64_t>(id));
+         if (ge_threaded()) {
+-            media().ge_lists[id] = list;
+-            post_ge_list(rt, id, list, false);
++            GeList &stored = media().ge_lists.emplace(id, std::move(list));
++            post_ge_list(rt, id, stored, false);
+         } else {
+-            media().ge_lists[id] = std::move(list);
++            media().ge_lists.emplace(id, std::move(list));
+             run_ge_list(rt, id);
+         }
+         kernel().finish(ctx, id);
+@@ -1225,14 +1371,14 @@ void register_ge(HleRegistrar &hle) {
+     hle.add("sceGe_user", "sceGeListEnQueue", enqueue);
+     hle.add("sceGe_user", "sceGeListEnQueueHead", enqueue);
+     hle.add("sceGe_user", "sceGeListUpdateStallAddr", [](Runtime &rt, AllegrexContext &ctx) {
+-        auto found = media().ge_lists.find(arg(ctx, 0));
+-        if (found == media().ge_lists.end()) {
++        GeList *found = media().ge_lists.find(arg(ctx, 0));
++        if (found == nullptr) {
+             kernel().finish(ctx, error::kIllegalArgument);
+             return;
+         }
+-        found->second.stall = arg(ctx, 1) & 0x0FFFFFFFu;
++        found->stall = arg(ctx, 1) & 0x0FFFFFFFu;
+         trace_pacing("sceGeListUpdateStallAddr", static_cast<std::int64_t>(arg(ctx, 0)));
+-        if (ge_threaded()) post_ge_list(rt, arg(ctx, 0), found->second, true);
++        if (ge_threaded()) post_ge_list(rt, arg(ctx, 0), *found, true);
+         else run_ge_list(rt, arg(ctx, 0));
+         kernel().finish(ctx, 0u);
+     });
+@@ -1267,13 +1413,13 @@ void register_ge(HleRegistrar &hle) {
+         // 0 = completed, 2 = still stalled (drawing).
+         const auto answer = [id]() -> std::uint32_t {
+             if (ge_threaded()) {
+-                const auto found = media().ge_lists.find(id);
+-                return found == media().ge_lists.end() || media().ge_finished[id & 63u].load(std::memory_order_acquire) == id
++                const GeList *found = media().ge_lists.find(id);
++                return found == nullptr || media().ge_finished[id & 63u].load(std::memory_order_acquire) == id
+                            ? 0u
+                            : 2u;
+             }
+-            const auto found = media().ge_lists.find(id);
+-            return found == media().ge_lists.end() || found->second.done ? 0u : 2u;
++            const GeList *found = media().ge_lists.find(id);
++            return found == nullptr || found->done ? 0u : 2u;
+         };
+         if (!ge_threaded()) {
+             kernel().finish(ctx, answer());
+@@ -1285,11 +1431,11 @@ void register_ge(HleRegistrar &hle) {
+         trace_pacing("sceGeDrawSync", static_cast<std::int64_t>(arg(ctx, 0)));
+         const auto erase_done = [] {
+             if (ge_threaded())
+-                std::erase_if(media().ge_lists, [](const auto &item) {
+-                    return media().ge_finished[item.first & 63u].load(std::memory_order_acquire) == item.first;
++                media().ge_lists.erase_if([](std::uint32_t id, const GeList &) {
++                    return media().ge_finished[id & 63u].load(std::memory_order_acquire) == id;
+                 });
+             else
+-                std::erase_if(media().ge_lists, [](const auto &item) { return item.second.done; });
++                media().ge_lists.erase_if([](std::uint32_t, const GeList &list) { return list.done; });
+         };
+         if (!ge_threaded()) {
+             erase_done();
+diff --git a/host/kernel/kernel.cpp b/host/kernel/kernel.cpp
+index 3cb14de..af0c999 100644
+--- a/host/kernel/kernel.cpp
++++ b/host/kernel/kernel.cpp
+@@ -1029,7 +1029,7 @@ void Kernel::finish_wait_timeout(Thread &thread) {
+ }
+ 
+ void Kernel::remove_waiter(Thread &thread) {
+-    const auto erase = [&](std::deque<SceUID> &waiters) {
++    const auto erase = [&](WaiterList &waiters) {
+         waiters.erase(std::remove(waiters.begin(), waiters.end(), thread.uid), waiters.end());
+     };
+     switch (thread.wait.type) {
+@@ -1219,7 +1219,7 @@ void Kernel::report_stacks(std::ostream &out) const {
+ // ---------------------------------------------------------------------------
+ // Synchronization helpers
+ 
+-void Kernel::cancel_waiters(std::deque<SceUID> &waiters, std::uint32_t result) {
++void Kernel::cancel_waiters(WaiterList &waiters, std::uint32_t result) {
+     for (const SceUID uid : waiters) {
+         if (Thread *thread = find_thread(uid); thread != nullptr && thread->status == ThreadStatus::Waiting)
+             wake(*thread, result);
+diff --git a/host/kernel/kernel.hpp b/host/kernel/kernel.hpp
+index 1202d27..8fe78ef 100644
+--- a/host/kernel/kernel.hpp
++++ b/host/kernel/kernel.hpp
+@@ -9,7 +9,9 @@
+ #include <array>
+ #include <atomic>
+ #include <chrono>
++#include <cstddef>
+ #include <cstdint>
++#include <cstring>
+ #include <deque>
+ #include <functional>
+ #include <iosfwd>
+@@ -167,19 +169,83 @@ struct Thread {
+     bool suspended{};
+ };
+ 
++// Inline-storage FIFO waiter queue (zero heap allocations for <=8 waiters).
++struct WaiterList {
++public:
++    using iterator = SceUID *;
++    using const_iterator = const SceUID *;
++
++    [[nodiscard]] bool empty() const noexcept { return size_ == 0u; }
++    [[nodiscard]] std::size_t size() const noexcept { return size_; }
++    [[nodiscard]] SceUID &front() noexcept { return data()[0]; }
++    [[nodiscard]] const SceUID &front() const noexcept { return data()[0]; }
++    [[nodiscard]] iterator begin() noexcept { return data(); }
++    [[nodiscard]] iterator end() noexcept { return data() + size_; }
++    [[nodiscard]] const_iterator begin() const noexcept { return data(); }
++    [[nodiscard]] const_iterator end() const noexcept { return data() + size_; }
++
++    void clear() noexcept {
++        size_ = 0u;
++        heap_.clear();
++    }
++
++    void push_back(SceUID uid) {
++        if (heap_.empty() && size_ < kInlineCap) {
++            inline_[size_++] = uid;
++            return;
++        }
++        if (heap_.empty()) {
++            heap_.reserve(kInlineCap * 2u);
++            heap_.assign(inline_.data(), inline_.data() + size_);
++        }
++        heap_.push_back(uid);
++        size_ = heap_.size();
++    }
++
++    void pop_front() noexcept {
++        if (size_ == 0u) return;
++        if (size_ > 1u) std::memmove(data(), data() + 1u, (size_ - 1u) * sizeof(SceUID));
++        --size_;
++        if (!heap_.empty()) heap_.pop_back();
++    }
++
++    iterator erase(iterator first, iterator last) noexcept {
++        const std::size_t idx = static_cast<std::size_t>(first - data());
++        const std::size_t removed = static_cast<std::size_t>(last - first);
++        if (removed != 0u) {
++            const std::size_t tail = size_ - (idx + removed);
++            if (tail != 0u) std::memmove(data() + idx, data() + idx + removed, tail * sizeof(SceUID));
++            size_ -= removed;
++            if (!heap_.empty()) heap_.resize(size_);
++        }
++        return data() + idx;
++    }
++
++    iterator erase(iterator pos) noexcept { return erase(pos, pos + 1); }
++
++private:
++    static constexpr std::size_t kInlineCap = 8u;
++    std::array<SceUID, kInlineCap> inline_{};
++    std::vector<SceUID> heap_;
++    std::size_t size_{0u};
++
++    [[nodiscard]] SceUID *data() noexcept { return heap_.empty() ? inline_.data() : heap_.data(); }
++    [[nodiscard]] const SceUID *data() const noexcept { return heap_.empty() ? inline_.data() : heap_.data(); }
++};
++
+ struct Semaphore {
+     std::string name;
+     std::uint32_t attributes{};
+     std::int32_t count{};
+     std::int32_t max_count{};
+-    std::deque<SceUID> waiters;
++    WaiterList waiters;
+ };
+ 
+ struct EventFlag {
+     std::string name;
+     std::uint32_t attributes{};
+     std::uint32_t pattern{};
+-    std::deque<SceUID> waiters;
++    WaiterList waiters;
+     std::uint32_t initial_pattern{};  // for sceKernelReferEventFlagStatus
+ };
+ 
+@@ -188,7 +254,7 @@ struct Mutex {
+     std::uint32_t attributes{};
+     SceUID owner{};
+     std::int32_t lock_count{};
+-    std::deque<SceUID> waiters;
++    WaiterList waiters;
+ };
+ 
+ // A mailbox: a queue of pointers to messages the guest owns.
+@@ -201,7 +267,7 @@ struct Mailbox {
+     std::string name;
+     std::uint32_t attributes{};
+     std::deque<std::uint32_t> messages;  // guest pointers, in the order sent
+-    std::deque<SceUID> waiters;
++    WaiterList waiters;
+ };
+ 
+ struct Callback {
+@@ -433,7 +499,7 @@ public:
+     void release_mutex_waiters(SceUID uid);
+     // Hands queued messages to waiting threads, oldest message first.
+     void release_mailbox_waiters(SceUID uid);
+-    void cancel_waiters(std::deque<SceUID> &waiters, std::uint32_t result);
++    void cancel_waiters(WaiterList &waiters, std::uint32_t result);
+     [[nodiscard]] static bool event_flag_matches(std::uint32_t pattern, std::uint32_t bits, std::uint32_t mode) noexcept;
+     [[nodiscard]] std::uint64_t vtimer_value(const VTimer &timer) const noexcept;
+ 
+-- 
+2.54.0
+

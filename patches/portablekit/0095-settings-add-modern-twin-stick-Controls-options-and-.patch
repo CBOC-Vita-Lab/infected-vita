@@ -1,0 +1,100 @@
+From 4d31107f58699ac8f5da7b20203905e715997fb6 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 11:26:50 -0500
+Subject: [PATCH 95/95] settings: add modern twin-stick Controls options and
+ smoke tests
+
+---
+ host/settings/port_settings.cpp | 19 +++++++++++++++++--
+ host/settings/port_settings.hpp | 14 ++++++++++++++
+ tests/settings_smoke_tests.cpp  |  9 +++++++++
+ 3 files changed, 40 insertions(+), 2 deletions(-)
+
+diff --git a/host/settings/port_settings.cpp b/host/settings/port_settings.cpp
+index 3fdb0fa..4c3cff7 100644
+--- a/host/settings/port_settings.cpp
++++ b/host/settings/port_settings.cpp
+@@ -91,11 +91,26 @@ const KeyInfo kTable[kKeyCount] = {
+     // Controls. The game only reads PSP buttons: the platform's pad code moves the Vita's buttons onto them (the left stick is
+     // the PSP's analog nub in both layouts). Nothing here costs frame time.
+     {Key::ControlsLayout, "controls.layout", Page::Controls, "Button layout",
+-     "Modern: R1 fires, L1 locks on. Classic: PSP.", 2, 0,
++     "Modern: twin-stick, R1 fire, L1 lock. Classic.", 2, 0,
+      {"modern", "classic"}, {"Modern", "Classic"}, {N, N}, 0, false},
+     {Key::ControlsAutoFire, "controls.auto_fire", Page::Controls, "Hold to fire",
+-     "Hold R1 to keep firing. Modern layout only.", 2, 0,
++     "Hold fire for rapid semi-auto. Modern only.", 2, 0,
+      {"on", "off"}, {"On", "Off"}, {N, N}, 0, false},
++    {Key::ControlsAimSensitivity, "controls.aim_sensitivity", Page::Controls, "Aim sensitivity",
++     "Right-stick turn speed. Modern layout only.", 4, 1,
++     {"low", "medium", "high", "very_high"}, {"Low", "Medium", "High", "Very high"}, {N, N, N, N}, 0, false},
++    {Key::ControlsInvertY, "controls.invert_y", Page::Controls, "Invert camera Y",
++     "Flip right-stick up and down camera tilt.", 2, 0,
++     {"off", "on"}, {"Off", "On"}, {N, N}, 0, false},
++    {Key::ControlsDeadzone, "controls.deadzone", Page::Controls, "Stick deadzone",
++     "Radial deadzone for both analog sticks.", 4, 1,
++     {"5", "10", "15", "20"}, {"5%", "10%", "15%", "20%"}, {N, N, N, N}, 0, false},
++    {Key::ControlsRearTouch, "controls.rear_touch", Page::Controls, "Rear touch actions",
++     "Vita back pad: Right Viral Gun, Left Boost.", 2, 0,
++     {"on", "off"}, {"On", "Off"}, {N, N}, 0, false},
++    {Key::ControlsSwapTriggers, "controls.swap_triggers", Page::Controls, "Swap L1/R1 & L2/R2",
++     "PSTV/DS4: swap shoulder and trigger buttons.", 2, 0,
++     {"off", "on"}, {"Off", "On"}, {N, N}, 0, false},
+ };
+ 
+ // What the build or the device cannot do yet; set_unavailable() changes this at run time.
+diff --git a/host/settings/port_settings.hpp b/host/settings/port_settings.hpp
+index 3f5fc76..7c47045 100644
+--- a/host/settings/port_settings.hpp
++++ b/host/settings/port_settings.hpp
+@@ -51,6 +51,11 @@ enum class Key : std::uint8_t {
+     PerfViewDistance,
+     ControlsLayout,
+     ControlsAutoFire,
++    ControlsAimSensitivity,
++    ControlsInvertY,
++    ControlsDeadzone,
++    ControlsRearTouch,
++    ControlsSwapTriggers,
+     Count
+ };
+ inline constexpr std::size_t kKeyCount = static_cast<std::size_t>(Key::Count);
+@@ -280,6 +285,15 @@ void set_cpu_clock_reason(const char *tag, const char *help) noexcept;
+ [[nodiscard]] inline ControlLayout control_layout() { return static_cast<ControlLayout>(settings().index(Key::ControlsLayout)); }
+ // controls.auto_fire (Modern layout): holding the fire button keeps shooting the pistol, as the PSP original needed a tap per shot.
+ [[nodiscard]] inline bool auto_fire() { return settings().index(Key::ControlsAutoFire) == 0u; }
++[[nodiscard]] inline std::uint8_t aim_sensitivity_index() { return settings().index(Key::ControlsAimSensitivity); }
++[[nodiscard]] inline bool invert_y() { return settings().index(Key::ControlsInvertY) != 0u; }
++[[nodiscard]] inline std::uint8_t stick_deadzone_percent() {
++    static constexpr std::uint8_t kPct[4] = {5u, 10u, 15u, 20u};
++    const auto i = settings().index(Key::ControlsDeadzone);
++    return kPct[i < 4u ? i : 1u];
++}
++[[nodiscard]] inline bool rear_touch() { return settings().index(Key::ControlsRearTouch) == 0u; }
++[[nodiscard]] inline bool swap_triggers() { return settings().index(Key::ControlsSwapTriggers) != 0u; }
+ [[nodiscard]] std::uint32_t cpu_clock_mhz() noexcept;       // 444 or 500
+ [[nodiscard]] std::uint32_t enemy_density_percent() noexcept;  // 100, 125, 150, 200
+ [[nodiscard]] std::uint32_t view_distance_percent() noexcept;  // 100, 150, 200
+diff --git a/tests/settings_smoke_tests.cpp b/tests/settings_smoke_tests.cpp
+index d3fa028..0ec9de7 100644
+--- a/tests/settings_smoke_tests.cpp
++++ b/tests/settings_smoke_tests.cpp
+@@ -70,6 +70,15 @@ std::string accessor(Key key) {
+     case Key::PerfViewDistance: return std::to_string(view_distance_percent());
+     case Key::ControlsLayout: return control_layout() == ControlLayout::Modern ? "modern" : "classic";
+     case Key::ControlsAutoFire: return auto_fire() ? "on" : "off";
++    case Key::ControlsAimSensitivity: {
++        static constexpr const char *kNames[4] = {"low", "medium", "high", "very_high"};
++        const auto i = aim_sensitivity_index();
++        return kNames[i < 4u ? i : 1u];
++    }
++    case Key::ControlsInvertY: return invert_y() ? "on" : "off";
++    case Key::ControlsDeadzone: return std::to_string(stick_deadzone_percent());
++    case Key::ControlsRearTouch: return rear_touch() ? "on" : "off";
++    case Key::ControlsSwapTriggers: return swap_triggers() ? "on" : "off";
+     case Key::Count: break;
+     }
+     return "";
+-- 
+2.39.5 (Apple Git-154)
+

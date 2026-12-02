@@ -1,0 +1,2879 @@
+From 652b3973a0d1f4c1350cc0a613b92c7917ec4c0b Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 11:26:50 -0500
+Subject: [PATCH 94/95] gpu/vita: Round 4 direct FBO0 MSAA, glow elision, NEON
+ GE/GL, and split tuning
+
+---
+ host/gpu/ge_state.cpp       | 344 ++++++++++++----
+ host/gpu/ge_state.hpp       |  26 ++
+ host/gpu/ge_worker.cpp      |  51 ++-
+ host/gpu/ge_worker.hpp      |   4 +
+ host/gpu/gl/gl_platform.h   |  10 +
+ host/gpu/gl/gl_post.inc     |  16 +-
+ host/gpu/gl/gl_renderer.cpp | 793 ++++++++++++++++++++++++++++--------
+ host/gpu/gl/gl_renderer.hpp |   9 +-
+ host/gpu/gl/gl_shaders.cpp  |  16 +-
+ host/gpu/renderer.hpp       |   1 +
+ host/gpu/split_renderer.cpp | 378 +++++++++++++++--
+ host/gpu/split_renderer.hpp |  43 ++
+ host/hle/hle_media.cpp      |  16 +-
+ 13 files changed, 1374 insertions(+), 333 deletions(-)
+
+diff --git a/host/gpu/ge_state.cpp b/host/gpu/ge_state.cpp
+index 4b330a1..f080eb9 100644
+--- a/host/gpu/ge_state.cpp
++++ b/host/gpu/ge_state.cpp
+@@ -14,6 +14,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <atomic>
+ #include <bit>
+ #include <cstdlib>
+ #include <cstring>
+@@ -278,7 +279,8 @@ constexpr std::uint32_t kFieldSize[4] = {0u, 1u, 2u, 4u};
+ // Cortex-A9 store-to-load stall and per-bone memory loads).
+ template <std::uint32_t WeightType, std::uint32_t NormalType, std::uint32_t PositionType>
+ void decode_run(const std::uint8_t *data, std::uint32_t count, const VertexLayout &layout, Vertex *out,
+-                const float *bone_matrices, std::uint8_t *alpha_summary) {
++                const float *bone_matrices, const float *bone_columns, std::uint8_t *alpha_summary) {
++    (void)bone_columns;
+     constexpr std::uint32_t normal_size = kFieldSize[NormalType];
+     constexpr std::uint32_t position_size = kFieldSize[PositionType];
+     constexpr std::uint32_t weight_size = kFieldSize[WeightType];
+@@ -295,14 +297,16 @@ void decode_run(const std::uint8_t *data, std::uint32_t count, const VertexLayou
+     const bool has_texcoord = layout.texcoord_offset != kNoField;
+     const bool has_color = layout.color_offset != kNoField;
+     const bool skinned = WeightType != 0u && layout.skinned;
+-    const bool skin_normal = NormalType != 0u && layout.skin_normals;
++    const bool decode_normal = NormalType != 0u && layout.skin_normals;
++    const bool skin_normal = decode_normal;
+     const std::uint32_t bones = std::min(layout.weight_count, 8u);
+     std::uint32_t all_color = 0xFFFFFFFFu;
+     std::uint32_t any_color = 0u;
+ #if defined(__ARM_NEON) && defined(__arm__)
+     // The bone matrices' columns, each in a lane-aligned quad with a zero fourth lane, laid out once for the run rather
+-    // than copied for every bone of every vertex.
+-    [[maybe_unused]] alignas(16) float columns[8][16];
++    // than copied for every bone of every vertex (or reused from GeState's cross-draw column cache).
++    [[maybe_unused]] alignas(16) float local_columns[8][16];
++    [[maybe_unused]] const float (*columns)[16] = reinterpret_cast<const float (*)[16]>(bone_columns);
+     // 8-entry direct-mapped blended-matrix cache with 1-byte valid bitmask (avoids 640 B memset per skinned draw)
+     // plus a 1-entry NEON register cache for consecutive identical weights in triangle strips.
+     struct alignas(16) BmSlot {
+@@ -322,16 +326,17 @@ void decode_run(const std::uint8_t *data, std::uint32_t count, const VertexLayou
+         (WeightType == 1u ? (bones == 8u ? ~0ull : ((1ull << (bones * 8u)) - 1ull))
+                           : (bones == 4u ? ~0ull : ((1ull << (bones * 16u)) - 1ull)));
+     if constexpr (WeightType != 0u) {
+-        if (skinned) {
++        if (skinned && columns == nullptr) {
+             for (std::uint32_t bone = 0; bone < bones; ++bone) {
+                 const float *m = bone_matrices + bone * 12u;
+                 for (std::uint32_t column = 0; column < 4u; ++column) {
+-                    columns[bone][column * 4u + 0u] = m[column * 3u + 0u];
+-                    columns[bone][column * 4u + 1u] = m[column * 3u + 1u];
+-                    columns[bone][column * 4u + 2u] = m[column * 3u + 2u];
+-                    columns[bone][column * 4u + 3u] = 0.0f;
++                    local_columns[bone][column * 4u + 0u] = m[column * 3u + 0u];
++                    local_columns[bone][column * 4u + 1u] = m[column * 3u + 1u];
++                    local_columns[bone][column * 4u + 2u] = m[column * 3u + 2u];
++                    local_columns[bone][column * 4u + 3u] = 0.0f;
+                 }
+             }
++            columns = local_columns;
+         }
+     }
+ #endif
+@@ -371,10 +376,16 @@ void decode_run(const std::uint8_t *data, std::uint32_t count, const VertexLayou
+                     vertex.color = 0xFFFFFFFFu;
+                 }
+                 if constexpr (NormalType != 0u) {
+-                    const std::uint8_t *at = base + norm_off;
+-                    vertex.normal[0] = read_field<NormalType, true>(at) * normal_scale;
+-                    vertex.normal[1] = read_field<NormalType, true>(at + normal_size) * normal_scale;
+-                    vertex.normal[2] = read_field<NormalType, true>(at + 2u * normal_size) * normal_scale;
++                    if (decode_normal) {
++                        const std::uint8_t *at = base + norm_off;
++                        vertex.normal[0] = read_field<NormalType, true>(at) * normal_scale;
++                        vertex.normal[1] = read_field<NormalType, true>(at + normal_size) * normal_scale;
++                        vertex.normal[2] = read_field<NormalType, true>(at + 2u * normal_size) * normal_scale;
++                    } else {
++                        vertex.normal[0] = 0.0f;
++                        vertex.normal[1] = 0.0f;
++                        vertex.normal[2] = 0.0f;
++                    }
+                 } else {
+                     vertex.normal[0] = 0.0f;
+                     vertex.normal[1] = 0.0f;
+@@ -440,14 +451,20 @@ void decode_run(const std::uint8_t *data, std::uint32_t count, const VertexLayou
+         }
+         float nx = 0.0f, ny = 0.0f, nz = 0.0f;
+         if constexpr (NormalType != 0u) {
+-            const std::uint8_t *at = base + layout.normal_offset;
+-            nx = read_field<NormalType, true>(at) * normal_scale;
+-            ny = read_field<NormalType, true>(at + normal_size) * normal_scale;
+-            nz = read_field<NormalType, true>(at + 2u * normal_size) * normal_scale;
+-            if (!skinned || !skin_normal) {
+-                vertex.normal[0] = nx;
+-                vertex.normal[1] = ny;
+-                vertex.normal[2] = nz;
++            if (decode_normal) {
++                const std::uint8_t *at = base + layout.normal_offset;
++                nx = read_field<NormalType, true>(at) * normal_scale;
++                ny = read_field<NormalType, true>(at + normal_size) * normal_scale;
++                nz = read_field<NormalType, true>(at + 2u * normal_size) * normal_scale;
++                if (!skinned) {
++                    vertex.normal[0] = nx;
++                    vertex.normal[1] = ny;
++                    vertex.normal[2] = nz;
++                }
++            } else {
++                vertex.normal[0] = 0.0f;
++                vertex.normal[1] = 0.0f;
++                vertex.normal[2] = 0.0f;
+             }
+         } else {
+             vertex.normal[0] = 0.0f;
+@@ -712,7 +729,8 @@ void decode_run(const std::uint8_t *data, std::uint32_t count, const VertexLayou
+     }
+ }
+ 
+-using DecodeRun = void (*)(const std::uint8_t *, std::uint32_t, const VertexLayout &, Vertex *, const float *, std::uint8_t *);
++using DecodeRun = void (*)(const std::uint8_t *, std::uint32_t, const VertexLayout &, Vertex *, const float *,
++                           const float *, std::uint8_t *);
+ 
+ template <std::uint32_t WeightType, std::uint32_t NormalType>
+ constexpr std::array<DecodeRun, 4> runs_for_position() {
+@@ -804,9 +822,14 @@ std::uint32_t vertex_stride(std::uint32_t vertex_type) noexcept {
+     return placement_for(vertex_type).stride;
+ }
+ 
+-std::uint32_t decode_vertices_with_raw(const GuestMemory &memory, std::uint32_t address, const std::uint8_t *raw_hint,
+-                                       std::uint32_t vertex_type, std::uint32_t count, VertexList &out,
+-                                       const float *bone_matrices, std::uint8_t *alpha_summary, bool skin_normals) {
++GeState::~GeState() = default;
++
++namespace {
++
++std::uint32_t decode_vertices_impl(const GuestMemory *memory, std::uint32_t address, const std::uint8_t *data,
++                                   std::uint32_t vertex_type, std::uint32_t count, VertexList &out,
++                                   const float *bone_matrices, const float *bone_columns,
++                                   std::uint8_t *alpha_summary, bool skin_normals) {
+     // Field order is weights, texcoords, color, normal, position; every field is
+     // aligned to its component size and the vertex to the largest of them.
+     const std::uint32_t texcoord_type = vertex_type & 3u;
+@@ -823,7 +846,7 @@ std::uint32_t decode_vertices_with_raw(const GuestMemory &memory, std::uint32_t
+ 
+     const CachedPlacement &placement = placement_for(vertex_type);
+     const std::uint32_t weight_offset = placement.weight_offset;
+-    const bool skinned = weight_type != 0u && bone_matrices != nullptr && !through;
++    const bool skinned = weight_type != 0u && (bone_matrices != nullptr || bone_columns != nullptr) && !through;
+     const std::uint32_t texcoord_offset = placement.texcoord_offset;
+     const std::uint32_t color_component = kColorSize[color_type];
+     const std::uint32_t color_offset = placement.color_offset;
+@@ -833,14 +856,31 @@ std::uint32_t decode_vertices_with_raw(const GuestMemory &memory, std::uint32_t
+     if (alpha_summary != nullptr) *alpha_summary = 0u;
+     if (stride == 0u || count == 0u) return stride;
+ 
+-    // Resolve the whole vertex run once and read it directly; a run that is not
+-    // contiguous in host memory falls back to checked loads.
+-    const std::uint8_t *data = raw_hint != nullptr ? raw_hint : memory.raw_pointer(address, static_cast<std::size_t>(count) * stride);
++    float local_bone_mats[8 * 12];
++    const auto ensure_bone_matrices = [&]() noexcept {
++        if (skinned && bone_matrices == nullptr && bone_columns != nullptr) {
++            const std::uint32_t bones = std::min(weight_count, 8u);
++            for (std::uint32_t bone = 0u; bone < bones; ++bone) {
++                const float *src = bone_columns + bone * 16u;
++                float *dst = local_bone_mats + bone * 12u;
++                for (std::uint32_t column = 0u; column < 4u; ++column) {
++                    dst[column * 3u + 0u] = src[column * 4u + 0u];
++                    dst[column * 3u + 1u] = src[column * 4u + 1u];
++                    dst[column * 3u + 2u] = src[column * 4u + 2u];
++                }
++            }
++            bone_matrices = local_bone_mats;
++        }
++    };
++
+     static const bool check_decode = portablekit::env("CHECK_DECODE") != nullptr;
+     const DecodeRun fast_run = data != nullptr && morph_count == 1u && position_type != 0u
+                                    ? kDecodeRuns[weight_type][normal_type][position_type]
+                                    : nullptr;
+     if (fast_run != nullptr && (fast_decode_enabled() || check_decode)) {
++#if !(defined(__ARM_NEON) && defined(__arm__))
++        ensure_bone_matrices();
++#endif
+         VertexLayout layout{};
+         layout.texcoord_type = texcoord_type;
+         layout.color_type = color_type;
+@@ -856,25 +896,26 @@ std::uint32_t decode_vertices_with_raw(const GuestMemory &memory, std::uint32_t
+         layout.skin_normals = check_decode ? true : skin_normals;
+         layout.exact_skin_order = check_decode;
+         out.resize(count);
+-        fast_run(data, count, layout, out.data(), bone_matrices, alpha_summary);
++        fast_run(data, count, layout, out.data(), bone_matrices, bone_columns, alpha_summary);
+         if (!check_decode) return stride;
+     }
++    ensure_bone_matrices();
+     // <prefix>_CHECK_DECODE: the fast run's vertices, compared below with the
+     // general loop's.
+-    static VertexList fast_copy;
++    VertexList fast_copy;
+     const bool compare = check_decode && fast_run != nullptr;
+     if (compare) fast_copy = out;
+     const auto load8 = [&](std::uint32_t at) -> std::uint8_t {
+-        return data != nullptr ? data[at - address] : memory.load8(at);
++        return data != nullptr ? data[at - address] : (memory != nullptr ? memory->load8(at) : 0u);
+     };
+     const auto load16 = [&](std::uint32_t at) -> std::uint16_t {
+-        if (data == nullptr) return memory.load16(at);
++        if (data == nullptr) return memory != nullptr ? memory->load16(at) : 0u;
+         std::uint16_t value{};
+         std::memcpy(&value, data + (at - address), sizeof(value));
+         return value;
+     };
+     const auto load32 = [&](std::uint32_t at) -> std::uint32_t {
+-        if (data == nullptr) return memory.load32(at);
++        if (data == nullptr) return memory != nullptr ? memory->load32(at) : 0u;
+         std::uint32_t value{};
+         std::memcpy(&value, data + (at - address), sizeof(value));
+         return value;
+@@ -983,21 +1024,51 @@ std::uint32_t decode_vertices_with_raw(const GuestMemory &memory, std::uint32_t
+         out.push_back(vertex);
+     }
+     if (compare) {
+-        static std::uint64_t checked = 0u;
+-        static std::uint64_t differed = 0u;
+-        ++checked;
++        static std::atomic<std::uint64_t> checked{0u};
++        static std::atomic<std::uint64_t> differed{0u};
++        const std::uint64_t c = checked.fetch_add(1u, std::memory_order_relaxed) + 1u;
+         if (fast_copy.size() != out.size() ||
+             std::memcmp(fast_copy.data(), out.data(), out.size() * sizeof(Vertex)) != 0) {
+-            if (++differed <= 20u)
++            if (differed.fetch_add(1u, std::memory_order_relaxed) < 20u)
+                 std::cout << "[decode-check] vertex type 0x" << std::hex << vertex_type << std::dec << " differs over "
+                           << out.size() << " vertices\n";
+         }
+-        if (checked % 100000u == 0u)
+-            std::cout << "[decode-check] " << checked << " runs compared, " << differed << " differed" << std::endl;
++        if (c % 100000u == 0u)
++            std::cout << "[decode-check] " << c << " runs compared, " << differed.load(std::memory_order_relaxed)
++                      << " differed" << std::endl;
+     }
+     return stride;
+ }
+ 
++std::uint32_t decode_vertices_with_raw(const GuestMemory &memory, std::uint32_t address, const std::uint8_t *raw_hint,
++                                       std::uint32_t vertex_type, std::uint32_t count, VertexList &out,
++                                       const float *bone_matrices, std::uint8_t *alpha_summary, bool skin_normals,
++                                       const float *bone_columns = nullptr) {
++    const std::uint32_t stride = placement_for(vertex_type).stride;
++    if (alpha_summary != nullptr) *alpha_summary = 0u;
++    if (stride == 0u || count == 0u) return stride;
++    // Resolve the whole vertex run once and read it directly; a run that is not
++    // contiguous in host memory falls back to checked loads.
++    const std::uint8_t *data =
++        raw_hint != nullptr ? raw_hint : memory.raw_pointer(address, static_cast<std::size_t>(count) * stride);
++    return decode_vertices_impl(&memory, address, data, vertex_type, count, out, bone_matrices, bone_columns,
++                                alpha_summary, skin_normals);
++}
++
++} // namespace
++
++std::uint32_t decode_vertices_from_raw(const std::uint8_t *raw_data, std::uint32_t vertex_type,
++                                       std::uint32_t count, VertexList &out,
++                                       const float *bone_matrices, const float *bone_columns,
++                                       std::uint8_t *alpha_summary, bool skin_normals) {
++    if (raw_data == nullptr) {
++        if (alpha_summary != nullptr) *alpha_summary = 0u;
++        return count == 0u ? placement_for(vertex_type).stride : 0u;
++    }
++    return decode_vertices_impl(nullptr, 0u, raw_data, vertex_type, count, out, bone_matrices, bone_columns,
++                                alpha_summary, skin_normals);
++}
++
+ std::uint32_t decode_vertices(const GuestMemory &memory, std::uint32_t address, std::uint32_t vertex_type,
+                               std::uint32_t count, VertexList &out, const float *bone_matrices,
+                               std::uint8_t *alpha_summary, bool skin_normals) {
+@@ -1074,6 +1145,7 @@ inline void GeState::store_matrix_value(std::uint32_t command, std::uint32_t dat
+     case kBoneMatrixData:
+         if (bone_write_index_ < bone_matrices_.size()) bone_matrices_[bone_write_index_] = value;
+         ++bone_write_index_;
++        if (++bone_serial_ == 0u) bone_serial_ = 1u;
+         break;
+     case kWorldMatrixData: store_3x4(world_, world_write_index_); break;
+     case kViewMatrixData: store_3x4(view_, view_write_index_); break;
+@@ -1497,6 +1569,15 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
+     const std::uint32_t count = data & 0xFFFFu;
+     const auto primitive = static_cast<PrimitiveType>((data >> 16u) & 7u);
+     if (count == 0u || vertex_address_ == 0u) return;
++    if (skip_fn_ != nullptr && skip_fn_(skip_ctx_)) {
++        const std::uint32_t index_type = (vertex_type_ >> 11u) & 3u;
++        if (index_type != 0u && index_address_ != 0u) {
++            index_address_ += count * (index_type == 1u ? 1u : index_type == 2u ? 2u : 4u);
++        } else if (const std::uint32_t s = vertex_stride(vertex_type_); s != 0u) {
++            vertex_address_ += s * count;
++        }
++        return;
++    }
+ 
+     const std::uint32_t index_type = (vertex_type_ >> 11u) & 3u;
+     // One DrawCall is reused for every draw, so its vertex and index vectors
+@@ -1616,6 +1697,8 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
+     call.raw_count = 0u;
+     call.raw_stride = 0u;
+     call.bone_matrices = nullptr;
++    call.bone_columns = nullptr;
++    call.raw_skin_normals = false;
+     std::uint32_t stride = 0u;
+     const bool triangles = primitive == PrimitiveType::Triangles || primitive == PrimitiveType::TriangleStrip ||
+                            primitive == PrimitiveType::TriangleFan;
+@@ -1632,50 +1715,144 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
+     }
+     if (call.raw_vertices == nullptr || raw_also_decoded_) {
+         const bool is_unskinned = ((vertex_type_ >> 9u) & 3u) == 0u || call.through;
+-        const std::uint8_t *raw_ptr =
+-            (is_unskinned && one_morph && vertex_count >= 16u && vertex_count <= 2048u && raw_bytes <= 32768u && !raw_also_decoded_)
+-                ? resolved_raw
+-                : nullptr;
+-        bool cache_hit = false;
+-        if (raw_ptr != nullptr) {
+-            const std::uint64_t hash = XXH3_64bits(raw_ptr, raw_bytes);
+-            const std::size_t idx =
+-                ((first_address >> 4u) ^ (vertex_type_ * 2654435761u >> 16u) ^ (vertex_count * 131u)) &
+-                (kStaticVertCacheSlots - 1u);
+-            StaticVertSlot &slot = static_vert_cache_[idx];
+-            if (slot.address == first_address && slot.vertex_type == vertex_type_ && slot.count == vertex_count &&
+-                slot.hash == hash) {
+-                if (slot.promoted) {
+-                    call.vertices.resize(vertex_count);
+-                    std::memcpy(call.vertices.data(), slot.vertices.data(), vertex_count * sizeof(Vertex));
+-                    call.prepared_vertex_alpha = slot.alpha_summary;
+-                    stride = probe;
++        const bool has_weights = !is_unskinned;
++        const bool need_normals = lighting_enabled_ || ((registers_[0xC0u] & 3u) == 2u);
++        const auto refresh_bone_columns = [&]() noexcept -> const float * {
++            if (bone_columns_serial_ != bone_serial_) {
++                for (std::uint32_t bone = 0u; bone < 8u; ++bone) {
++                    const float *m = bone_matrices_.data() + bone * 12u;
++                    float *dst = bone_columns_cache_.data() + bone * 16u;
++                    for (std::uint32_t column = 0u; column < 4u; ++column) {
++                        dst[column * 4u + 0u] = m[column * 3u + 0u];
++                        dst[column * 4u + 1u] = m[column * 3u + 1u];
++                        dst[column * 4u + 2u] = m[column * 3u + 2u];
++                        dst[column * 4u + 3u] = 0.0f;
++                    }
++                }
++                bone_columns_serial_ = bone_serial_;
++            }
++            return bone_columns_cache_.data();
++        };
++        const auto compute_spot_hash = [](const std::uint8_t *ptr, std::size_t bytes) noexcept -> std::uint64_t {
++            if (bytes <= 512u) return XXH3_64bits(ptr, bytes);
++            const std::size_t o1 = bytes / 3u;
++            const std::size_t o2 = (bytes * 2u) / 3u;
++            const std::size_t o3 = bytes - 64u;
++            alignas(16) std::uint8_t sample[256];
++            std::memcpy(sample + 0u, ptr, 64u);
++            std::memcpy(sample + 64u, ptr + o1, 64u);
++            std::memcpy(sample + 128u, ptr + o2, 64u);
++            std::memcpy(sample + 192u, ptr + o3, 64u);
++            return XXH3_64bits(sample, sizeof(sample));
++        };
++
++        // Defer expensive skinned / dynamic / non-cacheable vertex decode to Core 3 (ge-decode-c3), while letting
++        // static unskinned meshes (16..2048 verts, <=32 KiB) promote and hit in StaticVertSlot on Core 2 (saving L2 traffic!).
++        const bool static_cache_eligible =
++            is_unskinned && one_morph && vertex_count >= 16u && vertex_count <= 2048u && raw_bytes <= 32768u && !raw_also_decoded_;
++        if (defer_raw_decode_ && !raw_also_decoded_ && call.raw_vertices == nullptr &&
++            resolved_raw != nullptr && one_morph && vertex_count > 0u && !static_cache_eligible) {
++            const float *bone_cols = has_weights ? refresh_bone_columns() : nullptr;
++            call.raw_vertices = resolved_raw;
++            call.raw_count = vertex_count;
++            call.raw_stride = probe;
++            call.bone_matrices = has_weights ? bone_matrices_.data() : nullptr;
++            call.bone_columns = bone_cols;
++            call.raw_skin_normals = need_normals;
++            stride = probe;
++        } else {
++            const float *bone_cols = has_weights ? refresh_bone_columns() : nullptr;
++            const std::uint8_t *raw_ptr =
++                (is_unskinned && one_morph && vertex_count >= 16u && vertex_count <= 2048u && raw_bytes <= 32768u && !raw_also_decoded_)
++                    ? resolved_raw
++                    : nullptr;
++            bool cache_hit = false;
++            if (raw_ptr != nullptr) {
++                const std::uint64_t spot = compute_spot_hash(raw_ptr, raw_bytes);
++                const std::size_t idx =
++                    ((first_address >> 4u) ^ (vertex_type_ * 2654435761u >> 16u) ^ (vertex_count * 131u)) &
++                    (kStaticVertCacheSlots - 1u);
++                StaticVertSlot &slot = static_vert_cache_[idx];
++                const bool meta_match = slot.address == first_address && slot.vertex_type == vertex_type_ &&
++                                        slot.count == vertex_count && slot.spot_hash == spot;
++                if (meta_match && slot.promoted) {
++                    const std::uint8_t next_hit = static_cast<std::uint8_t>((slot.hit_counter + 1u) & 63u);
++                    slot.hit_counter = next_hit;
++                    bool verified = true;
++                    if (raw_bytes > 512u && next_hit == 0u) {
++                        const std::uint64_t full = XXH3_64bits(raw_ptr, raw_bytes);
++                        if (full != slot.hash) {
++                            verified = false;
++                            stride = decode_vertices_with_raw(memory, first_address, resolved_raw, vertex_type_, vertex_count,
++                                                              call.vertices, bone_matrices_.data(), &call.prepared_vertex_alpha,
++                                                              need_normals, bone_cols);
++                            slot.hash = full;
++                            slot.spot_hash = spot;
++                            slot.promoted = false;
++                            slot.normals_decoded = need_normals;
++                        }
++                    }
++                    if (verified) {
++                        if (need_normals && !slot.normals_decoded) {
++                            stride = decode_vertices_with_raw(memory, first_address, resolved_raw, vertex_type_, vertex_count,
++                                                              call.vertices, bone_matrices_.data(), &call.prepared_vertex_alpha,
++                                                              true, bone_cols);
++                            if (stride != 0u && call.vertices.size() == vertex_count) {
++                                slot.vertices.resize(vertex_count);
++                                std::memcpy(slot.vertices.data(), call.vertices.data(), vertex_count * sizeof(Vertex));
++                                slot.alpha_summary = call.prepared_vertex_alpha;
++                                slot.normals_decoded = true;
++                            }
++                        } else {
++                            call.vertices.resize(vertex_count);
++                            std::memcpy(call.vertices.data(), slot.vertices.data(), vertex_count * sizeof(Vertex));
++                            call.prepared_vertex_alpha = slot.alpha_summary;
++                            stride = probe;
++                        }
++                    }
+                     cache_hit = true;
+-                } else {
+-                    stride = decode_vertices_with_raw(memory, first_address, resolved_raw, vertex_type_, vertex_count, call.vertices,
+-                                                      bone_matrices_.data(), &call.prepared_vertex_alpha, lighting_enabled_);
+-                    if (stride != 0u && call.vertices.size() == vertex_count) {
+-                        slot.vertices.resize(vertex_count);
+-                        std::memcpy(slot.vertices.data(), call.vertices.data(), vertex_count * sizeof(Vertex));
+-                        slot.alpha_summary = call.prepared_vertex_alpha;
+-                        slot.promoted = true;
++                } else if (meta_match) {
++                    const std::uint64_t full = raw_bytes <= 512u ? spot : XXH3_64bits(raw_ptr, raw_bytes);
++                    stride = decode_vertices_with_raw(memory, first_address, resolved_raw, vertex_type_, vertex_count,
++                                                      call.vertices, bone_matrices_.data(), &call.prepared_vertex_alpha,
++                                                      need_normals, bone_cols);
++                    if (full == slot.hash) {
++                        if (stride != 0u && call.vertices.size() == vertex_count) {
++                            slot.vertices.resize(vertex_count);
++                            std::memcpy(slot.vertices.data(), call.vertices.data(), vertex_count * sizeof(Vertex));
++                            slot.alpha_summary = call.prepared_vertex_alpha;
++                            slot.promoted = true;
++                            slot.normals_decoded = need_normals;
++                            slot.hit_counter = 1u;
++                        }
++                    } else {
++                        slot.hash = full;
++                        slot.spot_hash = spot;
++                        slot.promoted = false;
++                        slot.normals_decoded = need_normals;
++                        slot.hit_counter = 0u;
+                     }
+                     cache_hit = true;
++                } else {
++                    stride = decode_vertices_with_raw(memory, first_address, resolved_raw, vertex_type_, vertex_count,
++                                                      call.vertices, bone_matrices_.data(), &call.prepared_vertex_alpha,
++                                                      need_normals, bone_cols);
++                    slot.address = first_address;
++                    slot.vertex_type = vertex_type_;
++                    slot.count = vertex_count;
++                    slot.spot_hash = spot;
++                    slot.hash = raw_bytes <= 512u ? spot : XXH3_64bits(raw_ptr, raw_bytes);
++                    slot.promoted = false;
++                    slot.normals_decoded = need_normals;
++                    slot.hit_counter = 0u;
++                    cache_hit = true;
+                 }
+-            } else {
+-                stride = decode_vertices_with_raw(memory, first_address, resolved_raw, vertex_type_, vertex_count, call.vertices,
+-                                                  bone_matrices_.data(), &call.prepared_vertex_alpha, lighting_enabled_);
+-                slot.address = first_address;
+-                slot.vertex_type = vertex_type_;
+-                slot.count = vertex_count;
+-                slot.hash = hash;
+-                slot.promoted = false;
+-                cache_hit = true;
+             }
+-        }
+-        if (!cache_hit) {
+-            stride = decode_vertices_with_raw(memory, first_address, resolved_raw, vertex_type_, vertex_count, call.vertices,
+-                                              bone_matrices_.data(), &call.prepared_vertex_alpha, lighting_enabled_);
++            if (!cache_hit) {
++                stride = decode_vertices_with_raw(memory, first_address, resolved_raw, vertex_type_, vertex_count,
++                                                  call.vertices, bone_matrices_.data(), &call.prepared_vertex_alpha,
++                                                  need_normals, bone_cols);
++            }
+         }
+     }
+     if (split) perf::add_split(perf::Split::Decode, perf::split_ticks() - split_start);
+@@ -2018,6 +2195,7 @@ bool GeState::load_state(const std::uint8_t *data, std::size_t size) {
+     environment_version_ = environment_version;
+     material_version_ = material_version;
+     ++matrix_version_;
++    if (++bone_serial_ == 0u) bone_serial_ = 1u;
+     call_has_lighting_ = false;
+     call_has_matrices_ = false;
+     texture_matrix_dirty_ = true;
+@@ -2034,6 +2212,7 @@ std::uint32_t GeState::execute(const GuestMemory &memory, std::uint32_t pc, std:
+         trace_lighting_ = portablekit::env("TRACE_LIGHTING") != nullptr;
+         trace_lighting_draw_ = trace_lighting_;
+         trace_registers_ = trace_material_ || trace_lighting_;
++        trace_command_counts_ = portablekit::env("TRACE_GE_COUNTS") != nullptr || portablekit::env("STATS") != nullptr;
+         trace_flags_read_ = true;
+     }
+     if (world_[15] == 0.0f) {
+@@ -2105,7 +2284,7 @@ std::uint32_t GeState::execute(const GuestMemory &memory, std::uint32_t pc, std:
+         }
+         const std::uint32_t command = word >> 24u;
+         const std::uint32_t data = word & 0x00FFFFFFu;
+-        ++command_counts_[command];
++        if (trace_command_counts_) [[unlikely]] ++command_counts_[command];
+         pc += 4u;
+ 
+         switch (command) {
+@@ -2200,8 +2379,9 @@ std::uint32_t GeState::execute(const GuestMemory &memory, std::uint32_t pc, std:
+                     ++steps;
+                     ++extra;
+                 }
+-                command_counts_[kBoneMatrixData] += extra;
++                if (trace_command_counts_) [[unlikely]] command_counts_[kBoneMatrixData] += extra;
+             }
++            if (++bone_serial_ == 0u) bone_serial_ = 1u;
+             registers_[kBoneMatrixData] = last_data;
+             continue;
+         }
+@@ -2222,7 +2402,7 @@ std::uint32_t GeState::execute(const GuestMemory &memory, std::uint32_t pc, std:
+                     ++steps;
+                     ++extra;
+                 }
+-                command_counts_[command] += extra;
++                if (trace_command_counts_) [[unlikely]] command_counts_[command] += extra;
+             }
+             registers_[command] = last_data;
+             continue;
+diff --git a/host/gpu/ge_state.hpp b/host/gpu/ge_state.hpp
+index c3c2f66..7b36105 100644
+--- a/host/gpu/ge_state.hpp
++++ b/host/gpu/ge_state.hpp
+@@ -244,6 +244,8 @@ struct DrawCall {
+     std::uint32_t raw_count{};
+     std::uint32_t raw_stride{};
+     const float *bone_matrices{};
++    const float *bone_columns{};
++    bool raw_skin_normals{};
+ };
+ 
+ // Where each field of a vertex of `vertex_type` lies in its bytes, as
+@@ -280,6 +282,11 @@ struct BlockTransfer {
+ // installs a sink; with no sink the lists are still parsed (for callbacks).
+ class GeState {
+ public:
++    GeState() = default;
++    ~GeState();
++    GeState(const GeState &) = delete;
++    GeState &operator=(const GeState &) = delete;
++
+     // The sink may take the call's vertex and index storage (Renderer::submit_taking): GeState refills the call for
+     // the next draw and never reads it after the sink returns.
+     using DrawSink = std::function<void(DrawCall &)>;
+@@ -290,6 +297,10 @@ public:
+     // draw call does not carry yet).
+     [[nodiscard]] const std::array<std::uint32_t, 256> &registers() const noexcept { return registers_; }
+     void set_draw_sink(DrawSink sink) { draw_sink_ = std::move(sink); }
++    void set_skip_probe(bool (*fn)(void *), void *ctx = nullptr) noexcept {
++        skip_fn_ = fn;
++        skip_ctx_ = ctx;
++    }
+     void set_signal_sink(SignalSink sink) { signal_sink_ = std::move(sink); }
+     // Block transfers are carried out by the sink, which can write guest memory.
+     void set_transfer_sink(TransferSink sink) { transfer_sink_ = std::move(sink); }
+@@ -301,6 +312,7 @@ public:
+         raw_vertices_ = raw;
+         raw_also_decoded_ = also_decode;
+     }
++    void set_defer_raw_decode(bool on) noexcept { defer_raw_decode_ = on; }
+ 
+     // Runs commands from `pc` until `stall` (0 = no stall) or END. Returns the
+     // address execution stopped at; `finished` reports whether the list ended.
+@@ -336,6 +348,7 @@ private:
+     bool trace_material_{false};
+     bool trace_lighting_{false};
+     bool trace_registers_{false};  // either of the two above
++    bool trace_command_counts_{false};
+     // Resolves a display-list address operand against BASE and OFFSET_ADDR.
+     [[nodiscard]] std::uint32_t relative_address(std::uint32_t data) const noexcept {
+         return (offset_address_ + (base_extended_ | (data & 0x00FFFFFFu))) & 0x0FFFFFFFu;
+@@ -366,12 +379,17 @@ private:
+         std::uint32_t vertex_type{};
+         std::uint32_t count{};
+         std::uint64_t hash{};
++        std::uint64_t spot_hash{};
+         std::uint8_t alpha_summary{};
++        std::uint8_t hit_counter{};
+         bool promoted{};
++        bool normals_decoded{};
+         VertexList vertices;
+     };
+     static constexpr std::size_t kStaticVertCacheSlots = 128u;
+     std::array<StaticVertSlot, kStaticVertCacheSlots> static_vert_cache_{};
++    bool (*skip_fn_)(void *){nullptr};
++    void *skip_ctx_{nullptr};
+     bool trace_lighting_draw_{false};
+     bool list_trace_read_{false};
+     std::uint64_t list_trace_first_{~0ull};
+@@ -411,6 +429,9 @@ private:
+     std::array<float, 16> projection_{};
+     std::array<float, 16> texture_matrix_{};
+     std::array<float, 96> bone_matrices_{};
++    alignas(16) std::array<float, 128> bone_columns_cache_{};
++    std::uint32_t bone_serial_{1u};
++    std::uint32_t bone_columns_serial_{0u};
+     // The GE keeps one auto-incrementing write index per matrix; sharing a
+     // single counter lets interleaved uploads scribble over each other.
+     std::uint32_t world_write_index_{};
+@@ -431,6 +452,7 @@ private:
+     std::array<std::uint64_t, 256> command_counts_{};
+     bool raw_vertices_{};
+     bool raw_also_decoded_{};
++    bool defer_raw_decode_{};
+ };
+ 
+ // Copies the game makes out of VRAM with the DMA controller, remembered for
+@@ -447,6 +469,10 @@ bool find_vram_copy(std::uint32_t address, std::uint32_t &source, std::uint32_t
+ // and skinned vertices are blended into their bones' space by their weights.
+ // When `alpha_summary` is non-null, writes 1 (all opaque), 3 (all alpha 0), or 2 (mixed) on the fast path.
+ // When `skin_normals` is false, skinned draws skip transforming vertex normals (unused when lighting is off).
++std::uint32_t decode_vertices_from_raw(const std::uint8_t *raw_data, std::uint32_t vertex_type,
++                                       std::uint32_t count, VertexList &out,
++                                       const float *bone_matrices, const float *bone_columns,
++                                       std::uint8_t *alpha_summary, bool skin_normals);
+ std::uint32_t decode_vertices(const GuestMemory &memory, std::uint32_t address, std::uint32_t vertex_type,
+                               std::uint32_t count, VertexList &out,
+                               const float *bone_matrices = nullptr,
+diff --git a/host/gpu/ge_worker.cpp b/host/gpu/ge_worker.cpp
+index 3a91ca5..b92cc3b 100644
+--- a/host/gpu/ge_worker.cpp
++++ b/host/gpu/ge_worker.cpp
+@@ -133,9 +133,11 @@ GeWorker::~GeWorker() {
+     }
+ }
+ 
+-void GeWorker::post(Job job) {
++std::uint64_t GeWorker::enqueue_wait_space() noexcept {
+     const std::uint64_t tail = tail_.load(std::memory_order_relaxed);
+     if (tail - head_.load(std::memory_order_acquire) >= capacity_) {
++        // Ensure a consumer sleeping before a deferred wake-up sees the queued work before we wait for space.
++        flush_wake();
+         // Full: the GE thread is behind by a whole ring. Wait for it in host time.
+         space_waiters_.fetch_add(1u, std::memory_order_seq_cst);
+         while (tail - head_.load(std::memory_order_seq_cst) >= capacity_) {
+@@ -143,32 +145,36 @@ void GeWorker::post(Job job) {
+         }
+         space_waiters_.fetch_sub(1u, std::memory_order_relaxed);
+     }
++    return tail;
++}
++
++void GeWorker::flush_wake() noexcept {
++    std::atomic_thread_fence(std::memory_order_seq_cst);
++    if (consumer_sleeping_.load(std::memory_order_relaxed) && g_platform.event_signal != nullptr && work_event_ != nullptr)
++        g_platform.event_signal(work_event_);
++}
++
++void GeWorker::post(Job job) {
++    const std::uint64_t tail = enqueue_wait_space();
+     Slot &slot = slots_[tail % capacity_];
+     slot.fast = nullptr;
+     slot.job = std::move(job);
+     tail_.store(tail + 1u, std::memory_order_release);
+-    std::atomic_thread_fence(std::memory_order_seq_cst);
+-    if (consumer_sleeping_.load(std::memory_order_relaxed) && g_platform.event_signal != nullptr && work_event_ != nullptr)
+-        g_platform.event_signal(work_event_);
++    flush_wake();
+ }
+ 
+ void GeWorker::post_fast(FastFn fn, void *context, std::uint64_t arg) {
+-    const std::uint64_t tail = tail_.load(std::memory_order_relaxed);
+-    if (tail - head_.load(std::memory_order_acquire) >= capacity_) {
+-        space_waiters_.fetch_add(1u, std::memory_order_seq_cst);
+-        while (tail - head_.load(std::memory_order_seq_cst) >= capacity_) {
+-            if (g_platform.event_wait != nullptr && space_event_ != nullptr) g_platform.event_wait(space_event_, kSleepUs);
+-        }
+-        space_waiters_.fetch_sub(1u, std::memory_order_relaxed);
+-    }
++    post_fast_deferred_wake(fn, context, arg);
++    flush_wake();
++}
++
++void GeWorker::post_fast_deferred_wake(FastFn fn, void *context, std::uint64_t arg) {
++    const std::uint64_t tail = enqueue_wait_space();
+     Slot &slot = slots_[tail % capacity_];
+     slot.fast = fn;
+     slot.context = context;
+     slot.arg = arg;
+     tail_.store(tail + 1u, std::memory_order_release);
+-    std::atomic_thread_fence(std::memory_order_seq_cst);
+-    if (consumer_sleeping_.load(std::memory_order_relaxed) && g_platform.event_signal != nullptr && work_event_ != nullptr)
+-        g_platform.event_signal(work_event_);
+ }
+ 
+ void GeWorker::wait_completed(std::uint64_t target) {
+@@ -238,17 +244,20 @@ void GeWorker::run_loop() {
+             slot.job = nullptr;
+         }
+         was_busy = true;
+-        head_.store(head + 1u, std::memory_order_release);
++        const std::uint64_t next_head = head + 1u;
++        head_.store(next_head, std::memory_order_release);
++        const bool notify_space =
++            ((next_head & 15u) == 0u) || (next_head == tail_.load(std::memory_order_acquire));
+         if (forwarder_ != nullptr) {
+             // Someone else finishes this job's work: they publish its completion (mark_completed). The producer may be
+-            // waiting for ring space, which the head just made.
+-            forwarder_(forwarder_context_, head + 1u);
+-            signal_space();
++            // waiting for ring space, which the head just made; batch the seq_cst fence to drain boundaries or every 16 pops.
++            forwarder_(forwarder_context_, next_head);
++            if (notify_space) signal_space();
+             continue;
+         }
+-        completed_.store(head + 1u, std::memory_order_release);
++        completed_.store(next_head, std::memory_order_release);
+         // The guest may be waiting for this job (sceGeDrawSync, a full ring, a frame in flight): wake it.
+-        signal_space();
++        if (notify_space) signal_space();
+         if (wake_hook_ != nullptr) wake_hook_();
+     }
+ }
+diff --git a/host/gpu/ge_worker.hpp b/host/gpu/ge_worker.hpp
+index 8ac281b..6ea0a47 100644
+--- a/host/gpu/ge_worker.hpp
++++ b/host/gpu/ge_worker.hpp
+@@ -77,6 +77,9 @@ public:
+     void post(Job job);
+     // Allocation-free fast path for hot draw submissions (avoids std::function construction/destruction per draw).
+     void post_fast(FastFn fn, void *context, std::uint64_t arg);
++    // Queues a fast-path job without firing the seq_cst wake-up fence; pair with periodic/end-of-batch flush_wake().
++    void post_fast_deferred_wake(FastFn fn, void *context, std::uint64_t arg);
++    void flush_wake() noexcept;
+     [[nodiscard]] std::uint64_t posted() const noexcept { return tail_.load(std::memory_order_acquire); }
+     [[nodiscard]] std::uint64_t completed() const noexcept { return completed_.load(std::memory_order_acquire); }
+     // Blocks the calling (guest) thread in host time until completed() >= target. For shutdown and tests; the kernel's
+@@ -147,6 +150,7 @@ private:
+     void *idle_context_ = nullptr;
+     std::atomic<bool> consumer_sleeping_{false};
+     std::atomic<std::uint32_t> space_waiters_{0u};
++    std::uint64_t enqueue_wait_space() noexcept;
+     void signal_space() noexcept;
+     void (*wake_hook_)() = nullptr;
+     CompletionForwarder forwarder_ = nullptr;
+diff --git a/host/gpu/gl/gl_platform.h b/host/gpu/gl/gl_platform.h
+index 6213ac8..54834a9 100644
+--- a/host/gpu/gl/gl_platform.h
++++ b/host/gpu/gl/gl_platform.h
+@@ -85,6 +85,16 @@ inline void buffer_use_mapped(GLenum target, const void *data) {
+     (void)data;
+ #endif
+ }
++#if defined(__vita__)
++void scratch_mark_dirty(const void *ptr, std::size_t bytes);
++[[nodiscard]] bool has_cached_stream() noexcept;
++#else
++inline void scratch_mark_dirty(const void *ptr, std::size_t bytes) {
++    (void)ptr;
++    (void)bytes;
++}
++[[nodiscard]] inline bool has_cached_stream() noexcept { return false; }
++#endif
+ 
+ // vitaGL (the port's patch 0003): leave out GXM state calls that set what is already set. Nothing elsewhere.
+ inline void skip_redundant_state(bool on) {
+diff --git a/host/gpu/gl/gl_post.inc b/host/gpu/gl/gl_post.inc
+index 9a29226..8a5bc0e 100644
+--- a/host/gpu/gl/gl_post.inc
++++ b/host/gpu/gl/gl_post.inc
+@@ -334,6 +334,7 @@
+     bool composite_seen{};
+     bool fxaa_done{};
+     bool direct_display_active{};
++    bool direct_fbo0_frame{};
+     std::uint32_t direct_display_target{};
+ 
+     [[nodiscard]] bool can_direct_display(const Target &target) const {
+@@ -343,6 +344,15 @@
+         return target.width == glp::caps().window_width && target.height == glp::caps().window_height;
+     }
+ 
++    // Direct FBO 0 rendering from Draw #1: safe when glow is off (nothing samples Target A), FXAA is off,
++    // Display FBO 0 has the requested MSAA level, and no picture resolve / overlay / scene-scale twin is active.
++    [[nodiscard]] bool can_direct_fbo0(const Target &target) const {
++        if (!settings.direct_fbo0 || settings.glow_mode != 2u || opt.fxaa) return false;
++        if (desired_target_msaa() > 0 && port::msaa_samples() == 0u && settings.msaa_override < 0) return false;
++        if (pending_picture == &target) return false;
++        return can_direct_display(target);
++    }
++
+     // Transitions a finished 3D scene from `target` directly onto Display FBO 0 (plain blit or FXAA shader pass with
+     // depth initialized to 0). Subsequent glow composites, HUD draws, 3D minimap and overlay render directly into
+     // Display FBO 0 in that same GXM scene, eliminating Target A's 2nd full-res scene, target.post, and show()'s blit.
+@@ -558,12 +568,13 @@
+         if (!scene_scale_size_twin(*ss_twin, display)) return false;
+         Target &twin = *ss_twin;
+         twin.address = key;
+-        twin.guest_words.clear();
++        twin.guest_word_count = 0u;
+         twin.last_drawn_frame = ~0ull;
+         twin.copy_serial = ~0ull;
+         twin.draw_serial = display.draw_serial + 1u;
+         ss_parked = std::move(found->second);
+         found->second = std::move(ss_twin);
++        rebuild_target_flat();
+         ss_key = key;
+         ss_draws = 0u;
+         ss_composite = false;
+@@ -601,9 +612,10 @@
+             blit(twin.color, 0, 0, static_cast<std::int32_t>(display.width), static_cast<std::int32_t>(display.height), false, true, false);
+         }
+         ++display.draw_serial;
+-        display.guest_words.clear();
++        display.guest_word_count = 0u;
+         ss_twin = std::move(found->second);
+         found->second = std::move(ss_parked);
++        rebuild_target_flat();
+         ss_phase = SsPhase::Done;
+         ss_ended_early = early;
+         ++st().scene_scale_resolves;
+diff --git a/host/gpu/gl/gl_renderer.cpp b/host/gpu/gl/gl_renderer.cpp
+index 03743b6..2dde6b5 100644
+--- a/host/gpu/gl/gl_renderer.cpp
++++ b/host/gpu/gl/gl_renderer.cpp
+@@ -254,7 +254,9 @@ struct Target {
+     std::uint64_t draw_serial{};
+     std::uint64_t draws{};
+     std::uint64_t last_drawn_frame{~0ull};
+-    std::vector<std::uint32_t> guest_words;  // every 256th byte's word, as the target was last drawn
++    std::array<std::uint32_t, 16> guest_words{};  // 16 evenly-spaced words across the target, as last drawn
++    std::uint32_t guest_word_count{};
++    std::uint32_t guest_word_step{256u};
+     bool unusable{};            // its allocation failed: nothing draws to it, and it is tried again at retry_frame
+     std::uint64_t retry_frame{};
+ };
+@@ -357,6 +359,7 @@ struct TextureBinding {
+     float scale[2]{1.0f, 1.0f};
+     float offset[2]{};
+     bool from_target{};
++    bool from_offscreen_target{};
+     bool opaque{};
+     bool hd_movie{};         // the picture of an HD replacement movie (gfx.hd_movies): not the game's texels
+     bool cpu_picture{};      // a CPU-decoded picture (e.g. sceMpegAvcDecode into VRAM) snapshotted via upload_frame
+@@ -461,6 +464,7 @@ struct GlRenderer::Impl {
+     bool ready{};
+     bool blend_color_ok{true};
+     bool minmax_ok{true};
++    bool scratch_needs_dirty_mark_{};
+     std::string description;
+     std::uint64_t frames{};
+     std::uint64_t hd_release_next{};   // the frame before which release_stale_hd does not look at the HD budget again
+@@ -489,14 +493,31 @@ struct GlRenderer::Impl {
+     Program blit_program;
+     GLint blit_texture{-1};
+     std::map<std::uint32_t, std::unique_ptr<Target>> targets;
++    static constexpr std::size_t kMaxFlatTargets = 16u;
++    Target *target_flat_[kMaxFlatTargets]{};
++    std::size_t target_flat_count_{};
++    bool target_flat_overflow_{};
++    struct SkippedGlowTarget {
++        std::uint32_t address{};
++        std::uint32_t bytes{};
++        bool small_blur{};
++    };
++    static constexpr std::size_t kMaxSkippedGlowTargets = 8u;
++    SkippedGlowTarget skipped_glow_targets_[kMaxSkippedGlowTargets]{};
++    std::size_t skipped_glow_count_{};
++    static constexpr std::size_t kMaxKnownGlowAddrs = 8u;
++    std::uint32_t known_glow_addrs_[kMaxKnownGlowAddrs]{};
++    std::size_t known_glow_count_{};
++    std::uint32_t last_3d_target_address_{};
+     std::unordered_map<TextureKey, std::unique_ptr<TextureEntry>, TextureKeyHash, TextureKeyEqual> textures;
+     // The entries of the textures drawn lately, direct-mapped by key, in front of the map (whose hash of the whole key
+     // and modulo cost more than the rest of a lookup on the Vita's CPU). Emptied when an entry is destroyed.
+     struct TextureFront {
+         TextureKey key{};
+         TextureEntry *entry{};
++        std::array<std::uint32_t, 4> clut_fp{};
+     };
+-    static constexpr std::uint32_t kTextureFrontSlots = 256u;
++    static constexpr std::uint32_t kTextureFrontSlots = 1024u;
+     std::array<TextureFront, kTextureFrontSlots> texture_front{};
+     std::unordered_map<GLuint, Sampler> samplers;
+     std::uint64_t texture_bytes{};
+@@ -506,11 +527,21 @@ struct GlRenderer::Impl {
+     struct ClutMemo {
+         std::uint64_t key{};
+         std::uint64_t hash{};
++        std::array<std::uint32_t, 4> fp{};
+         std::uint64_t serial{~0ull};  // the list_serial it was taken in; any other value means empty
+     };
+     static constexpr std::uint32_t kClutMemoSlots = 64u;
+     std::array<ClutMemo, kClutMemoSlots> clut_memo{};
+-    std::map<std::array<std::uint32_t, 3>, bool> target_verdicts;  // per display list: target, texture, size -> unchanged
++    struct TargetVerdict {
++        std::uint32_t target_address{};
++        std::uint32_t texture_address{};
++        std::uint32_t size{};
++        bool unchanged{};
++    };
++    static constexpr std::size_t kMaxTargetVerdicts = 8u;
++    TargetVerdict target_verdicts_[kMaxTargetVerdicts]{};  // per display list: target, texture, size -> unchanged
++    std::size_t target_verdict_count_{};
++    std::size_t target_verdict_cursor_{};
+     std::vector<std::uint32_t> decode_buffer;
+     std::vector<std::uint8_t> wrap_scratch;  // a texture that wraps the end of VRAM, gathered into one run
+     GlHdTextures hd;          // HD texture pack (gfx.hd_textures) and the texture dump
+@@ -541,7 +572,7 @@ struct GlRenderer::Impl {
+     // ---- the batch ---------------------------------------------------------------------------
+     // The vertices are bytes: a batch is 40-byte Vertex records, or compact ones of 36 or 24 bytes (vertex_stride_for()), as its
+     // program reads them. batch_vertex_count counts them; the stride of the batch in flight is batch_stride.
+-    BatchBuffer<std::uint8_t> batch_vertices{16384u * sizeof(Vertex), 16u};   // 640 KiB chunks; batches at multiples of 16 bytes
++    BatchBuffer<std::uint8_t> batch_vertices{1024u * 1024u, 16u};   // 1 MiB chunks; batches at multiples of 16 bytes
+     BatchBuffer<std::uint16_t> batch_indices{65536u, 8u};    // 128 KiB chunks; batches at multiples of 16 bytes
+     std::size_t batch_vertex_count{};
+     std::uint32_t batch_stride{sizeof(Vertex)};
+@@ -550,10 +581,16 @@ struct GlRenderer::Impl {
+     std::vector<std::uint16_t> index_scratch;
+     std::vector<std::uint16_t> compact_map;
+     VertexList compact_vertices;
+-    mutable std::vector<std::uint16_t> prepare_indices;
++    std::vector<Vertex> through_stage_;
++    // Isolated on its own 64-byte cache line(s): prepare_draw() mutates this on the GE worker / Core 2 while Core 1
++    // reads/writes hot Impl fields. sizeof(PrepareCacheLine) == 64 guarantees separation both before and after.
++    struct alignas(64) PrepareCacheLine {
++        mutable std::vector<std::uint16_t> indices;
++    };
++    PrepareCacheLine prepare_line{};
+ 
+     // ---- lighting caches (see submit) -----------------------------------------------------
+-    struct Environment {
++    struct alignas(64) Environment {
+         float ambient[4]{};
+         float fog_color[4]{};
+         float light_position[16]{}, light_direction[16]{}, light_attenuation[16]{}, light_spot[16]{};
+@@ -1146,14 +1183,100 @@ struct GlRenderer::Impl {
+         return true;
+     }
+ 
++    void rebuild_target_flat() {
++        target_flat_count_ = 0u;
++        target_flat_overflow_ = false;
++        for (const auto &entry : targets) {
++            if (target_flat_count_ < kMaxFlatTargets) {
++                target_flat_[target_flat_count_++] = entry.second.get();
++            } else {
++                target_flat_overflow_ = true;
++                break;
++            }
++        }
++    }
++
++    const SkippedGlowTarget *find_skipped_glow_target(std::uint32_t raw_address) const {
++        if (skipped_glow_count_ == 0u) return nullptr;
++        const std::uint32_t addr = GuestMemory::canonical(raw_address);
++        for (std::size_t i = 0; i < skipped_glow_count_; ++i) {
++            const SkippedGlowTarget &s = skipped_glow_targets_[i];
++            if (addr >= s.address && addr - s.address < s.bytes) return &s;
++        }
++        return nullptr;
++    }
++
++    void record_skipped_glow_target(std::uint32_t raw_address, std::uint32_t stride, std::uint32_t format, bool small_blur) {
++        const std::uint32_t addr = GuestMemory::canonical(raw_address);
++        const std::uint32_t bytes = stride * kPspHeight * framebuffer_bytes_per_pixel(format);
++        for (std::size_t i = 0; i < skipped_glow_count_; ++i) {
++            if (skipped_glow_targets_[i].address == addr) {
++                skipped_glow_targets_[i].bytes = std::max(skipped_glow_targets_[i].bytes, bytes);
++                skipped_glow_targets_[i].small_blur = skipped_glow_targets_[i].small_blur || small_blur;
++                return;
++            }
++        }
++        if (skipped_glow_count_ < kMaxSkippedGlowTargets) {
++            skipped_glow_targets_[skipped_glow_count_++] = SkippedGlowTarget{addr, bytes, small_blur};
++        }
++    }
++
++    void clear_skipped_glow_target(std::uint32_t raw_address) {
++        if (skipped_glow_count_ == 0u) return;
++        const std::uint32_t addr = GuestMemory::canonical(raw_address);
++        for (std::size_t i = 0; i < skipped_glow_count_; ++i) {
++            if (skipped_glow_targets_[i].address == addr) {
++                skipped_glow_targets_[i] = skipped_glow_targets_[--skipped_glow_count_];
++                return;
++            }
++        }
++    }
++
++    bool is_known_glow_addr(std::uint32_t addr) const {
++        if (known_glow_count_ == 0u) return false;
++        for (std::size_t i = 0; i < known_glow_count_; ++i) {
++            if (known_glow_addrs_[i] == addr) return true;
++        }
++        return false;
++    }
++
++    void record_known_glow_addr(std::uint32_t addr) {
++        if (addr == 0u || is_known_glow_addr(addr)) return;
++        if (known_glow_count_ < kMaxKnownGlowAddrs) {
++            known_glow_addrs_[known_glow_count_++] = addr;
++        }
++    }
++
++    void clear_known_glow_addr(std::uint32_t addr) {
++        for (std::size_t i = 0; i < known_glow_count_; ++i) {
++            if (known_glow_addrs_[i] == addr) {
++                known_glow_addrs_[i] = known_glow_addrs_[--known_glow_count_];
++                return;
++            }
++        }
++    }
++
+     Target &target_for(std::uint32_t address, std::uint32_t stride, std::uint32_t format) {
+         const std::uint32_t key = GuestMemory::canonical(address);
+-        auto found = targets.find(key);
+-        if (found == targets.end()) {
+-            found = targets.emplace(key, std::make_unique<Target>()).first;
+-            found->second->address = key;
++        Target *found_ptr = nullptr;
++        if (!target_flat_overflow_) {
++            for (std::size_t i = 0; i < target_flat_count_; ++i) {
++                if (target_flat_[i]->address == key) {
++                    found_ptr = target_flat_[i];
++                    break;
++                }
++            }
+         }
+-        Target &target = *found->second;
++        if (found_ptr == nullptr) {
++            auto found = targets.find(key);
++            if (found == targets.end()) {
++                found = targets.emplace(key, std::make_unique<Target>()).first;
++                found->second->address = key;
++                rebuild_target_flat();
++            }
++            found_ptr = found->second.get();
++        }
++        Target &target = *found_ptr;
+         const float scale = target.scene_twin ? target.scale : scale_for(stride);
+         std::uint32_t width = 0u, height = 0u;
+         size_for(stride, width, height);
+@@ -1173,7 +1296,7 @@ struct GlRenderer::Impl {
+                 precreate_post(target);        // and FXAA's second texture, when the options can use it
+             }
+             if (pending_picture == &target) pending_picture = nullptr;   // the picture was in the old allocation
+-            target.guest_words.clear();
++            target.guest_word_count = 0u;
+             if (created) ++st().targets_created;
+             // Whatever the game had decoded textures from in this memory it now draws into.
+             purge_textures_in(key, stride * kPspHeight * framebuffer_bytes_per_pixel(format));
+@@ -1183,7 +1306,15 @@ struct GlRenderer::Impl {
+     }
+ 
+     Target *find_target(std::uint32_t address) {
+-        const auto found = targets.find(GuestMemory::canonical(address));
++        const std::uint32_t key = GuestMemory::canonical(address);
++        if (!target_flat_overflow_) {
++            for (std::size_t i = 0; i < target_flat_count_; ++i) {
++                Target *t = target_flat_[i];
++                if (t->address == key) return t->unusable ? nullptr : t;
++            }
++            return nullptr;
++        }
++        const auto found = targets.find(key);
+         return found == targets.end() || found->second->unusable ? nullptr : found->second.get();
+     }
+ 
+@@ -1193,16 +1324,19 @@ struct GlRenderer::Impl {
+ 
+     void snapshot_guest_words(const GuestMemory &memory, Target &target) {
+         const std::uint32_t bytes = target_bytes(target);
+-        target_verdicts.clear();
+-        target.guest_words.clear();
+-        if (!memory.contains(target.address, bytes)) return;
+-        const std::uint32_t count = bytes >= 4u ? (bytes - 4u) / 256u + 1u : 0u;
+-        target.guest_words.resize(count);
++        target_verdict_count_ = 0u;
++        target_verdict_cursor_ = 0u;
++        target.guest_word_count = 0u;
++        if (bytes < 4u || !memory.contains(target.address, bytes)) return;
++        const std::uint32_t step = std::max<std::uint32_t>(256u, bytes / 16u);
++        const std::uint32_t count = std::min<std::uint32_t>(16u, (bytes - 4u) / step + 1u);
++        target.guest_word_step = step;
++        target.guest_word_count = count;
+         std::uint32_t *words = target.guest_words.data();
+         if (const std::uint8_t *raw = memory.raw_pointer(target.address, bytes)) {
+-            for (std::uint32_t i = 0; i < count; ++i) std::memcpy(words + i, raw + i * 256u, sizeof(std::uint32_t));
++            for (std::uint32_t i = 0; i < count; ++i) std::memcpy(words + i, raw + i * step, sizeof(std::uint32_t));
+         } else {
+-            for (std::uint32_t i = 0; i < count; ++i) words[i] = memory.load32(target.address + i * 256u);
++            for (std::uint32_t i = 0; i < count; ++i) words[i] = memory.load32(target.address + i * step);
+         }
+     }
+ 
+@@ -1221,16 +1355,20 @@ struct GlRenderer::Impl {
+             return {};
+         const std::uint32_t texture_address = GuestMemory::canonical(texture.address);
+         Target *best = nullptr;
+-        for (auto &entry : targets) {
+-            Target &target = *entry.second;
+-            if (target.fbo == 0u || target.guest_words.empty()) continue;
++        const auto check_target = [&](Target &target) {
++            if (target.fbo == 0u || target.guest_word_count == 0u) return;
+             const std::uint32_t bytes_per_pixel = framebuffer_bytes_per_pixel(target.format);
+-            if (texture_bits(texture.format) != bytes_per_pixel * 8u) continue;
++            if (texture_bits(texture.format) != bytes_per_pixel * 8u) return;
+             const std::uint32_t bytes = target_bytes(target);
+-            if (texture_address < target.address || texture_address - target.address >= bytes) continue;
++            if (texture_address < target.address || texture_address - target.address >= bytes) return;
+             if (texture.buffer_width != target.stride || (texture_address - target.address) % bytes_per_pixel != 0u)
+-                continue;
++                return;
+             if (best == nullptr || target.draw_serial > best->draw_serial) best = &target;
++        };
++        if (!target_flat_overflow_) {
++            for (std::size_t i = 0; i < target_flat_count_; ++i) check_target(*target_flat_[i]);
++        } else {
++            for (auto &entry : targets) check_target(*entry.second);
+         }
+         if (best == nullptr) return {};
+         const std::uint32_t bytes_per_pixel = framebuffer_bytes_per_pixel(best->format);
+@@ -1239,28 +1377,43 @@ struct GlRenderer::Impl {
+                                               bytes_per_pixel;
+         // The guest memory under the texture is compared with what it held when the target was stored.
+         // Memory changes between display list runs, not within one, so a verdict holds for the run.
+-        const std::array<std::uint32_t, 3> verdict_key{best->address, texture_address,
+-                                                       static_cast<std::uint32_t>(texture_end - texture_address)};
+-        auto verdict = target_verdicts.find(verdict_key);
+-        if (verdict == target_verdicts.end()) {
+-            bool unchanged = true;
++        const std::uint32_t v_size = static_cast<std::uint32_t>(texture_end - texture_address);
++        bool found_verdict = false;
++        bool unchanged = true;
++        for (std::size_t i = 0; i < target_verdict_count_; ++i) {
++            const TargetVerdict &v = target_verdicts_[i];
++            if (v.target_address == best->address && v.texture_address == texture_address && v.size == v_size) {
++                found_verdict = true;
++                unchanged = v.unchanged;
++                break;
++            }
++        }
++        if (!found_verdict) {
+             const std::uint8_t *raw = memory.raw_pointer(best->address, target_bytes(*best));
+             // Only the snapshot words inside the texture: from the first at or after its start to the last before its end.
++            const std::uint32_t step = best->guest_word_step;
+             const std::uint64_t offset = texture_address - best->address;  // texture_address >= best->address
+-            const std::size_t first = static_cast<std::size_t>((offset + 255u) / 256u);
+-            const std::size_t end = std::min<std::size_t>(best->guest_words.size(),
+-                                                          static_cast<std::size_t>((texture_end - best->address + 255u) / 256u));
++            const std::size_t first = static_cast<std::size_t>((offset + step - 1u) / step);
++            const std::size_t end = std::min<std::size_t>(best->guest_word_count,
++                                                          static_cast<std::size_t>((texture_end - best->address + step - 1u) / step));
+             for (std::size_t i = first; i < end && unchanged; ++i) {
+-                const std::uint32_t word_address = best->address + static_cast<std::uint32_t>(i) * 256u;
++                const std::uint32_t byte_off = static_cast<std::uint32_t>(i) * step;
++                const std::uint32_t word_address = best->address + byte_off;
+                 std::uint32_t word{};
+-                if (raw != nullptr) std::memcpy(&word, raw + i * 256u, sizeof(word));
++                if (raw != nullptr) std::memcpy(&word, raw + byte_off, sizeof(word));
+                 else if (!memory.contains(word_address, 4u)) unchanged = false;
+                 else word = memory.load32(word_address);
+                 if (unchanged && word != best->guest_words[i]) unchanged = false;
+             }
+-            verdict = target_verdicts.emplace(verdict_key, unchanged).first;
++            const TargetVerdict entry{best->address, texture_address, v_size, unchanged};
++            if (target_verdict_count_ < kMaxTargetVerdicts) {
++                target_verdicts_[target_verdict_count_++] = entry;
++            } else {
++                target_verdicts_[target_verdict_cursor_] = entry;
++                target_verdict_cursor_ = (target_verdict_cursor_ + 1u) % kMaxTargetVerdicts;
++            }
+         }
+-        if (!verdict->second) return {};
++        if (!unchanged) return {};
+         const std::uint32_t pixel = (texture_address - best->address) / bytes_per_pixel;
+         TargetSource found{best, pixel % best->stride, pixel / best->stride};
+         if (found.x >= best->psp_width || found.y >= best->psp_height) return {};
+@@ -1293,24 +1446,31 @@ struct GlRenderer::Impl {
+         last = (end + 1u) * entry_bytes;
+     }
+ 
+-    std::uint64_t clut_hash(const GuestMemory &memory, const TextureState &texture) {
+-        std::uint32_t first = 0u, last = 0u;
+-        clut_range(texture, first, last);
+-        const std::uint64_t memo_key = (static_cast<std::uint64_t>(texture.clut_address) << 32u) |
+-                                       (static_cast<std::uint64_t>(first) << 16u) | last;
+-        const std::uint32_t mix = texture.clut_address ^ (texture.clut_address >> 6u) ^ (texture.clut_address >> 12u) ^
+-                                  (first >> 5u) ^ (last >> 3u);
+-        ClutMemo &slot = clut_memo[mix & (kClutMemoSlots - 1u)];
+-        if (slot.serial == list_serial && slot.key == memo_key) return slot.hash;
+-        std::uint64_t hash = 0u;
+-        if (const std::uint8_t *data = memory.raw_pointer(texture.clut_address + first, last - first)) {
+-            hash = XXH3_64bits(data, last - first);
+-            st().clut_hash_bytes += last - first;
+-            st().hash_bytes += last - first;
+-            ++st().hash_calls;
++    static std::array<std::uint32_t, 4> clut_fingerprint(const std::uint8_t *data, std::uint32_t len) {
++        std::array<std::uint32_t, 4> fp{};
++        if (data == nullptr || len == 0u) return fp;
++        if (len >= 4u) {
++            const std::uint32_t last_off = len - 4u;
++            std::memcpy(&fp[0], data, 4u);
++            std::memcpy(&fp[1], data + ((last_off / 3u) & ~3u), 4u);
++            std::memcpy(&fp[2], data + (((last_off * 2u) / 3u) & ~3u), 4u);
++            std::memcpy(&fp[3], data + last_off, 4u);
++        } else {
++            std::memcpy(&fp[0], data, len);
+         }
+-        slot = ClutMemo{memo_key, hash, list_serial};
+-        return hash;
++        return fp;
++    }
++
++    const std::uint8_t *load_texel_data(const GuestMemory &memory, std::uint32_t address, std::uint32_t bytes) {
++        const std::uint8_t *data = memory.raw_pointer(address, bytes);
++        if (data == nullptr && bytes != 0u && memory.contains(address, bytes)) {
++            // Legal in guest space but not one run of host memory: a 512-row texture in a 480-wide buffer at the
++            // end of VRAM (the movie picture of Infected) wraps to the start of VRAM. Gathered page by page.
++            wrap_scratch.resize(bytes);
++            memory.copy_out(address, std::span<std::uint8_t>(wrap_scratch.data(), bytes));
++            data = wrap_scratch.data();
++        }
++        return data;
+     }
+ 
+     // Hashes the guest bytes of a texture in 256-byte blocks, block j into the
+@@ -1525,41 +1685,86 @@ struct GlRenderer::Impl {
+     // `interface_draw`: a through-mode (2D) draw is sampling it; the first one decides whether it is an interface texture
+     // (settings.ui_upscale).
+     TextureEntry *acquire_texture(const GuestMemory &memory, const TextureState &state, bool interface_draw = false) {
++        if (state.width == 0u || state.height == 0u) return nullptr;
++        const bool indexed = is_indexed(state.format);
+         TextureKey key{};
+         key.address = GuestMemory::canonical(state.address);
+         key.size = static_cast<std::uint32_t>(state.width) << 16u | state.height;
+         key.buffer_width = state.buffer_width;
+         key.format = static_cast<std::uint32_t>(state.format) | (state.swizzled ? 0x100u : 0u);
+-        if (is_indexed(state.format)) {
++        const std::uint32_t base_mix = (key.address >> 4u) ^ (key.address >> 13u) ^ key.size ^ (key.size >> 9u);
++
++        TextureEntry *known = nullptr;
++        std::array<std::uint32_t, 4> fp{};
++        std::uint32_t front_mix = base_mix;
++
++        if (!indexed) {
++            TextureFront &front = texture_front[front_mix & (kTextureFrontSlots - 1u)];
++            if (front.entry != nullptr && same_words(&front.key, &key, sizeof(key) / 4u)) {
++                known = front.entry;
++            }
++        } else {
+             key.clut_address = GuestMemory::canonical(state.clut_address);
+             key.clut_format = state.clut_format;
+             key.clut_shift_mask = state.clut_shift << 16u | (state.clut_mask & 0xFFFFu);
+             key.clut_offset = state.clut_offset;
+-            key.clut_hash = clut_hash(memory, state);
+-        }
+-        const std::uint32_t bytes = texel_bytes(state);
+-        const std::uint8_t *data = memory.raw_pointer(state.address, bytes);
+-        if (data == nullptr && bytes != 0u && memory.contains(state.address, bytes)) {
+-            // Legal in guest space but not one run of host memory: a 512-row texture in a 480-wide buffer at the
+-            // end of VRAM (the movie picture of Infected) wraps to the start of VRAM. Gathered page by page.
+-            wrap_scratch.resize(bytes);
+-            memory.copy_out(state.address, std::span<std::uint8_t>(wrap_scratch.data(), bytes));
+-            data = wrap_scratch.data();
++            std::uint32_t first = 0u, last = 0u;
++            clut_range(state, first, last);
++            const std::uint64_t memo_key = (static_cast<std::uint64_t>(state.clut_address) << 32u) |
++                                           (static_cast<std::uint64_t>(first) << 16u) | last;
++            const std::uint32_t memo_mix = state.clut_address ^ (state.clut_address >> 6u) ^ (state.clut_address >> 12u) ^
++                                           (first >> 5u) ^ (last >> 3u);
++            ClutMemo &memo_slot = clut_memo[memo_mix & (kClutMemoSlots - 1u)];
++            if (memo_slot.serial == list_serial && memo_slot.key == memo_key) {
++                key.clut_hash = memo_slot.hash;
++                fp = memo_slot.fp;
++                front_mix = base_mix ^ (key.clut_address >> 4u) ^ key.clut_offset ^ fp[0] ^ fp[2];
++            } else {
++                const std::uint32_t clut_len = last - first;
++                const std::uint8_t *clut_data = memory.raw_pointer(state.clut_address + first, clut_len);
++                fp = clut_fingerprint(clut_data, clut_len);
++                front_mix = base_mix ^ (key.clut_address >> 4u) ^ key.clut_offset ^ fp[0] ^ fp[2];
++                TextureFront &fp_front = texture_front[front_mix & (kTextureFrontSlots - 1u)];
++                constexpr std::size_t kKeyPrefixWords = offsetof(TextureKey, clut_hash) / 4u;
++                static_assert(offsetof(TextureKey, clut_hash) == 32u);
++                if (fp_front.entry != nullptr && same_words(&fp_front.key, &key, kKeyPrefixWords) &&
++                    same_words(fp_front.clut_fp.data(), fp.data(), 4u) &&
++                    !settings.texture_always_validate &&
++                    fp_front.entry->volatile_until < frames && fp_front.entry->uses > kYoungUses &&
++                    (settings.texture_check_interval == 0u ||
++                     frames - fp_front.entry->last_check < settings.texture_check_interval)) {
++                    known = fp_front.entry;
++                    key.clut_hash = fp_front.key.clut_hash;
++                    memo_slot = ClutMemo{memo_key, key.clut_hash, fp, list_serial};
++                } else {
++                    std::uint64_t hash = 0u;
++                    if (clut_data != nullptr) {
++                        hash = XXH3_64bits(clut_data, clut_len);
++                        st().clut_hash_bytes += clut_len;
++                        st().hash_bytes += clut_len;
++                        ++st().hash_calls;
++                    }
++                    memo_slot = ClutMemo{memo_key, hash, fp, list_serial};
++                    key.clut_hash = hash;
++                }
++            }
+         }
+-        if (data == nullptr || state.width == 0u || state.height == 0u) return nullptr;
+ 
+-        const std::uint32_t front_mix = (key.address >> 4u) ^ (key.address >> 13u) ^ key.size ^ (key.size >> 9u) ^
+-                                        (key.clut_address >> 4u) ^ static_cast<std::uint32_t>(key.clut_hash);
+         TextureFront &front = texture_front[front_mix & (kTextureFrontSlots - 1u)];
+-        TextureEntry *known = front.entry != nullptr && same_words(&front.key, &key, sizeof(key) / 4u) ? front.entry : nullptr;
++        if (known == nullptr && front.entry != nullptr && same_words(&front.key, &key, sizeof(key) / 4u)) {
++            known = front.entry;
++        }
+         if (known == nullptr) {
+             const auto found = textures.find(key);
+             if (found != textures.end()) {
+                 known = found->second.get();
+-                front = TextureFront{key, known};
++                front = TextureFront{key, known, fp};
+             }
+         }
+         if (known == nullptr) {
++            const std::uint32_t bytes = texel_bytes(state);
++            const std::uint8_t *data = load_texel_data(memory, state.address, bytes);
++            if (data == nullptr) return nullptr;
+             auto entry = std::make_unique<TextureEntry>();
+             entry->state = state;
+             entry->width = state.width;
+@@ -1581,7 +1786,7 @@ struct GlRenderer::Impl {
+             texture_bytes += entry->gpu_bytes;
+             TextureEntry *raw = entry.get();
+             textures.emplace(key, std::move(entry));
+-            front = TextureFront{key, raw};
++            front = TextureFront{key, raw, fp};
+             return raw;
+         }
+         TextureEntry &entry = *known;
+@@ -1615,6 +1820,9 @@ struct GlRenderer::Impl {
+         }
+         entry.list_serial = list_serial;
+         if (full || sample) {
++            const std::uint32_t bytes = entry.guest_bytes;
++            const std::uint8_t *data = load_texel_data(memory, state.address, bytes);
++            if (data == nullptr) return nullptr;
+             ++st().texture_checks;
+             bool changed = false;
+             if (full) {
+@@ -1946,36 +2154,67 @@ struct GlRenderer::Impl {
+         return (flags & glsl::kLight) != 0u ? kLitStride : kUnlitStride;
+     }
+ 
+-    // Appends vertices to the batch in flight, in its layout.
+-    void add_vertices(const Vertex *source, std::size_t n) {
++    // Appends vertices to the batch in flight, in its layout. When `override_color` is true, `mat_color` is written
++    // in place of each vertex's colour in the same pass, avoiding a second scan over `batch_vertices`.
++    void add_vertices(const Vertex *source, std::size_t n, bool override_color = false, std::uint32_t mat_color = 0xFFFFFFFFu) {
+         if (n == 0u) return;
+         if (batch_stride == sizeof(Vertex)) {
+-            batch_vertices.append(reinterpret_cast<const std::uint8_t *>(source), n * sizeof(Vertex));
++            if (!override_color) {
++                batch_vertices.append(reinterpret_cast<const std::uint8_t *>(source), n * sizeof(Vertex));
++            } else {
++                auto *out = reinterpret_cast<Vertex *>(batch_vertices.extend(n * sizeof(Vertex)));
++                for (std::size_t i = 0; i < n; ++i) {
++                    std::memcpy(static_cast<void *>(&out[i]), &source[i], offsetof(Vertex, color));
++                    out[i].color = mat_color;
++                }
++            }
+         } else {
+             // Every address here is a multiple of four (a batch starts 16-byte aligned, the strides are multiples of four, a
+-            // Vertex is four-aligned), which the copies are told so that the compiler moves whole words with ldm/stm: a
+-            // byte-aligned 12-byte copy was 23 instructions a vertex on the Vita's CPU, the 40-byte memcpy it replaces 19.
++            // Vertex is four-aligned), which the copies are told so that the compiler moves whole words with ldm/stm straight
++            // through Cortex-A9's write-combining buffer (verified -8.4 ms/frame faster than L1 staging on Vita).
+             std::uint8_t *out = batch_vertices.extend(n * batch_stride);
+             const auto *in = reinterpret_cast<const std::uint8_t *>(source);
+             if (batch_stride == kLitStride) {
+-                for (std::size_t i = 0; i < n; ++i, in += sizeof(Vertex), out += kLitStride) {
+-                    std::uint8_t *to = static_cast<std::uint8_t *>(std::assume_aligned<4>(static_cast<void *>(out)));
+-                    std::memcpy(to, std::assume_aligned<4>(in + offsetof(Vertex, position)), 3u * sizeof(float));
+-                    std::memcpy(to + kLitNormalOffset, std::assume_aligned<4>(in + offsetof(Vertex, normal)),
+-                                sizeof(Vertex) - offsetof(Vertex, normal));
++                if (!override_color) {
++                    for (std::size_t i = 0; i < n; ++i, in += sizeof(Vertex), out += kLitStride) {
++                        std::uint8_t *to = static_cast<std::uint8_t *>(std::assume_aligned<4>(static_cast<void *>(out)));
++                        std::memcpy(to, std::assume_aligned<4>(in + offsetof(Vertex, position)), 3u * sizeof(float));
++                        std::memcpy(to + kLitNormalOffset, std::assume_aligned<4>(in + offsetof(Vertex, normal)),
++                                    sizeof(Vertex) - offsetof(Vertex, normal));
++                    }
++                } else {
++                    for (std::size_t i = 0; i < n; ++i, in += sizeof(Vertex), out += kLitStride) {
++                        std::uint8_t *to = static_cast<std::uint8_t *>(std::assume_aligned<4>(static_cast<void *>(out)));
++                        std::memcpy(to, std::assume_aligned<4>(in + offsetof(Vertex, position)), 3u * sizeof(float));
++                        std::memcpy(to + kLitNormalOffset, std::assume_aligned<4>(in + offsetof(Vertex, normal)),
++                                    sizeof(Vertex) - offsetof(Vertex, normal) - sizeof(std::uint32_t));
++                        std::memcpy(to + kLitStride - sizeof(std::uint32_t), &mat_color, sizeof(mat_color));
++                    }
+                 }
+             } else {
+-                for (std::size_t i = 0; i < n; ++i, in += sizeof(Vertex), out += kUnlitStride) {
+-                    std::uint8_t *to = static_cast<std::uint8_t *>(std::assume_aligned<4>(static_cast<void *>(out)));
+-                    std::memcpy(to, std::assume_aligned<4>(in + offsetof(Vertex, position)), 3u * sizeof(float));
+-                    std::memcpy(to + kUnlitTexcoordOffset, std::assume_aligned<4>(in + offsetof(Vertex, texcoord)),
+-                                sizeof(Vertex) - offsetof(Vertex, texcoord));
++                if (!override_color) {
++                    for (std::size_t i = 0; i < n; ++i, in += sizeof(Vertex), out += kUnlitStride) {
++                        std::uint8_t *to = static_cast<std::uint8_t *>(std::assume_aligned<4>(static_cast<void *>(out)));
++                        std::memcpy(to, std::assume_aligned<4>(in + offsetof(Vertex, position)), 3u * sizeof(float));
++                        std::memcpy(to + kUnlitTexcoordOffset, std::assume_aligned<4>(in + offsetof(Vertex, texcoord)),
++                                    sizeof(Vertex) - offsetof(Vertex, texcoord));
++                    }
++                } else {
++                    for (std::size_t i = 0; i < n; ++i, in += sizeof(Vertex), out += kUnlitStride) {
++                        std::uint8_t *to = static_cast<std::uint8_t *>(std::assume_aligned<4>(static_cast<void *>(out)));
++                        std::memcpy(to, std::assume_aligned<4>(in + offsetof(Vertex, position)), 3u * sizeof(float));
++                        std::memcpy(to + kUnlitTexcoordOffset, std::assume_aligned<4>(in + offsetof(Vertex, texcoord)),
++                                    sizeof(Vertex) - offsetof(Vertex, texcoord) - sizeof(std::uint32_t));
++                        std::memcpy(to + kUnlitStride - sizeof(std::uint32_t), &mat_color, sizeof(mat_color));
++                    }
+                 }
+             }
+         }
+         batch_vertex_count += n;
+     }
+-    void add_vertex(const Vertex &vertex) { add_vertices(&vertex, 1u); }
++    void add_vertex(const Vertex &vertex, bool override_color = false, std::uint32_t mat_color = 0xFFFFFFFFu) {
++        add_vertices(&vertex, 1u, override_color, mat_color);
++    }
+ 
+     void apply_depth(const DrawState &state) {
+         if (cache.depth_test != static_cast<int>(state.depth_test)) {
+@@ -2240,10 +2479,17 @@ struct GlRenderer::Impl {
+             client_arrays();
+             attributes(base);
+         }
+-        if (!settings.null_draw)
++        if (!settings.null_draw) {
++            if (scratch_needs_dirty_mark_) {
++                if (batch_vertices.in_scratch() && batch_vertex_count != 0u)
++                    glp::scratch_mark_dirty(batch_vertices.data(), batch_vertex_count * batch_stride);
++                if (batch_indices.in_scratch() && !batch_indices.empty())
++                    glp::scratch_mark_dirty(batch_indices.data(), batch_indices.size() * sizeof(std::uint16_t));
++            }
+             timed_draw([&] {
+                 glDrawElements(state.mode, static_cast<GLsizei>(batch_indices.size()), GL_UNSIGNED_SHORT, indices);
+             });
++        }
+         ++st().gl_draws;
+         st().bytes_uploaded += batch_vertices.size() + batch_indices.size() * sizeof(std::uint16_t);
+         st().vertices_uploaded += batch_vertex_count;
+@@ -2366,12 +2612,8 @@ struct GlRenderer::Impl {
+         vertex.position[3] = v_max;
+     }
+ 
+-    // (A through draw's batch is always in the full layout.)
+-    Vertex *batch_records() { return reinterpret_cast<Vertex *>(batch_vertices.data()); }
+-
+-    void clamp_through_quad(std::size_t first_vertex, const std::uint16_t *six, float texture_width,
+-                            float texture_height) {
+-        Vertex *base = batch_records() + first_vertex;
++    // (Through-mode quads are staged in L1-cached `through_stage_` so we never read back from write-combined batch memory.)
++    static void clamp_through_quad(Vertex *base, const std::uint16_t *six, float texture_width, float texture_height) {
+         float x0 = base[six[0]].position[0], x1 = x0, y0 = base[six[0]].position[1], y1 = y0;
+         for (int i = 0; i < 6; ++i) {
+             const Vertex &vertex = base[six[i]];
+@@ -2407,6 +2649,20 @@ struct GlRenderer::Impl {
+             set_rect(base[six[i]], u_min + inset_u, v_min + inset_v, u_max - inset_u, v_max - inset_v);
+     }
+ 
++    void stage_through_vertices(const Vertex *source, std::size_t n, bool use_material_color, std::uint32_t mat_color,
++                                const float *picture_rect) {
++        through_stage_.resize(n);
++        std::memcpy(through_stage_.data(), source, n * sizeof(Vertex));
++        const float r0 = picture_rect != nullptr ? picture_rect[0] : -kNoClamp;
++        const float r1 = picture_rect != nullptr ? picture_rect[1] : -kNoClamp;
++        const float r2 = picture_rect != nullptr ? picture_rect[2] : kNoClamp;
++        const float r3 = picture_rect != nullptr ? picture_rect[3] : kNoClamp;
++        for (std::size_t i = 0u; i < n; ++i) {
++            if (use_material_color) through_stage_[i].color = mat_color;
++            set_rect(through_stage_[i], r0, r1, r2, r3);
++        }
++    }
++
+     // Adds a draw's vertices and indices to the batch. Returns false if there
+     // is nothing to draw.
+     bool append(const DrawCall &call, bool use_material_color, bool rect_clamp, const float *picture_rect = nullptr) {
+@@ -2414,11 +2670,11 @@ struct GlRenderer::Impl {
+         const std::size_t vertex_total = call.vertices.size();
+         const std::size_t count = call.indices.empty() ? vertex_total : call.indices.size();
+         const bool through = call.through;
++        const bool stage_through = through && (picture_rect != nullptr || rect_clamp);
+         index_scratch.clear();
+         // The batch's layout comes from its program (batch_state is this draw's: every draw of a batch has the same flags).
+         batch_stride = vertex_stride_for(batch_state.program_flags);
+         const std::size_t first_vertex = batch_vertex_count;
+-        const std::size_t first_index = batch_indices.size();
+         std::size_t added = 0u;
+         switch (call.primitive) {
+         case PrimitiveType::Triangles:
+@@ -2445,7 +2701,13 @@ struct GlRenderer::Impl {
+                         batch_open = true;
+                         return append(call, use_material_color, rect_clamp, picture_rect);
+                     }
+-                    add_vertices(call.vertices.data(), call.vertices.size());
++                    if (stage_through) {
++                        stage_through_vertices(call.vertices.data(), call.vertices.size(), use_material_color,
++                                               call.material_color, picture_rect);
++                        add_vertices(through_stage_.data(), through_stage_.size());
++                    } else {
++                        add_vertices(call.vertices.data(), call.vertices.size(), use_material_color, call.material_color);
++                    }
+                     std::uint16_t *out = batch_indices.extend(index_total);
+                     const auto base = static_cast<std::uint32_t>(first_vertex);
+                     const auto last = static_cast<std::uint32_t>(vertex_total - 1u);
+@@ -2455,15 +2717,33 @@ struct GlRenderer::Impl {
+                         return static_cast<std::uint16_t>(base + std::min(mapped, last));
+                     };
+                     if (call.primitive == PrimitiveType::Triangles) {
+-                        // The common case, in 16-bit lanes so that the compiler vectorises it (base + last fits:
+-                        // first_vertex + added <= 65535 was checked above).
++                        // The common case, in 16-bit lanes (base + last fits: first_vertex + added <= 65535 was checked above).
+                         const auto base16 = static_cast<std::uint16_t>(base);
+                         const auto last16 = static_cast<std::uint16_t>(last);
+                         if (in != nullptr) {
+-                            for (std::size_t i = 0; i < index_total; ++i)
++                            std::size_t i = 0u;
++#if defined(__ARM_NEON) && defined(__arm__)
++                            const uint16x8_t vbase = vdupq_n_u16(base16);
++                            const uint16x8_t vlast = vdupq_n_u16(last16);
++                            for (; i + 8u <= index_total; i += 8u) {
++                                const uint16x8_t v = vld1q_u16(in + i);
++                                vst1q_u16(out + i, vaddq_u16(vminq_u16(v, vlast), vbase));
++                            }
++#endif
++                            for (; i < index_total; ++i)
+                                 out[i] = static_cast<std::uint16_t>(base16 + std::min(in[i], last16));
+                         } else {
+-                            for (std::size_t i = 0; i < index_total; ++i)  // i < count == vertex_total: never past last
++                            std::size_t i = 0u;
++#if defined(__ARM_NEON) && defined(__arm__)
++                            static constexpr std::uint16_t kRamp[8] = {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u};
++                            uint16x8_t vcur = vaddq_u16(vdupq_n_u16(base16), vld1q_u16(kRamp));
++                            const uint16x8_t vstep = vdupq_n_u16(8u);
++                            for (; i + 8u <= index_total; i += 8u) {
++                                vst1q_u16(out + i, vcur);
++                                vcur = vaddq_u16(vcur, vstep);
++                            }
++#endif
++                            for (; i < index_total; ++i)  // i < count == vertex_total: never past last
+                                 out[i] = static_cast<std::uint16_t>(base16 + static_cast<std::uint16_t>(i));
+                         }
+                     } else if (call.primitive == PrimitiveType::TriangleStrip) {
+@@ -2526,9 +2806,30 @@ struct GlRenderer::Impl {
+                 batch_open = true;
+                 return append(call, use_material_color, rect_clamp, picture_rect);
+             }
+-            add_vertices(source.data(), source.size());
++            if (stage_through) {
++                stage_through_vertices(source.data(), source.size(), use_material_color, call.material_color, picture_rect);
++                if (picture_rect == nullptr && rect_clamp &&
++                    (call.primitive == PrimitiveType::TriangleStrip || call.primitive == PrimitiveType::TriangleFan) &&
++                    count == 4u && index_scratch.size() == 6u) {
++                    clamp_through_quad(through_stage_.data(), index_scratch.data(),
++                                       static_cast<float>(call.texture.width), static_cast<float>(call.texture.height));
++                }
++                add_vertices(through_stage_.data(), through_stage_.size());
++            } else {
++                add_vertices(source.data(), source.size(), use_material_color, call.material_color);
++            }
+             const auto base = static_cast<std::uint16_t>(first_vertex);
+-            for (const std::uint16_t index : index_scratch) batch_indices.push_back(static_cast<std::uint16_t>(base + index));
++            const std::size_t scratch_n = index_scratch.size();
++            std::uint16_t *out = batch_indices.extend(scratch_n);
++            const std::uint16_t *in = index_scratch.data();
++            std::size_t i = 0u;
++#if defined(__ARM_NEON) && defined(__arm__)
++            const uint16x8_t vbase = vdupq_n_u16(base);
++            for (; i + 8u <= scratch_n; i += 8u) {
++                vst1q_u16(out + i, vaddq_u16(vld1q_u16(in + i), vbase));
++            }
++#endif
++            for (; i < scratch_n; ++i) out[i] = static_cast<std::uint16_t>(base + in[i]);
+             break;
+         }
+         case PrimitiveType::Sprites: {
+@@ -2545,26 +2846,67 @@ struct GlRenderer::Impl {
+                 const std::size_t mapped = call.indices.empty() ? index : call.indices[index];
+                 return call.vertices[std::min(mapped, vertex_total - 1u)];
+             };
+-            for (std::size_t i = 0; i + 1u < count; i += 2u) {
+-                Vertex a = at(i);
+-                const Vertex &b = at(i + 1u);
+-                // The GE flat-shades sprites from the second vertex: its depth and colour cover the rectangle.
+-                a.position[2] = b.position[2];
+-                a.color = b.color;
+-                a.normal = b.normal;
+-                Vertex top_right = b;
+-                top_right.position[1] = a.position[1];
+-                top_right.texcoord[1] = a.texcoord[1];
+-                Vertex bottom_left = a;
+-                bottom_left.position[1] = b.position[1];
+-                bottom_left.texcoord[1] = b.texcoord[1];
+-                const auto base = static_cast<std::uint16_t>(batch_vertex_count);
+-                add_vertex(a);
+-                add_vertex(top_right);
+-                add_vertex(b);
+-                add_vertex(bottom_left);
+-                const std::uint16_t quad[6] = {0, 1, 2, 0, 2, 3};
+-                for (const std::uint16_t index : quad) batch_indices.push_back(static_cast<std::uint16_t>(base + index));
++            static constexpr std::uint16_t kSpriteQuad[6] = {0u, 1u, 2u, 0u, 2u, 3u};
++            if (stage_through) {
++                through_stage_.resize(added);
++                const float r0 = picture_rect != nullptr ? picture_rect[0] : -kNoClamp;
++                const float r1 = picture_rect != nullptr ? picture_rect[1] : -kNoClamp;
++                const float r2 = picture_rect != nullptr ? picture_rect[2] : kNoClamp;
++                const float r3 = picture_rect != nullptr ? picture_rect[3] : kNoClamp;
++                const float tex_w = static_cast<float>(call.texture.width);
++                const float tex_h = static_cast<float>(call.texture.height);
++                for (std::size_t sprite = 0u; sprite < sprites; ++sprite) {
++                    Vertex a = at(sprite * 2u);
++                    const Vertex &b = at(sprite * 2u + 1u);
++                    // The GE flat-shades sprites from the second vertex: its depth and colour cover the rectangle.
++                    a.position[2] = b.position[2];
++                    a.color = b.color;
++                    a.normal = b.normal;
++                    Vertex top_right = b;
++                    top_right.position[1] = a.position[1];
++                    top_right.texcoord[1] = a.texcoord[1];
++                    Vertex bottom_left = a;
++                    bottom_left.position[1] = b.position[1];
++                    bottom_left.texcoord[1] = b.texcoord[1];
++                    Vertex *dst = through_stage_.data() + sprite * 4u;
++                    dst[0] = a;
++                    dst[1] = top_right;
++                    dst[2] = b;
++                    dst[3] = bottom_left;
++                    for (int k = 0; k < 4; ++k) {
++                        if (use_material_color) dst[k].color = call.material_color;
++                        set_rect(dst[k], r0, r1, r2, r3);
++                    }
++                    if (picture_rect == nullptr && rect_clamp) {
++                        clamp_through_quad(dst, kSpriteQuad, tex_w, tex_h);
++                    }
++                }
++                add_vertices(through_stage_.data(), added);
++                std::uint16_t *out = batch_indices.extend(sprites * 6u);
++                for (std::size_t sprite = 0u; sprite < sprites; ++sprite, out += 6) {
++                    const auto base = static_cast<std::uint16_t>(first_vertex + sprite * 4u);
++                    for (int k = 0; k < 6; ++k) out[k] = static_cast<std::uint16_t>(base + kSpriteQuad[k]);
++                }
++            } else {
++                std::uint16_t *out = batch_indices.extend(sprites * 6u);
++                for (std::size_t sprite = 0u; sprite < sprites; ++sprite, out += 6) {
++                    Vertex a = at(sprite * 2u);
++                    const Vertex &b = at(sprite * 2u + 1u);
++                    // The GE flat-shades sprites from the second vertex: its depth and colour cover the rectangle.
++                    a.position[2] = b.position[2];
++                    a.color = b.color;
++                    a.normal = b.normal;
++                    Vertex top_right = b;
++                    top_right.position[1] = a.position[1];
++                    top_right.texcoord[1] = a.texcoord[1];
++                    Vertex bottom_left = a;
++                    bottom_left.position[1] = b.position[1];
++                    bottom_left.texcoord[1] = b.texcoord[1];
++                    const Vertex quad_verts[4] = {a, top_right, b, bottom_left};
++                    const auto base = static_cast<std::uint16_t>(batch_vertex_count);
++                    add_vertices(quad_verts, 4u, use_material_color, call.material_color);
++                    for (int k = 0; k < 6; ++k) out[k] = static_cast<std::uint16_t>(base + kSpriteQuad[k]);
++                }
+             }
+             break;
+         }
+@@ -2577,64 +2919,37 @@ struct GlRenderer::Impl {
+                 batch_open = true;
+                 return append(call, use_material_color, rect_clamp, picture_rect);
+             }
+-            add_vertices(call.vertices.data(), call.vertices.size());
++            if (stage_through) {
++                stage_through_vertices(call.vertices.data(), call.vertices.size(), use_material_color,
++                                       call.material_color, picture_rect);
++                add_vertices(through_stage_.data(), through_stage_.size());
++            } else {
++                add_vertices(call.vertices.data(), call.vertices.size(), use_material_color, call.material_color);
++            }
+             const auto base = static_cast<std::uint16_t>(first_vertex);
+             const auto at = [&](std::size_t index) {
+                 const std::size_t mapped = call.indices.empty() ? index : call.indices[index];
+                 return static_cast<std::uint16_t>(base + std::min(mapped, vertex_total - 1u));
+             };
+             if (call.primitive == PrimitiveType::Lines) {
+-                for (std::size_t i = 0; i + 1u < count; i += 2u) {
+-                    batch_indices.push_back(at(i));
+-                    batch_indices.push_back(at(i + 1u));
++                const std::size_t pairs = count / 2u;
++                std::uint16_t *out = batch_indices.extend(pairs * 2u);
++                for (std::size_t i = 0u; i < pairs; ++i, out += 2) {
++                    out[0] = at(i * 2u);
++                    out[1] = at(i * 2u + 1u);
+                 }
+             } else {
+-                for (std::size_t i = 0; i + 1u < count; ++i) {
+-                    batch_indices.push_back(at(i));
+-                    batch_indices.push_back(at(i + 1u));
++                const std::size_t segs = count - 1u;
++                std::uint16_t *out = batch_indices.extend(segs * 2u);
++                for (std::size_t i = 0u; i < segs; ++i, out += 2) {
++                    out[0] = at(i);
++                    out[1] = at(i + 1u);
+                 }
+             }
+             break;
+         }
+         default: return false;
+         }
+-
+-        if (use_material_color) {
+-            if (batch_stride == sizeof(Vertex)) {
+-                Vertex *fresh = batch_records() + first_vertex;
+-                for (std::size_t i = 0; i < added; ++i) fresh[i].color = call.material_color;
+-            } else {
+-                const std::uint32_t color = call.material_color;
+-                // The colour is the last four bytes of a compact vertex.
+-                std::uint8_t *at = batch_vertices.data() + first_vertex * batch_stride + (batch_stride - sizeof(std::uint32_t));
+-                for (std::size_t i = 0; i < added; ++i, at += batch_stride) std::memcpy(at, &color, sizeof(color));
+-            }
+-        }
+-        if (through) {
+-            Vertex *fresh = batch_records() + first_vertex;   // (the full layout: vertex_stride_for() keeps a through draw's)
+-            for (std::size_t i = 0; i < added; ++i) set_rect(fresh[i], -kNoClamp, -kNoClamp, kNoClamp, kNoClamp);
+-            if (rect_clamp) {
+-                const float width = static_cast<float>(call.texture.width);
+-                const float height = static_cast<float>(call.texture.height);
+-                if (call.primitive == PrimitiveType::Sprites) {
+-                    for (std::size_t sprite = 0; sprite < count / 2u; ++sprite) {
+-                        std::uint16_t local[6];
+-                        for (int i = 0; i < 6; ++i)
+-                            local[i] = static_cast<std::uint16_t>(batch_indices[first_index + sprite * 6u + i] - first_vertex);
+-                        clamp_through_quad(first_vertex, local, width, height);
+-                    }
+-                } else if ((call.primitive == PrimitiveType::TriangleStrip ||
+-                            call.primitive == PrimitiveType::TriangleFan) &&
+-                           count == 4u && index_scratch.size() == 6u) {
+-                    clamp_through_quad(first_vertex, index_scratch.data(), width, height);
+-                }
+-            }
+-            // A picture enlarged bicubically reads the texels around its edge: every vertex carries the rectangle
+-            // of the picture's own texel centres, which the shader clamps each tap to.
+-            if (picture_rect != nullptr)
+-                for (std::size_t i = 0; i < added; ++i)
+-                    set_rect(fresh[i], picture_rect[0], picture_rect[1], picture_rect[2], picture_rect[3]);
+-        }
+         return true;
+     }
+ 
+@@ -3006,6 +3321,7 @@ struct GlRenderer::Impl {
+             resolve_picture(from);
+             ++st().target_samples;
+             out.from_target = true;
++            out.from_offscreen_target = (from.stride < 512u);
+             out.opaque = texture.format == TextureFormat::Rgba5650;
+             if (&from == &drawn && call.through && !fxaa_done && drawn.stride >= 512u && scene_draws >= kFxaaMinDraws &&
+                 !direct_display_active && can_direct_display(drawn)) {
+@@ -3014,6 +3330,10 @@ struct GlRenderer::Impl {
+                 composite_seen = true;
+                 begin_direct_display(drawn, opt.fxaa);
+             }
++            if (&from == &drawn && direct_display_active && drawn.address == direct_display_target && direct_fbo0_frame) {
++                // Direct FBO 0 rendered straight to Display FBO 0 from Draw #1, so drawn.color holds no scene to sample.
++                return false;
++            }
+             if (&from == &drawn && !(direct_display_active && drawn.address == direct_display_target)) {
+                 // The draw reads the picture it is drawing into: read a copy of it as it stands.
+                 flush();
+@@ -3364,6 +3684,87 @@ struct GlRenderer::Impl {
+             ++st().skipped_draws;
+             return;
+         }
++        if (settings.glow_mode != 0u) {
++            const std::uint32_t dst_addr = GuestMemory::canonical(call.target.color_address);
++            const std::uint32_t main_fb =
++                direct_display_target != 0u ? direct_display_target : last_3d_target_address_;
++            const auto tex_samples_main_fb = [&](const TextureState &t) noexcept -> bool {
++                if (main_fb == 0u || t.swizzled || static_cast<std::uint32_t>(t.format) > 3u) return false;
++                const std::uint32_t ta = GuestMemory::canonical(t.address);
++                return ta >= main_fb && ta < main_fb + 512u * kPspHeight * 4u;
++            };
++            const bool tex_can_be_rt = call.texture.enabled && settings.target_textures && !call.texture.swizzled &&
++                                       static_cast<std::uint32_t>(call.texture.format) <= 3u;
++            const SkippedGlowTarget *skipped_src =
++                tex_can_be_rt ? find_skipped_glow_target(call.texture.address) : nullptr;
++            const bool samples_main = tex_can_be_rt && tex_samples_main_fb(call.texture);
++            const TargetSource src =
++                (tex_can_be_rt && skipped_src == nullptr && !samples_main)
++                    ? find_target_texture(memory, call.texture)
++                    : TargetSource{};
++            const bool samples_rt = skipped_src != nullptr || samples_main || src.target != nullptr;
++
++            if (!call.through && !call.clear_mode && !samples_rt) {
++                if (call.target.color_stride >= 512u &&
++                    (direct_display_target == 0u || dst_addr == direct_display_target)) {
++                    last_3d_target_address_ = dst_addr;
++                }
++                if (known_glow_count_ != 0u && is_known_glow_addr(dst_addr) && dst_addr == main_fb)
++                    clear_known_glow_addr(dst_addr);
++            }
++            if (call.clear_mode) {
++                if (find_skipped_glow_target(call.target.color_address) != nullptr ||
++                    (settings.glow_mode == 2u && main_fb != 0u && dst_addr != main_fb &&
++                     known_glow_count_ != 0u && is_known_glow_addr(dst_addr))) {
++                    ++st().skipped_draws;
++                    return;
++                }
++            } else if (settings.glow_mode == 2u && main_fb != 0u && dst_addr != main_fb &&
++                       known_glow_count_ != 0u && is_known_glow_addr(dst_addr)) {
++                // Skip ALL draws (textured or untextured, 2D or 3D) to already-identified offscreen glow targets (B/C/D).
++                record_skipped_glow_target(call.target.color_address, call.target.color_stride,
++                                           call.target.color_format, false);
++                ++st().skipped_draws;
++                return;
++            } else if (tex_can_be_rt && samples_rt) {
++                if (settings.glow_mode == 1u) {
++                    if (call.target.color_stride < 512u) {
++                        std::uint32_t dst_w = 0u, dst_h = 0u;
++                        size_for(call.target.color_stride, dst_w, dst_h);
++                        if (dst_w <= 240u && dst_h <= 136u) {
++                            record_skipped_glow_target(call.target.color_address, call.target.color_stride,
++                                                       call.target.color_format, true);
++                            ++st().skipped_draws;
++                            return;
++                        }
++                    }
++                    // Also skip Target B's (stride 512, 480x272) 2nd upsample pass when it samples skipped small blur targets C/D.
++                    if ((skipped_src != nullptr && skipped_src->small_blur) ||
++                        (src.target != nullptr && src.target->psp_width <= 240u && src.target->psp_height <= 136u)) {
++                        ++st().skipped_draws;
++                        return;
++                    }
++                } else {  // settings.glow_mode == 2u (off)
++                    const bool is_main_display = (main_fb != 0u && dst_addr == main_fb);
++                    if (!is_main_display &&
++                        (skipped_src != nullptr || samples_main ||
++                         (src.target != nullptr && src.target->address != dst_addr))) {
++                        record_skipped_glow_target(call.target.color_address, call.target.color_stride,
++                                                   call.target.color_format, false);
++                        if (main_fb != 0u && (!has_presented || dst_addr != presented)) {
++                            record_known_glow_addr(dst_addr);
++                        }
++                        ++st().skipped_draws;
++                        return;
++                    }
++                    if (is_main_display && call.through && skipped_src != nullptr) {
++                        ++st().skipped_draws;
++                        return;
++                    }
++                }
++            }
++            if (call.target.color_stride < 512u && !is_known_glow_addr(dst_addr)) clear_skipped_glow_target(call.target.color_address);
++        }
+         if (call.target.color_stride >= 512u) scene_scale_step(call, memory);
+         Target &target = target_for(call.target.color_address, call.target.color_stride, call.target.color_format);
+         if (target.unusable) {
+@@ -3371,7 +3772,13 @@ struct GlRenderer::Impl {
+             return;
+         }
+         resolve_picture(target);
+-        if (target.last_drawn_frame != frames || target.guest_words.empty()) {
++        if (!direct_display_active && target.stride >= 512u && can_direct_fbo0(target)) {
++            direct_display_active = true;
++            direct_display_target = target.address;
++            direct_fbo0_frame = true;
++            fxaa_done = true;
++        }
++        if (target.last_drawn_frame != frames || target.guest_word_count == 0u) {
+             snapshot_guest_words(memory, target);
+         }
+         target.last_drawn_frame = frames;
+@@ -3423,6 +3830,8 @@ struct GlRenderer::Impl {
+         // gfx.antialiasing=fxaa and Direct-to-Display: the 3D picture of the display ends where glow composite or HUD begins.
+         if (!fxaa_done && target.stride >= 512u && (opt.fxaa || opt.aa_auto || can_direct_display(target)))
+             fxaa_scene_step(target, through, textured && binding.from_target);
++        else if (direct_fbo0_frame && target.address == direct_display_target && !through && !composite_seen)
++            ++scene_draws;
+         const bool pixel_lit = lit && opt.pixel_light;
+         if (pixel_lit) ++st().pixel_lit_draws;
+ 
+@@ -3475,6 +3884,19 @@ struct GlRenderer::Impl {
+         state.blend_constant = blend.constant ? 1u : 0u;
+         std::memcpy(state.blend_color, blend.color, sizeof(blend.color));
+         std::memcpy(state.shader_blend, blend.shader, sizeof(blend.shader));
++        // SGX543 TBDR HSR: elide `discard` on depth-write-off additive/alpha-blended particles where alpha == 0 writes
++        // 0 color/alpha delta (0 * src + 1 * dst == dst), no depth, and no stencil.
++        if (alpha_test && settings.alpha_elide && !call.stencil.enabled &&
++            (!state.depth_test || !state.depth_write) &&
++            blend.enable && blend.equation == GL_FUNC_ADD && blend.shader[0] < 0.5f &&
++            blend.source == GL_SRC_ALPHA &&
++            (blend.destination == GL_ONE || blend.destination == GL_ONE_MINUS_SRC_ALPHA) &&
++            (call.alpha_test.mask & 0xFFu) == 0xFFu && call.alpha_test.reference == 0u &&
++            (call.alpha_test.function == 6u || call.alpha_test.function == 3u)) {
++            alpha_test = false;
++            ++st().alpha_elided;
++            perf::count_alpha_test_dropped();
++        }
+         // Texture.
+         if (textured) {
+             state.texture = binding.id;
+@@ -3498,6 +3920,7 @@ struct GlRenderer::Impl {
+                 }
+             }
+             if (binding.hd_movie) linear_min = linear_mag = true;  // a picture with its own detail is always sampled smoothly
++            if (settings.glow_mode == 1u && binding.from_offscreen_target && call.through) linear_min = linear_mag = true;
+             const GLenum mip_min = settings.trilinear ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR_MIPMAP_NEAREST;
+             state.min_filter = with_mips ? mip_min : (linear_min ? GL_LINEAR : GL_NEAREST);
+             state.mag_filter = linear_mag ? GL_LINEAR : GL_NEAREST;
+@@ -3820,6 +4243,11 @@ struct GlRenderer::Impl {
+         if (pic_it != cpu_pictures.end() && !pic_it->second.blitted && pic_it->second.tex[pic_it->second.slot] != 0u) {
+             if (target == nullptr) target = &target_for(display_address, 512u, 3u);
+             if (!target->unusable) {
++                if (direct_display_active && target->address == direct_display_target) {
++                    direct_display_active = false;
++                    direct_display_target = 0u;
++                    direct_fbo0_frame = false;
++                }
+                 if (pending_picture != nullptr && pending_picture != target) resolve_picture(*pending_picture);
+                 pending_picture = nullptr;
+                 const GLuint saved_upload = upload_texture;
+@@ -3828,7 +4256,7 @@ struct GlRenderer::Impl {
+                 movie_blit(*target, pic_it->second.width, pic_it->second.height);
+                 upload_texture = saved_upload;
+                 ++target->draw_serial;
+-                target->guest_words.clear();
++                target->guest_word_count = 0u;
+                 target->last_drawn_frame = frames;
+                 pic_it->second.blitted = true;
+             }
+@@ -3851,6 +4279,7 @@ struct GlRenderer::Impl {
+         show(*target);
+         direct_display_active = false;
+         direct_display_target = 0u;
++        direct_fbo0_frame = false;
+         if (settings.test_slow_ms != 0u && frames >= settings.test_slow_from && frames < static_cast<std::uint64_t>(settings.test_slow_from) + settings.test_slow_frames)
+             std::this_thread::sleep_for(std::chrono::milliseconds(settings.test_slow_ms));
+         if (settings.use_port_options) note_auto_aa(present_start, Clock::now(), scene_frame);
+@@ -3865,6 +4294,8 @@ struct GlRenderer::Impl {
+         scene_draws = 0u;
+         composite_seen = false;
+         fxaa_done = false;
++        skipped_glow_count_ = 0u;
++        last_3d_target_address_ = 0u;
+         // The options change between frames: the next frame sees what the overlay has set by now.
+         refresh_options(false);
+         scene_scale_frame_start();
+@@ -3992,11 +4423,18 @@ bool apply_gl_setting(GlSettings &settings, const std::string &name, const std::
+     else if (name == "draw_first") settings.draw_first = u32;
+     else if (name == "draw_last") settings.draw_last = u32;
+     else if (name == "direct_display") settings.direct_display = flag;
++    else if (name == "direct_fbo0") settings.direct_fbo0 = flag;
+     else if (name == "auto_prefer_msaa") settings.auto_prefer_msaa = flag;
+     else if (name == "trilinear") settings.trilinear = flag;
+     else if (name == "shader_fp16") settings.shader_fp16 = flag;
+     else if (name == "lod_bias") settings.lod_bias = std::atoi(value.c_str());
+     else if (name == "msaa_override") settings.msaa_override = std::atoi(value.c_str());
++    else if (name == "glow_mode") {
++        if (value == "full" || value == "0") settings.glow_mode = 0u;
++        else if (value == "fast" || value == "1") settings.glow_mode = 1u;
++        else if (value == "off" || value == "2") settings.glow_mode = 2u;
++        else settings.glow_mode = std::min(u32, 2u);
++    }
+     else return false;
+     return true;
+ }
+@@ -4006,8 +4444,8 @@ const std::vector<std::string> &gl_setting_names() {
+         "display_scale", "display_scale_percent", "offscreen_scale", "no_blend_color", "through_depth", "texture_check_interval",
+         "writeback", "texture_budget_mb", "stats_every", "timing", "gpu_timing", "scratch_buffers", "texture_always_validate", "merge", "null_draw", "fill_test", "specialize", "alpha_elide", "alpha_elide_range", "blend_elide", "alpha_census", "target_precreate", "warm_check", "vgl_gc_pause_ms", "scene_depth_trim", "scene_mask_skip", "fxaa_quality", "aa_auto", "scene_scale", "scene_scale_percent", "scene_scale_retry_s", "scene_scale_need_idle_us", "aa_auto_retry_s", "aa_auto_need_idle_us", "aa_auto_budget_ms", "aa_auto_min_frames", "test_slow_ms", "test_slow_from", "test_slow_frames", "skip_invisible", "ui_upscale", "ui_upscale_budget_us", "ui_upscale_max_us", "prewarm", "variant_dir", "compact_vertices", "vgl_skip_redundant", "depth_bits", "target_textures",
+         "use_glclear", "quad_clear", "rect_clamp", "cull", "lighting", "fog", "alpha_test", "blend", "depth_test", "flip_winding",
+-        "trace", "trace_targets", "draw_first", "draw_last", "direct_display", "auto_prefer_msaa", "trilinear", "shader_fp16",
+-        "lod_bias", "msaa_override"};
++        "trace", "trace_targets", "draw_first", "draw_last", "direct_display", "direct_fbo0", "auto_prefer_msaa", "trilinear", "shader_fp16",
++        "lod_bias", "msaa_override", "glow_mode"};
+     return names;
+ }
+ 
+@@ -4021,6 +4459,7 @@ bool GlRenderer::initialize(const RendererConfig &, std::string &error) {
+     const glp::Caps &caps = glp::caps();
+     impl.blend_color_ok = caps.blend_color && !impl.settings.force_no_blend_color;
+     impl.minmax_ok = caps.blend_minmax;
++    impl.scratch_needs_dirty_mark_ = glp::has_cached_stream();
+     impl.description = caps.renderer + " (" + caps.vendor + ", " + caps.version + ")";
+     glp::disable_dither();
+     glp::skip_redundant_state(impl.settings.vgl_skip_redundant);
+@@ -4055,9 +4494,9 @@ bool GlRenderer::initialize(const RendererConfig &, std::string &error) {
+                   << " warm_check=" << g.warm_check << " skip_invisible=" << g.skip_invisible << " compact_vertices=" << g.compact_vertices
+                   << " vgl_skip_redundant=" << g.vgl_skip_redundant << " scratch_buffers=" << g.scratch_buffers
+                   << " merge=" << g.merge_draws << " ui_upscale=" << g.ui_upscale << " prewarm=" << g.prewarm
+-                  << " direct_display=" << g.direct_display << " auto_prefer_msaa=" << g.auto_prefer_msaa
++                  << " direct_display=" << g.direct_display << " direct_fbo0=" << g.direct_fbo0 << " auto_prefer_msaa=" << g.auto_prefer_msaa
+                   << " trilinear=" << g.trilinear << " shader_fp16=" << g.shader_fp16 << " lod_bias=" << g.lod_bias
+-                  << " msaa_override=" << g.msaa_override << " per_fbo_msaa=" << caps.per_fbo_msaa
++                  << " msaa_override=" << g.msaa_override << " glow_mode=" << g.glow_mode << " per_fbo_msaa=" << caps.per_fbo_msaa
+                   << " fxaa_quality=" << (g.fxaa_quality == 0u ? "fast" : "high") << " aa_auto=" << g.aa_auto << " scene_scale=" << g.scene_scale << "/" << g.scene_scale_percent << "%\n";
+     }
+     // MSAA is the Vita's: with per_fbo_msaa (HAVE_ACCURATE_MSAA=1) selective 2x/4x hardware MSAA runs on the 3D scene
+@@ -4090,6 +4529,7 @@ void GlRenderer::shutdown() {
+     Impl &impl = *impl_;
+     if (!impl.ready) return;
+     impl.ready = false;
++    impl.known_glow_count_ = 0u;
+     impl.client_arrays();
+     for (GLuint &v : impl.scratch_vao) {
+         glp::delete_vao(v);
+@@ -4128,7 +4568,8 @@ void GlRenderer::begin_display_list() {
+         }
+     }
+     ++impl.list_serial;
+-    impl.target_verdicts.clear();
++    impl.target_verdict_count_ = 0u;
++    impl.target_verdict_cursor_ = 0u;
+ }
+ 
+ void GlRenderer::submit(const DrawCall &call, const GuestMemory &memory) { impl_->submit(call, memory); }
+@@ -4151,7 +4592,7 @@ void GlRenderer::prepare_draw(DrawCall &call) const {
+     const std::size_t vertex_total = call.vertices.size();
+     const std::size_t count = call.indices.empty() ? vertex_total : call.indices.size();
+     if (vertex_total == 0u || vertex_total > 65535u || count < 3u) return;
+-    std::vector<std::uint16_t> &list = impl_->prepare_indices;
++    std::vector<std::uint16_t> &list = impl_->prepare_line.indices;
+     // GeState::draw_primitive() guarantees rebased indices < vertex_count and unindexed count == vertex_count.
+     const bool trusted = call.indices.empty() ? (count <= vertex_total) : (call.index_address != 0u);
+     if (!triangle_indices(call.primitive, count, call.indices, vertex_total, list, trusted) || list.empty()) return;
+@@ -4175,7 +4616,7 @@ void GlRenderer::read_back_framebuffer(std::uint32_t source, GuestMemory &memory
+     const std::uint32_t wanted = GuestMemory::canonical(source);
+     for (auto &entry : impl.targets) {
+         Target &target = *entry.second;
+-        if (target.fbo == 0u || target.guest_words.empty()) continue;
++        if (target.fbo == 0u || target.guest_word_count == 0u) continue;
+         if (wanted >= target.address && wanted - target.address < Impl::target_bytes(target)) {
+             impl.store_target(target, memory);
+             return;
+diff --git a/host/gpu/gl/gl_renderer.hpp b/host/gpu/gl/gl_renderer.hpp
+index e2bb2ce..3aa193f 100644
+--- a/host/gpu/gl/gl_renderer.hpp
++++ b/host/gpu/gl/gl_renderer.hpp
+@@ -207,6 +207,9 @@ struct GlSettings {
+     // full-screen present blit, collapsing 3-4 full-res GXM scenes per frame down to 2).
+ #if defined(__vita__)
+     bool direct_display{true};
++    // Direct 1-scene FBO 0 rendering from Draw #1 when glow_mode=off and FXAA is inactive: draws the 3D world, HUD,
++    // and 3D minimap straight onto Display FBO 0 (with native 2x MSAA when msaa2 is active), collapsing to 1 GXM scene/frame.
++    bool direct_fbo0{true};
+     // With HAVE_ACCURATE_MSAA=1 (per-FBO hardware MSAA), gfx.antialiasing=auto selects selective 2x hardware MSAA on the
+     // 3D scene FBO instead of a full-screen FXAA shader pass (faster GPU, crisp HUD, zero extra GXM scene / target.post).
+     bool auto_prefer_msaa{true};
+@@ -215,13 +218,17 @@ struct GlSettings {
+     // Emit native Cg FP16 (half/half3/half4) colour/texenv/fog/alpha/FXAA math for SGX543MP4+ USSE2 (positions & UVs stay FP32).
+     bool shader_fp16{true};
+     // Hardware negative mipmap LOD bias for sharper 3D/HD textures with bilinear mip filtering (0 GPU cost on SGX543).
+-    int lod_bias{-2};
++    int lod_bias{0};
++    // Glow ping-pong chain mode: 0 = full 5-FBO chain, 1 = fast 1-pass glow (B only + GL_LINEAR composite), 2 = off.
++    std::uint32_t glow_mode{2u};
+ #else
+     bool direct_display{false};
++    bool direct_fbo0{false};
+     bool auto_prefer_msaa{false};
+     bool trilinear{true};
+     bool shader_fp16{false};
+     int lod_bias{0};
++    std::uint32_t glow_mode{0u};
+ #endif
+     // Explicit per-FBO MSAA override (-1 = follow port settings, 0/2/4 = force sample count from config.txt gl_msaa).
+     int msaa_override{-1};
+diff --git a/host/gpu/gl/gl_shaders.cpp b/host/gpu/gl/gl_shaders.cpp
+index dd0fbbf..03fa0b1 100644
+--- a/host/gpu/gl/gl_shaders.cpp
++++ b/host/gpu/gl/gl_shaders.cpp
+@@ -285,7 +285,7 @@ uniform HVEC4 u_fog_color;
+ #endif
+ #ifdef TEXTURE
+ uniform sampler2D u_texture;
+-uniform vec4 u_texenv;
++uniform HVEC4 u_texenv;
+ #endif
+ #ifdef ALPHATEST
+ uniform HVEC4 u_alpha;
+@@ -412,18 +412,18 @@ void main() {
+ #endif
+ #endif
+ #else
+-    if (u_texenv.z > 0.5) texel.a = HFLOAT(1.0);   // a texture without alpha (a 5650 render target)
+-    float texenv_function = u_texenv.x;
+-    bool texture_alpha = u_texenv.y > 0.5;
+-    if (texenv_function < 0.5) {            // modulate
++    if (u_texenv.z > HFLOAT(0.5)) texel.a = HFLOAT(1.0);   // a texture without alpha (a 5650 render target)
++    HFLOAT texenv_function = u_texenv.x;
++    bool texture_alpha = u_texenv.y > HFLOAT(0.5);
++    if (texenv_function < HFLOAT(0.5)) {            // modulate
+         color.rgb *= texel.rgb;
+         if (texture_alpha) color.a *= texel.a;
+-    } else if (texenv_function < 1.5) {     // decal
++    } else if (texenv_function < HFLOAT(1.5)) {     // decal
+         color.rgb = texture_alpha ? mix(color.rgb, texel.rgb, texel.a) : texel.rgb;
+-    } else if (texenv_function < 2.5) {     // blend (the environment colour is not modelled: the texel stands in)
++    } else if (texenv_function < HFLOAT(2.5)) {     // blend (the environment colour is not modelled: the texel stands in)
+         color.rgb = mix(color.rgb, texel.rgb, texel.rgb);
+         if (texture_alpha) color.a *= texel.a;
+-    } else if (texenv_function < 3.5) {     // replace
++    } else if (texenv_function < HFLOAT(3.5)) {     // replace
+         color.rgb = texel.rgb;
+         if (texture_alpha) color.a = texel.a;
+     } else {                         // add
+diff --git a/host/gpu/renderer.hpp b/host/gpu/renderer.hpp
+index b55d648..2b0fdcb 100644
+--- a/host/gpu/renderer.hpp
++++ b/host/gpu/renderer.hpp
+@@ -96,6 +96,7 @@ public:
+     // for <prefix>_CHECK_GPU_DECODE.
+     [[nodiscard]] virtual bool gpu_decode() const { return false; }
+     [[nodiscard]] virtual bool check_gpu_decode() const { return false; }
++    [[nodiscard]] virtual bool skipping_frame() const noexcept { return false; }
+     virtual void submit(const DrawCall &call, const GuestMemory &memory) = 0;
+     // submit() for a caller that does not need `call` afterwards: a renderer that keeps the draw (SplitRenderer queues
+     // it for its GL thread) may take its vertex and index storage instead of copying it, leaving storage of its own
+diff --git a/host/gpu/split_renderer.cpp b/host/gpu/split_renderer.cpp
+index fc66663..3b18860 100644
+--- a/host/gpu/split_renderer.cpp
++++ b/host/gpu/split_renderer.cpp
+@@ -12,8 +12,14 @@
+ #include <iostream>
+ #include <string>
+ #include <thread>
++#include <type_traits>
+ #include <utility>
+ 
++#if defined(__vita__)
++#include <psp2/kernel/processmgr.h>
++#include <psp2/kernel/threadmgr.h>
++#endif
++
+ namespace portablekit::gpu {
+ namespace {
+ 
+@@ -28,6 +34,8 @@ thread_local bool t_gl = false;
+ extern "C" {
+ void infected_rend_arena_register_walker(void) __attribute__((weak));
+ void infected_rend_arena_unregister_walker(void) __attribute__((weak));
++void infected_rend_arena_register_decode(void) __attribute__((weak));
++void infected_rend_arena_unregister_decode(void) __attribute__((weak));
+ void infected_rend_arena_register_gl(void) __attribute__((weak));
+ void infected_rend_arena_unregister_gl(void) __attribute__((weak));
+ }
+@@ -41,6 +49,15 @@ struct VitaWalkerArenaGuard {
+     }
+ };
+ 
++struct VitaDecodeArenaGuard {
++    VitaDecodeArenaGuard() noexcept {
++        if (infected_rend_arena_register_decode != nullptr) infected_rend_arena_register_decode();
++    }
++    ~VitaDecodeArenaGuard() {
++        if (infected_rend_arena_unregister_decode != nullptr) infected_rend_arena_unregister_decode();
++    }
++};
++
+ struct VitaGlArenaGuard {
+     VitaGlArenaGuard() noexcept {
+         if (infected_rend_arena_register_gl != nullptr) infected_rend_arena_register_gl();
+@@ -49,6 +66,21 @@ struct VitaGlArenaGuard {
+         if (infected_rend_arena_unregister_gl != nullptr) infected_rend_arena_unregister_gl();
+     }
+ };
++
++#ifdef SCE_KERNEL_CPU_MASK_USER_3
++constexpr int kGeCore3Mask = SCE_KERNEL_CPU_MASK_USER_3;
++#else
++constexpr int kGeCore3Mask = 0x80000;
++#endif
++} // namespace
++
++namespace {
++int decode_worker_trampoline(SceSize, void *argp) {
++    SplitRenderer *self = nullptr;
++    std::memcpy(&self, argp, sizeof(self));
++    self->decode_worker_main();
++    return 0;
++}
+ #endif
+ 
+ // The one SplitRenderer of the process (split_of() without RTTI).
+@@ -60,8 +92,9 @@ constexpr std::uint32_t kPresentsAhead = 1u;
+ 
+ // The storage a draw slot keeps between draws (see submit_taking): enough for most draws of a frame; a larger draw
+ // allocates its own. A large one is given back to the heap instead.
+-constexpr std::size_t kKeptVertices = 512u;
+-constexpr std::size_t kKeptIndices = 2048u;
++constexpr std::size_t kKeptVertices = 768u;
++constexpr std::size_t kKeptIndices = 3072u;
++constexpr std::size_t kKeptRawBytes = 16384u;
+ 
+ void warn_foreign_thread(const char *what) {
+     static bool said = false;
+@@ -145,13 +178,22 @@ SkipTuning skip_tuning() {
+     // Scale catch-up / frame-skip thresholds dynamically to the active frame budget (60 fps / uncapped vs 30 fps).
+     const std::uint64_t period = port::frame_cap_period_us();
+     const bool fast_rate = period == 0u || period <= 20000u;
+-    return SkipTuning{ov.has_enter ? ov.enter_us : (fast_rate ? 8000 : 14000),
+-                      ov.has_leave ? ov.leave_us : (fast_rate ? 3000 : 5000),
+-                      ov.has_lag ? ov.skip_us : (fast_rate ? 15000 : 28000),
+-                      ov.streak};
++    return SkipTuning{ov.has_enter ? ov.enter_us : (fast_rate ? 18000 : 14000),
++                      ov.has_leave ? ov.leave_us : (fast_rate ? 6000 : 5000),
++                      ov.has_lag ? ov.skip_us : (fast_rate ? 34000 : 28000),
++                      ov.has_streak ? ov.streak : (fast_rate ? 1u : 2u)};
+ }
+ // A skipped frame whose present never comes (a list run with no flip after it) is drawn again after this long.
+ constexpr std::uint64_t kSkipHoldLimitUs = 120000u;
++
++std::uint32_t default_draw_slots(std::uint32_t draw_slots) {
++#if defined(__vita__)
++    const std::uint32_t default_slots = std::clamp<std::uint32_t>(draw_slots, 64u, 640u);
++#else
++    const std::uint32_t default_slots = std::max<std::uint32_t>(draw_slots, 64u);
++#endif
++    return env_count("GE_SPLIT_SLOTS", default_slots, 64u, 8192u);
++}
+ } // namespace
+ 
+ FrameSkipMode frame_skip_mode() {
+@@ -167,7 +209,8 @@ FrameSkipMode frame_skip_mode() {
+ }
+ 
+ SplitRenderer::SplitRenderer(std::unique_ptr<Renderer> inner, std::uint32_t draw_slots)
+-    : inner_(std::move(inner)), queue_(16384u), slots_(env_count("GE_SPLIT_SLOTS", std::max<std::uint32_t>(draw_slots, 64u), 64u, 8192u)),
++    : inner_(std::move(inner)), decode_queue_(16384u), queue_(16384u),
++      slots_(default_draw_slots(draw_slots)),
+       presents_ahead_(env_count("GE_SPLIT_PRESENTS_AHEAD", kPresentsAhead, 1u, 4u)), early_sync_(ge_split_early_sync_enabled()),
+       slow_gl_us_(env_count("GE_SPLIT_SLOW_PRESENT_US", 0u, 0u, 500000u)) {
+     g_instance = this;
+@@ -183,9 +226,80 @@ SplitRenderer::SplitRenderer(std::unique_ptr<Renderer> inner, std::uint32_t draw
+ }
+ 
+ SplitRenderer::~SplitRenderer() {
++    stop_decode_worker();
+     if (g_instance == this) g_instance = nullptr;
+ }
+ 
++#if defined(__vita__)
++void SplitRenderer::decode_worker_main() {
++    if (static_cast<int>(sceKernelGetCpuId()) != 3) {
++        decode_ready_.store(-1, std::memory_order_release);
++        return;
++    }
++#if defined(__arm__)
++    unsigned int fpscr = 0u;
++    __asm__ volatile("vmrs %0, fpscr" : "=r"(fpscr));
++    fpscr |= (1u << 24u) | (1u << 25u);
++    __asm__ volatile("vmsr fpscr, %0" : : "r"(fpscr));
++#endif
++    VitaDecodeArenaGuard decode_arena_guard;
++    decode_ready_.store(1, std::memory_order_release);
++    decode_queue_.run_loop();
++    queue_.flush_wake();
++    queue_.request_stop();
++}
++#endif
++
++bool SplitRenderer::start_decode_worker() {
++#if defined(__vita__)
++    if (decode_init_) return decode_pipe_active();
++    decode_init_ = true;
++    const char *env_pipe = portablekit::env("GE_CORE3_PIPE");
++    if (env_pipe == nullptr || std::strcmp(env_pipe, "1") != 0) return false;
++    decode_ready_.store(0, std::memory_order_release);
++    static_assert(std::is_same_v<SceUID, std::int32_t>);
++    const SceUID tid =
++        sceKernelCreateThread("ge-decode-c3", &decode_worker_trampoline, 0x10000100, 64 * 1024, 0u, kGeCore3Mask, nullptr);
++    if (tid < 0) return false;
++    SplitRenderer *self = this;
++    if (sceKernelStartThread(tid, sizeof(self), &self) < 0) {
++        sceKernelChangeThreadCpuAffinityMask(tid, SCE_KERNEL_CPU_MASK_USER_2);
++        sceKernelDeleteThread(tid);
++        return false;
++    }
++    decode_thread_id_ = tid;
++    const std::uint32_t t0 = sceKernelGetProcessTimeLow();
++    while (decode_ready_.load(std::memory_order_acquire) == 0 && (sceKernelGetProcessTimeLow() - t0) < 20000u) {
++        sceKernelDelayThread(100);
++    }
++    if (decode_ready_.load(std::memory_order_acquire) != 1) {
++        stop_decode_worker();
++        return false;
++    }
++    decode_queue_.set_active(true);
++    decode_pipe_active_.store(true, std::memory_order_release);
++    return true;
++#else
++    return false;
++#endif
++}
++
++void SplitRenderer::stop_decode_worker() noexcept {
++#if defined(__vita__)
++    if (decode_thread_id_ >= 0) {
++        decode_queue_.request_stop();
++        int stat = 0;
++        sceKernelWaitThreadEnd(static_cast<SceUID>(decode_thread_id_), &stat, nullptr);
++        sceKernelChangeThreadCpuAffinityMask(static_cast<SceUID>(decode_thread_id_), SCE_KERNEL_CPU_MASK_USER_2);
++        sceKernelDeleteThread(static_cast<SceUID>(decode_thread_id_));
++        decode_thread_id_ = -1;
++    }
++#endif
++    decode_queue_.set_active(false);
++    decode_pipe_active_.store(false, std::memory_order_release);
++    decode_init_ = false;
++}
++
+ #if !defined(__vita__)
+ bool SplitRenderer::is_gl_thread() const noexcept { return t_gl; }
+ bool SplitRenderer::is_walker_thread() const noexcept { return t_walker; }
+@@ -200,11 +314,20 @@ void SplitRenderer::post(GeWorker::Job job) {
+         warn_foreign_thread("post");
+         return;
+     }
++    if (decode_pipe_active()) {
++        decode_queue_.post([this, job = std::move(job)]() mutable { queue_.post(std::move(job)); });
++        return;
++    }
+     queue_.post(std::move(job));
+ }
+ 
+ void SplitRenderer::drain() {
+     if (!forwarding() || is_gl_thread()) return;
++    if (decode_pipe_active()) {
++        decode_queue_.flush_wake();
++        decode_queue_.wait_completed(decode_queue_.posted());
++    }
++    queue_.flush_wake();
+     queue_.wait_completed(queue_.posted());
+ }
+ 
+@@ -217,6 +340,14 @@ template <typename Fn> void SplitRenderer::call(Fn &&fn) {
+         warn_foreign_thread("a renderer call with a result");
+         return;
+     }
++    if (decode_pipe_active()) {
++        // `fn` refers to the caller's locals: fine, the caller waits until both queues have run it.
++        decode_queue_.post([this, &fn] { queue_.post(GeWorker::Job([&fn] { fn(); })); });
++        const phase::Scope wait(phase::SplitWait);
++        decode_queue_.wait_completed(decode_queue_.posted());
++        queue_.wait_completed(queue_.posted());
++        return;
++    }
+     // `fn` refers to the caller's locals: fine, the caller waits until it has run.
+     queue_.post(GeWorker::Job(std::forward<Fn>(fn)));
+     const phase::Scope wait(phase::SplitWait);
+@@ -259,8 +390,12 @@ void SplitRenderer::walker_main_entry(void *pointer) {
+     args->self->walker_tp_.store(read_tpidruro(), std::memory_order_release);
+ #endif
+     args->walker->run_loop();
+-    // Nothing more will be posted to the GL queue: it stops once it is empty.
+-    args->self->queue().request_stop();
++    // Nothing more will be posted to the downstream queue(s): stop the next stage once empty.
++    if (args->self->decode_pipe_active()) {
++        args->self->decode_queue_.request_stop();
++    } else {
++        args->self->queue().request_stop();
++    }
+ #if defined(__vita__)
+     args->self->walker_tp_.store(0u, std::memory_order_release);
+ #endif
+@@ -280,11 +415,13 @@ bool SplitRenderer::run(GeWorker &walker, void (*guest)(void *), void *arg, int
+ #if defined(__vita__)
+     gl_tp_.store(read_tpidruro(), std::memory_order_release);
+ #endif
++    const bool use_decode_pipe = start_decode_worker();
+     // Without the forwarder the walker publishes a job as completed itself, once it has walked it (early sync).
+     if (!early_sync_) walker.set_completion_forwarder(&forward_completion, &args);
+     walker.set_idle_phase(phase::WalkIdle);
+     queue_.set_idle_phase(phase::GlIdle);
+-    std::cerr << "[split] walker on core " << walker_core << ", GL on core " << gl_core << "; " << slots_.size()
++    std::cerr << "[split] walker on core " << walker_core << ", GL on core " << gl_core
++              << (use_decode_pipe ? ", decode on core 3" : "") << "; " << slots_.size()
+               << " draw slots, " << presents_ahead_ << " present(s) ahead; a GE job completes when "
+               << (early_sync_ ? "the walker is through it (early sync)" : "the GL thread has drawn it") << std::endl;
+     forwarding_.store(true, std::memory_order_release);
+@@ -297,9 +434,10 @@ bool SplitRenderer::run(GeWorker &walker, void (*guest)(void *), void *arg, int
+     if (guest_thread == nullptr) {
+         if (walker_thread != nullptr) {
+             walker.request_stop();
+-            queue_.run_loop();   // the walker stops the GL queue when it leaves
++            queue_.run_loop();   // the walker (or Core 3 decode worker) stops the GL queue when it leaves
+             platform.thread_join(walker_thread);
+         }
++        stop_decode_worker();
+         walker.set_active(false);
+         walker.set_completion_forwarder(nullptr, nullptr);
+         queue_.set_active(false);
+@@ -317,6 +455,7 @@ bool SplitRenderer::run(GeWorker &walker, void (*guest)(void *), void *arg, int
+     queue_.set_idle_work(nullptr, nullptr);
+     platform.thread_join(guest_thread);
+     platform.thread_join(walker_thread);
++    stop_decode_worker();
+     {
+         const FrameSkipStats stats = frame_skip_stats();
+         std::cerr << "[split] frame skipping: " << stats.skipped_frames << " frame(s) left undrawn, " << stats.catchup_frames
+@@ -336,17 +475,48 @@ bool SplitRenderer::run(GeWorker &walker, void (*guest)(void *), void *arg, int
+ 
+ // ---- frame skipping -----------------------------------------------------------------------------------------------
+ 
++void SplitRenderer::forward_pending_to_gl_thunk(void *ctx, std::uint64_t sequence) {
++    static_cast<SplitRenderer *>(ctx)->forward_pending_to_gl(sequence);
++}
++
++void SplitRenderer::forward_pending_to_gl(std::uint64_t sequence) {
++    queue_.post_fast(&SplitRenderer::run_pending_job_thunk, this, sequence);
++}
++
++void SplitRenderer::run_pending_job_thunk(void *ctx, std::uint64_t sequence) {
++    static_cast<SplitRenderer *>(ctx)->run_pending_job(sequence);
++}
++
++void SplitRenderer::run_pending_job(std::uint64_t sequence) {
++    const PendingJob &pj = pending_jobs_[sequence & (kPendingJobs - 1u)];
++    note_lag(pj.stamp_us);
++    if (pj.mark && pj.walker != nullptr) pj.walker->mark_completed(pj.completed);
++    pending_done_.store(sequence + 1u, std::memory_order_release);
++}
++
+ void SplitRenderer::forward_job_done(GeWorker &walker, std::uint64_t completed) {
+     const std::uint64_t stamp = clock_us();
+     if (catchup_) {
+         // The guest is let run ahead: the job counts as completed now, and the GL thread only measures how far behind it is.
+         // The interrupts the job raised keep their place in the GL thread's queue (raise_ge_interrupt), so they stay in order.
+         walker.mark_completed(completed);
+-        queue_.post([this, stamp] { note_lag(stamp); });
++    }
++    if (pending_posted_ - pending_done_.load(std::memory_order_acquire) < kPendingJobs) {
++        const std::uint64_t seq = pending_posted_++;
++        pending_jobs_[seq & (kPendingJobs - 1u)] = PendingJob{&walker, completed, stamp, !catchup_};
++        if (decode_pipe_active()) {
++            decode_queue_.post_fast(&SplitRenderer::forward_pending_to_gl_thunk, this, seq);
++        } else {
++            queue_.post_fast(&SplitRenderer::run_pending_job_thunk, this, seq);
++        }
++        return;
++    }
++    if (catchup_) {
++        post([this, stamp] { note_lag(stamp); });
+         return;
+     }
+     // Published when the GL thread reaches this point of its queue: everything the job queued has been drawn by then.
+-    queue_.post([this, &walker, completed, stamp] {
++    post([this, &walker, completed, stamp] {
+         note_lag(stamp);
+         walker.mark_completed(completed);
+     });
+@@ -427,24 +597,6 @@ void SplitRenderer::begin_display_list() {
+     post([this] { inner_->begin_display_list(); });
+ }
+ 
+-void SplitRenderer::submit(const DrawCall &draw, const GuestMemory &memory) {
+-    if (!forwarding() || is_gl_thread()) {
+-        inner_->submit(draw, memory);
+-        return;
+-    }
+-    if (!is_walker_thread()) {
+-        warn_foreign_thread("submit");
+-        return;
+-    }
+-    if (skip_frame_) return;
+-    DrawSlot &slot = claim_slot(memory);
+-    slot.call = draw;   // the vertex vector keeps its capacity: after a few frames this copies, it does not allocate
+-    last_matrix_version_ = 0u;
+-    last_env_version_ = 0u;
+-    last_mat_version_ = 0u;
+-    post_draw();
+-}
+-
+ namespace {
+ // Copies only the active state fields of `src` into `dst` (skipping unused 316-byte LightingState on unlit draws,
+ // 192-byte matrices on through draws, unchanged view/projection/lighting snapshots across consecutive draws, and
+@@ -521,9 +673,77 @@ void copy_draw_state(DrawCall &dst, const DrawCall &src, std::uint64_t &last_mat
+     dst.raw_count = src.raw_count;
+     dst.raw_stride = src.raw_stride;
+     dst.bone_matrices = src.bone_matrices;
++    dst.bone_columns = src.bone_columns;
++    dst.raw_skin_normals = src.raw_skin_normals;
+ }
+ } // namespace
+ 
++void SplitRenderer::stage_deferred_raw(DrawSlot &slot, const DrawCall &draw) {
++    const std::size_t raw_bytes = static_cast<std::size_t>(draw.raw_count) * draw.raw_stride;
++    if (slot.raw_buf.capacity() > kKeptRawBytes && raw_bytes <= kKeptRawBytes) {
++        std::vector<std::uint8_t, UninitializedAllocator<std::uint8_t>>().swap(slot.raw_buf);
++    }
++    slot.raw_buf.resize(raw_bytes);
++    if (raw_bytes != 0u) std::memcpy(slot.raw_buf.data(), draw.raw_vertices, raw_bytes);
++    slot.raw_count = draw.raw_count;
++    const bool has_weights = ((draw.vertex_type >> 9u) & 3u) != 0u && !draw.through;
++    if (has_weights && draw.bone_columns != nullptr) {
++        const std::uint32_t bones = std::min<std::uint32_t>(((draw.vertex_type >> 14u) & 7u) + 1u, 8u);
++        std::memcpy(slot.bone_columns, draw.bone_columns, static_cast<std::size_t>(bones) * 16u * sizeof(float));
++        slot.has_bone_columns = true;
++        slot.has_bone_matrices = false;
++    } else if (has_weights && draw.bone_matrices != nullptr) {
++        std::memcpy(slot.bone_matrices, draw.bone_matrices, sizeof(slot.bone_matrices));
++        slot.has_bone_columns = false;
++        slot.has_bone_matrices = true;
++    } else {
++        slot.has_bone_columns = false;
++        slot.has_bone_matrices = false;
++    }
++    slot.has_deferred_raw = true;
++    slot.call.raw_vertices = nullptr;
++    slot.call.raw_count = 0u;
++    slot.call.raw_stride = 0u;
++    slot.call.bone_matrices = nullptr;
++    slot.call.bone_columns = nullptr;
++}
++
++void SplitRenderer::submit(const DrawCall &draw, const GuestMemory &memory) {
++    if (!forwarding() || is_gl_thread()) {
++        inner_->submit(draw, memory);
++        return;
++    }
++    if (!is_walker_thread()) {
++        warn_foreign_thread("submit");
++        return;
++    }
++    if (skip_frame_) return;
++    DrawSlot &slot = claim_slot(memory);
++    if (decode_pipe_active()) {
++        copy_draw_state(slot.call, draw, last_matrix_version_, last_env_version_, last_mat_version_);
++        if (slot.raw_indices.capacity() > kKeptIndices && draw.indices.size() <= kKeptIndices) {
++            std::vector<std::uint16_t>().swap(slot.raw_indices);
++        }
++        slot.raw_indices = draw.indices;
++        if (draw.raw_vertices != nullptr && draw.raw_count != 0u) {
++            stage_deferred_raw(slot, draw);
++        } else {
++            slot.has_deferred_raw = false;
++            if (slot.raw_buf.capacity() > kKeptRawBytes) {
++                std::vector<std::uint8_t, UninitializedAllocator<std::uint8_t>>().swap(slot.raw_buf);
++            }
++            slot.call.vertices = draw.vertices;
++        }
++        post_draw();
++        return;
++    }
++    slot.has_deferred_raw = false;
++    slot.call = draw;   // the vertex vector keeps its capacity: after a few frames this copies, it does not allocate
++    last_matrix_version_ = 0u;
++    last_env_version_ = 0u;
++    last_mat_version_ = 0u;
++    post_draw();
++}
+ void SplitRenderer::submit_taking(DrawCall &draw, const GuestMemory &memory) {
+     if (!forwarding() || is_gl_thread()) {
+         inner_->submit(draw, memory);
+@@ -537,19 +757,31 @@ void SplitRenderer::submit_taking(DrawCall &draw, const GuestMemory &memory) {
+     // The vertices and indices change hands instead of being copied (most of a draw's bytes; on the Vita the copy was
+     // a measurable part of the walker's frame): the slot takes the draw's, the draw gets the slot's old ones (emptied,
+     // with their capacity) for the walker's next draw. Only active state fields are copied.
+-    // The GL thread's work that needs nothing but the draw is done here, on the walker's thread.
+-    inner_->prepare_draw(draw);
++    const bool pipe = decode_pipe_active();
++    if (!pipe) inner_->prepare_draw(draw);
+     DrawSlot &slot = claim_slot(memory);
+     copy_draw_state(slot.call, draw, last_matrix_version_, last_env_version_, last_mat_version_);
++    // When Core 3 decode is active, Core 2 owns slot.raw_indices and Core 3 owns slot.call.indices
++    // (which swaps with inner_->prepare_line.indices), eliminating cross-core frees.
++    (pipe ? slot.raw_indices : slot.call.indices).swap(draw.indices);
++    draw.indices.clear();
++    if (draw.indices.capacity() > kKeptIndices) std::vector<std::uint16_t>().swap(draw.indices);
++    if (pipe && draw.raw_vertices != nullptr && draw.raw_count != 0u) {
++        // Leave slot.call.vertices owned by Core 3 (allocated from Core 3's slab arena) to avoid cross-core frees.
++        stage_deferred_raw(slot, draw);
++        post_draw();
++        return;
++    }
++    slot.has_deferred_raw = false;
++    if (slot.raw_buf.capacity() > kKeptRawBytes) {
++        std::vector<std::uint8_t, UninitializedAllocator<std::uint8_t>>().swap(slot.raw_buf);
++    }
+     slot.call.vertices.swap(draw.vertices);
+-    slot.call.indices.swap(draw.indices);
+     draw.vertices.clear();
+-    draw.indices.clear();
+     // The slot's former storage goes back to the walker. Storage circulates between the walker and every slot, so each
+     // vector would end up as large as the largest draw it ever carried, times the ring: on the Vita the heap grew by
+     // some 50 MiB in two minutes. A large one is given back to the heap instead.
+     if (draw.vertices.capacity() > kKeptVertices) VertexList().swap(draw.vertices);
+-    if (draw.indices.capacity() > kKeptIndices) std::vector<std::uint16_t>().swap(draw.indices);
+     post_draw();
+ }
+ 
+@@ -558,22 +790,70 @@ SplitRenderer::DrawSlot &SplitRenderer::claim_slot(const GuestMemory &memory) {
+     const std::uint64_t count = slots_.size();
+     // The slot is free once the GL thread has drawn the draw that used it `count` draws ago.
+     if (sequence - draws_done_.load(std::memory_order_acquire) >= count) {
++        const bool pipe = decode_pipe_active();
++        if (pipe) decode_queue_.flush_wake();
++        queue_.flush_wake();
+         const phase::Scope wait(phase::SplitWait);
+-        while (sequence - draws_done_.load(std::memory_order_acquire) >= count)
+-            queue_.wait_completed(std::min(queue_.completed() + 1u, queue_.posted()));
++        while (sequence - draws_done_.load(std::memory_order_acquire) >= count) {
++            const std::uint64_t gl_comp = queue_.completed();
++            const std::uint64_t gl_post = queue_.posted();
++            if (gl_comp < gl_post) {
++                queue_.flush_wake();
++                queue_.wait_completed(std::min(gl_comp + 1u, gl_post));
++            } else if (pipe) {
++                const std::uint64_t dec_comp = decode_queue_.completed();
++                const std::uint64_t dec_post = decode_queue_.posted();
++                if (dec_comp < dec_post) {
++                    decode_queue_.flush_wake();
++                    decode_queue_.wait_completed(std::min(dec_comp + 1u, dec_post));
++                }
++            }
++        }
+     }
+     DrawSlot &slot = slots_[sequence % count];
+     slot.memory = &memory;
+     return slot;
+ }
+ 
++void SplitRenderer::run_decode_thunk(void *ctx, std::uint64_t sequence) {
++    static_cast<SplitRenderer *>(ctx)->run_decode(sequence);
++}
++
+ void SplitRenderer::run_draw_thunk(void *ctx, std::uint64_t sequence) {
+     static_cast<SplitRenderer *>(ctx)->run_draw(sequence);
+ }
+ 
+ void SplitRenderer::post_draw() {
+     const std::uint64_t sequence = draws_posted_++;
+-    queue_.post_fast(&SplitRenderer::run_draw_thunk, this, sequence);
++    if (decode_pipe_active()) {
++        decode_queue_.post_fast_deferred_wake(&SplitRenderer::run_decode_thunk, this, sequence);
++        if ((sequence & 15u) == 0u) decode_queue_.flush_wake();
++        return;
++    }
++    queue_.post_fast_deferred_wake(&SplitRenderer::run_draw_thunk, this, sequence);
++    if ((sequence & 15u) == 0u) queue_.flush_wake();
++}
++
++void SplitRenderer::run_decode(std::uint64_t sequence) {
++    DrawSlot &slot = slots_[sequence % slots_.size()];
++    if (slot.has_deferred_raw) {
++        if (slot.call.vertices.capacity() > kKeptVertices && slot.raw_count <= kKeptVertices) {
++            VertexList().swap(slot.call.vertices);
++        }
++        (void)decode_vertices_from_raw(
++            slot.raw_buf.data(), slot.call.vertex_type, slot.raw_count, slot.call.vertices,
++            slot.has_bone_matrices ? slot.bone_matrices : nullptr,
++            slot.has_bone_columns ? slot.bone_columns : nullptr,
++            &slot.call.prepared_vertex_alpha, slot.call.raw_skin_normals);
++        slot.has_deferred_raw = false;
++    }
++    if (slot.call.indices.capacity() > kKeptIndices && slot.raw_indices.size() <= kKeptIndices) {
++        std::vector<std::uint16_t>().swap(slot.call.indices);
++    }
++    slot.call.indices.assign(slot.raw_indices.begin(), slot.raw_indices.end());
++    inner_->prepare_draw(slot.call);
++    queue_.post_fast_deferred_wake(&SplitRenderer::run_draw_thunk, this, sequence);
++    if ((sequence & 15u) == 0u) queue_.flush_wake();
+ }
+ 
+ void SplitRenderer::run_draw(std::uint64_t sequence) {
+@@ -626,9 +906,25 @@ bool SplitRenderer::present(std::uint32_t display_address, std::optional<std::ch
+     }
+     const std::uint64_t mine = ++presents_posted_;
+     if (mine - presents_done_.load(std::memory_order_acquire) > presents_ahead_ + 1u) {
++        const bool pipe = decode_pipe_active();
++        if (pipe) decode_queue_.flush_wake();
++        queue_.flush_wake();
+         const phase::Scope wait(phase::SplitWait);
+-        while (mine - presents_done_.load(std::memory_order_acquire) > presents_ahead_ + 1u)
+-            queue_.wait_completed(std::min(queue_.completed() + 1u, queue_.posted()));
++        while (mine - presents_done_.load(std::memory_order_acquire) > presents_ahead_ + 1u) {
++            const std::uint64_t gl_comp = queue_.completed();
++            const std::uint64_t gl_post = queue_.posted();
++            if (gl_comp < gl_post) {
++                queue_.flush_wake();
++                queue_.wait_completed(std::min(gl_comp + 1u, gl_post));
++            } else if (pipe) {
++                const std::uint64_t dec_comp = decode_queue_.completed();
++                const std::uint64_t dec_post = decode_queue_.posted();
++                if (dec_comp < dec_post) {
++                    decode_queue_.flush_wake();
++                    decode_queue_.wait_completed(std::min(dec_comp + 1u, dec_post));
++                }
++            }
++        }
+     }
+     post([this, display_address, moment] {
+         {
+diff --git a/host/gpu/split_renderer.hpp b/host/gpu/split_renderer.hpp
+index af13a6e..ecf06fb 100644
+--- a/host/gpu/split_renderer.hpp
++++ b/host/gpu/split_renderer.hpp
+@@ -3,6 +3,7 @@
+ #include "gpu/ge_worker.hpp"
+ #include "gpu/renderer.hpp"
+ 
++#include <array>
+ #include <atomic>
+ #include <cstdint>
+ #include <memory>
+@@ -67,6 +68,8 @@ public:
+     // The GL thread's queue.
+     [[nodiscard]] GeWorker &queue() noexcept { return queue_; }
+     [[nodiscard]] bool forwarding() const noexcept { return forwarding_.load(std::memory_order_acquire); }
++    [[nodiscard]] bool decode_pipe_active() const noexcept { return decode_pipe_active_.load(std::memory_order_acquire); }
++    bool start_decode_worker();
+     // ge_split_early_sync_enabled() when the renderer was made: completion and interrupts at the walker.
+     [[nodiscard]] bool early_sync() const noexcept { return early_sync_; }
+     // Frame skipping (see FrameSkipMode); the counters can be read from any thread.
+@@ -93,6 +96,9 @@ public:
+     void begin_display_list() override;
+     [[nodiscard]] bool gpu_decode() const override { return inner_->gpu_decode(); }
+     [[nodiscard]] bool check_gpu_decode() const override { return inner_->check_gpu_decode(); }
++    [[nodiscard]] bool skipping_frame() const noexcept override {
++        return forwarding() && is_walker_thread() && skip_frame_;
++    }
+     void submit(const DrawCall &call, const GuestMemory &memory) override;
+     void submit_taking(DrawCall &call, const GuestMemory &memory) override;
+     void prepare_draw(DrawCall &call) const override { inner_->prepare_draw(call); }
+@@ -125,12 +131,34 @@ private:
+     struct DrawSlot {
+         DrawCall call;
+         const GuestMemory *memory{};
++        std::vector<std::uint8_t, UninitializedAllocator<std::uint8_t>> raw_buf;
++        std::vector<std::uint16_t> raw_indices;
++        alignas(16) float bone_columns[128]{};
++        float bone_matrices[8 * 12]{};
++        std::uint32_t raw_count{};
++        bool has_deferred_raw{};
++        bool has_bone_columns{};
++        bool has_bone_matrices{};
+     };
+     // Runs `fn` on the GL thread and waits for it (on the calling thread before start()).
+     template <typename Fn> void call(Fn &&fn);
+     void run_draw(std::uint64_t sequence);
+     static void run_draw_thunk(void *ctx, std::uint64_t sequence);
++    void run_decode(std::uint64_t sequence);
++    static void run_decode_thunk(void *ctx, std::uint64_t sequence);
++    void forward_pending_to_gl(std::uint64_t sequence);
++    static void forward_pending_to_gl_thunk(void *ctx, std::uint64_t sequence);
++    void run_pending_job(std::uint64_t sequence);
++    static void run_pending_job_thunk(void *ctx, std::uint64_t sequence);
+     static void walker_main_entry(void *pointer);
++    void stage_deferred_raw(DrawSlot &slot, const DrawCall &draw);
++    void stop_decode_worker() noexcept;
++#if defined(__vita__)
++public:
++    void decode_worker_main();
++
++private:
++#endif
+ #if defined(__vita__)
+     [[nodiscard]] static inline std::uintptr_t read_tpidruro() noexcept {
+         std::uintptr_t tp = 0u;
+@@ -158,6 +186,7 @@ private:
+     void post_draw();                                 // queues the draw in that slot
+ 
+     std::unique_ptr<Renderer> inner_;
++    GeWorker decode_queue_;
+     GeWorker queue_;
+     std::vector<DrawSlot> slots_;
+     std::uint64_t draws_posted_{0u};                 // walker only
+@@ -169,7 +198,11 @@ private:
+     std::atomic<std::uint64_t> presents_done_{0u};   // GL thread
+     std::atomic<bool> window_open_{true};
+     std::atomic<bool> forwarding_{false};
++    std::atomic<bool> decode_pipe_active_{false};
++    std::atomic<int> decode_ready_{0};
++    bool decode_init_{false};
+ #if defined(__vita__)
++    std::int32_t decode_thread_id_{-1};
+     std::atomic<std::uintptr_t> walker_tp_{0u};
+     std::atomic<std::uintptr_t> gl_tp_{0u};
+ #endif
+@@ -185,6 +218,16 @@ private:
+     std::atomic<std::uint64_t> frames_skipped_{0u};
+     std::atomic<std::uint64_t> frames_catchup_{0u};
+     std::atomic<bool> catchup_visible_{false};
++    struct PendingJob {
++        GeWorker *walker{};
++        std::uint64_t completed{};
++        std::uint64_t stamp_us{};
++        bool mark{};
++    };
++    static constexpr std::size_t kPendingJobs = 64u;
++    std::array<PendingJob, kPendingJobs> pending_jobs_{};
++    std::uint64_t pending_posted_{0u};               // walker only
++    std::atomic<std::uint64_t> pending_done_{0u};    // GL thread
+     std::uint32_t slow_gl_us_{0u};                 // <PREFIX>_GE_SPLIT_SLOW_PRESENT_US: a test aid, the GL thread sleeps this long in each present
+ };
+ 
+diff --git a/host/hle/hle_media.cpp b/host/hle/hle_media.cpp
+index 195773d..dcb2506 100644
+--- a/host/hle/hle_media.cpp
++++ b/host/hle/hle_media.cpp
+@@ -268,7 +268,13 @@ void execute_list(Runtime &rt, std::uint32_t id, GeList &list, const GeCallback
+         media().ge.set_raw_vertices(renderer.gpu_decode(), renderer.check_gpu_decode());
+         const bool statistics = bringup::wants_draws();
+         // With the split GE thread the submission is timed where it runs (the GL thread, SplitRenderer::run_draw).
+-        const bool split = gpu::split_of(&renderer) != nullptr && gpu::split_of(&renderer)->forwarding();
++        gpu::SplitRenderer *split_renderer = gpu::split_of(&renderer);
++        const bool split = split_renderer != nullptr && split_renderer->forwarding();
++        media().ge.set_defer_raw_decode(split && split_renderer->decode_pipe_active());
++        media().ge.set_skip_probe(
++            split ? +[](void *ctx) -> bool { return static_cast<const gpu::Renderer *>(ctx)->skipping_frame(); }
++                  : nullptr,
++            split ? &renderer : nullptr);
+         media().ge.set_draw_sink([&renderer, &memory, statistics, split](gpu::DrawCall &call) {
+             if (split) {
+                 bench::count_draw();
+@@ -307,7 +313,9 @@ void execute_list(Runtime &rt, std::uint32_t id, GeList &list, const GeCallback
+         finished = true;
+     }
+     list.done = finished;
++    media().ge.set_defer_raw_decode(false);
+     media().ge.set_draw_sink(nullptr);
++    media().ge.set_skip_probe(nullptr, nullptr);
+     media().ge.set_transfer_sink(nullptr);
+     perf::add_render_time(perf::Clock::now() - start);
+ }
+@@ -987,7 +995,11 @@ void register_display_ctrl(HleRegistrar &hle) {
+ #if defined(PORTABLEKIT_HAS_GL_RENDERER) && !defined(PORTABLEKIT_HAS_RENDERER)
+         // At most kFramesInFlight flips are ahead of the GE thread: the guest waits (in host time, the kernel keeps
+         // running) for the oldest one, which paces the game by the renderer when the renderer is the slower side.
+-        constexpr std::uint64_t kFramesInFlight = 2u;
++        static const std::uint64_t kFramesInFlight = [] {
++            if (const char *text = portablekit::env("FRAMES_IN_FLIGHT"); text != nullptr && *text != '\0')
++                return static_cast<std::uint64_t>(std::clamp(std::atoi(text), 1, 4));
++            return std::uint64_t{2u};
++        }();
+         if (threaded && media().presents_posted > media().presents_done.load(std::memory_order_acquire) + kFramesInFlight) {
+             const std::uint64_t wanted = media().presents_posted - kFramesInFlight;
+             const std::uint64_t since = phase::stamp();
+-- 
+2.39.5 (Apple Git-154)
+

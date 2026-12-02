@@ -1,0 +1,3442 @@
+From 1ced24fb77833d9be6e83cd4fe4c682f2621504d Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 14:27:26 -0500
+Subject: [PATCH 96/97] gpu/vita: GPU hardware skinning, 4-way static VBO
+ cache, and compact decode
+
+---
+ host/gpu/ge_state.cpp       | 761 +++++++++++++++++++++++++--
+ host/gpu/ge_state.hpp       | 133 ++++-
+ host/gpu/gl/gl_platform.h   |  20 +
+ host/gpu/gl/gl_post.inc     |  49 +-
+ host/gpu/gl/gl_renderer.cpp | 994 ++++++++++++++++++++++++++++++------
+ host/gpu/gl/gl_renderer.hpp |  16 +
+ host/gpu/gl/gl_shaders.cpp  | 162 +++++-
+ host/gpu/gl/gl_shaders.hpp  |   3 +
+ host/gpu/renderer.hpp       |   3 +
+ host/gpu/split_renderer.cpp |  55 +-
+ host/gpu/split_renderer.hpp |   5 +
+ 11 files changed, 1983 insertions(+), 218 deletions(-)
+
+diff --git a/host/gpu/ge_state.cpp b/host/gpu/ge_state.cpp
+index f080eb9..c66ad89 100644
+--- a/host/gpu/ge_state.cpp
++++ b/host/gpu/ge_state.cpp
+@@ -19,6 +19,7 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <iostream>
++#include <limits>
+ #include <map>
+ #include <optional>
+ #include <tuple>
+@@ -223,6 +224,99 @@ void identity(std::array<float, 16> &matrix) {
+     matrix[0] = matrix[5] = matrix[10] = matrix[15] = 1.0f;
+ }
+ 
++#if defined(__vita__)
++constexpr std::array<std::uint16_t, 256> make_u8_weight_to_f16() noexcept {
++    std::array<std::uint16_t, 256> table{};
++    table[0] = 0u;
++    for (std::uint32_t i = 1u; i < 256u; ++i) {
++        std::uint32_t msb = 0u;
++        std::uint32_t v = i;
++        while (v >>= 1u) ++msb;
++        const std::uint32_t exp = msb + 8u;
++        const std::uint32_t mant = (i << (10u - msb)) & 0x3FFu;
++        table[i] = static_cast<std::uint16_t>((exp << 10u) | mant);
++    }
++    return table;
++}
++constexpr std::array<std::uint16_t, 256> kU8WeightToF16 = make_u8_weight_to_f16();
++
++inline std::uint16_t float_to_f16(float f) noexcept {
++    const std::uint32_t bits = std::bit_cast<std::uint32_t>(f);
++    const std::uint16_t sign = static_cast<std::uint16_t>((bits >> 16u) & 0x8000u);
++    const std::uint32_t exp = (bits >> 23u) & 0xFFu;
++    const std::uint32_t mant = bits & 0x7FFFFFu;
++    if (exp == 0xFFu) {
++        if (mant != 0u) return 0u;
++        return static_cast<std::uint16_t>(sign | 0x7BFFu);
++    }
++    const std::int32_t new_exp = static_cast<std::int32_t>(exp) - 127 + 15;
++    if (new_exp <= 0) return sign;
++    if (new_exp >= 31) return static_cast<std::uint16_t>(sign | 0x7BFFu);
++    constexpr std::uint32_t round_bit = 0x1000u;
++    const std::uint32_t half_mant = mant >> 13u;
++    const std::uint32_t rem = mant & 0x1FFFu;
++    std::uint32_t rounded = (static_cast<std::uint32_t>(new_exp) << 10u) | half_mant;
++    if (rem > round_bit || (rem == round_bit && (half_mant & 1u) != 0u)) {
++        ++rounded;
++        if ((rounded & 0x7C00u) >= 0x7C00u) return static_cast<std::uint16_t>(sign | 0x7BFFu);
++    }
++    return static_cast<std::uint16_t>(sign | rounded);
++}
++#endif
++
++inline std::uint64_t fast_spot4(const std::uint8_t *ptr, std::size_t bytes) noexcept {
++    if (bytes < 4u) {
++        std::uint32_t v = 0u;
++        if (bytes != 0u) std::memcpy(&v, ptr, bytes);
++        return static_cast<std::uint64_t>(v) * 0x9E3779B97F4A7C15ULL;
++    }
++    const std::size_t max_off = bytes - 4u;
++    const std::size_t off1 = std::min((bytes / 3u) & ~std::size_t{3u}, max_off);
++    const std::size_t off2 = std::min(((bytes * 2u) / 3u) & ~std::size_t{3u}, max_off);
++    const std::size_t off3 = max_off & ~std::size_t{3u};
++    std::uint32_t w0{}, w1{}, w2{}, w3{};
++    std::memcpy(&w0, ptr, 4u);
++    std::memcpy(&w1, ptr + off1, 4u);
++    std::memcpy(&w2, ptr + off2, 4u);
++    std::memcpy(&w3, ptr + off3, 4u);
++    std::uint64_t h = static_cast<std::uint64_t>(w0) | (static_cast<std::uint64_t>(w1) << 32u);
++    h ^= (static_cast<std::uint64_t>(w2) | (static_cast<std::uint64_t>(w3) << 32u)) * 0xBF58476D1CE4E5B9ULL;
++    h ^= h >> 30u;
++    h *= 0x94D049BB133111EBULL;
++    return h ^ (h >> 31u);
++}
++
++inline std::uint64_t compute_mesh_hash(const std::uint8_t *v_ptr, std::size_t v_bytes,
++                                       const std::uint8_t *i_ptr, std::size_t i_bytes) noexcept {
++    const std::uint64_t vh = XXH3_64bits(v_ptr, v_bytes);
++    if (i_ptr == nullptr || i_bytes == 0u) return vh;
++    const std::uint64_t ih = XXH3_64bits(i_ptr, i_bytes);
++    std::uint64_t pair[2] = {vh, ih};
++    return XXH3_64bits(pair, sizeof(pair));
++}
++
++inline std::uint64_t compute_static_mesh_key(std::uint64_t full_hash, std::uint32_t first_address,
++                                             std::uint32_t index_address, std::uint32_t vertex_type,
++                                             std::uint32_t count, std::uint32_t vertex_count,
++                                             PrimitiveType primitive, VertexLayoutKind layout) noexcept {
++    struct MeshKeyMeta {
++        std::uint64_t full_hash;
++        std::uint32_t first_address;
++        std::uint32_t index_address;
++        std::uint32_t vertex_type;
++        std::uint32_t count;
++        std::uint32_t vertex_count;
++        std::uint8_t primitive;
++        std::uint8_t layout;
++        std::uint16_t pad;
++    };
++    const MeshKeyMeta meta{full_hash, first_address, index_address, vertex_type, count, vertex_count,
++                           static_cast<std::uint8_t>(primitive), static_cast<std::uint8_t>(layout), 0u};
++    std::uint64_t key = XXH3_64bits(&meta, sizeof(meta));
++    if (key == 0u) key = 1u;
++    return key;
++}
++
+ } // namespace
+ 
+ namespace {
+@@ -279,7 +373,8 @@ constexpr std::uint32_t kFieldSize[4] = {0u, 1u, 2u, 4u};
+ // Cortex-A9 store-to-load stall and per-bone memory loads).
+ template <std::uint32_t WeightType, std::uint32_t NormalType, std::uint32_t PositionType>
+ void decode_run(const std::uint8_t *data, std::uint32_t count, const VertexLayout &layout, Vertex *out,
+-                const float *bone_matrices, const float *bone_columns, std::uint8_t *alpha_summary) {
++                const float *bone_matrices, const float *bone_columns, std::uint8_t *alpha_summary,
++                std::uint8_t *alpha_min_out = nullptr, std::uint8_t *alpha_max_out = nullptr) {
+     (void)bone_columns;
+     constexpr std::uint32_t normal_size = kFieldSize[NormalType];
+     constexpr std::uint32_t position_size = kFieldSize[PositionType];
+@@ -302,6 +397,8 @@ void decode_run(const std::uint8_t *data, std::uint32_t count, const VertexLayou
+     const std::uint32_t bones = std::min(layout.weight_count, 8u);
+     std::uint32_t all_color = 0xFFFFFFFFu;
+     std::uint32_t any_color = 0u;
++    std::uint32_t a_min = 255u;
++    std::uint32_t a_max = has_color ? 0u : 255u;
+ #if defined(__ARM_NEON) && defined(__arm__)
+     // The bone matrices' columns, each in a lane-aligned quad with a zero fourth lane, laid out once for the run rather
+     // than copied for every bone of every vertex (or reused from GeState's cross-draw column cache).
+@@ -372,6 +469,9 @@ void decode_run(const std::uint8_t *data, std::uint32_t count, const VertexLayou
+                     vertex.color = c;
+                     all_color &= c;
+                     any_color |= c;
++                    const std::uint32_t a = c >> 24u;
++                    if (a < a_min) a_min = a;
++                    if (a > a_max) a_max = a;
+                 } else {
+                     vertex.color = 0xFFFFFFFFu;
+                 }
+@@ -404,6 +504,12 @@ void decode_run(const std::uint8_t *data, std::uint32_t count, const VertexLayou
+                     vertex.position[3] = 1.0f;
+                 }
+             }
++            if (count == 0u) {
++                a_min = 255u;
++                a_max = 255u;
++            }
++            if (alpha_min_out != nullptr) *alpha_min_out = static_cast<std::uint8_t>(a_min);
++            if (alpha_max_out != nullptr) *alpha_max_out = static_cast<std::uint8_t>(a_max);
+             if (alpha_summary != nullptr) {
+                 *alpha_summary = !has_color ? 1u
+                                             : ((all_color >> 24u) == 0xFFu ? 1u : ((any_color >> 24u) == 0u && count != 0u ? 3u : 2u));
+@@ -446,6 +552,9 @@ void decode_run(const std::uint8_t *data, std::uint32_t count, const VertexLayou
+             vertex.color = c;
+             all_color &= c;
+             any_color |= c;
++            const std::uint32_t a = c >> 24u;
++            if (a < a_min) a_min = a;
++            if (a > a_max) a_max = a;
+         } else {
+             vertex.color = 0xFFFFFFFFu;
+         }
+@@ -720,6 +829,12 @@ void decode_run(const std::uint8_t *data, std::uint32_t count, const VertexLayou
+ #endif
+         }
+     }
++    if (count == 0u) {
++        a_min = 255u;
++        a_max = 255u;
++    }
++    if (alpha_min_out != nullptr) *alpha_min_out = static_cast<std::uint8_t>(a_min);
++    if (alpha_max_out != nullptr) *alpha_max_out = static_cast<std::uint8_t>(a_max);
+     if (alpha_summary != nullptr) {
+         if (!has_color) {
+             *alpha_summary = 1u;
+@@ -730,7 +845,7 @@ void decode_run(const std::uint8_t *data, std::uint32_t count, const VertexLayou
+ }
+ 
+ using DecodeRun = void (*)(const std::uint8_t *, std::uint32_t, const VertexLayout &, Vertex *, const float *,
+-                           const float *, std::uint8_t *);
++                           const float *, std::uint8_t *, std::uint8_t *, std::uint8_t *);
+ 
+ template <std::uint32_t WeightType, std::uint32_t NormalType>
+ constexpr std::array<DecodeRun, 4> runs_for_position() {
+@@ -829,7 +944,8 @@ namespace {
+ std::uint32_t decode_vertices_impl(const GuestMemory *memory, std::uint32_t address, const std::uint8_t *data,
+                                    std::uint32_t vertex_type, std::uint32_t count, VertexList &out,
+                                    const float *bone_matrices, const float *bone_columns,
+-                                   std::uint8_t *alpha_summary, bool skin_normals) {
++                                   std::uint8_t *alpha_summary, bool skin_normals,
++                                   std::uint8_t *alpha_min_out = nullptr, std::uint8_t *alpha_max_out = nullptr) {
+     // Field order is weights, texcoords, color, normal, position; every field is
+     // aligned to its component size and the vertex to the largest of them.
+     const std::uint32_t texcoord_type = vertex_type & 3u;
+@@ -854,6 +970,8 @@ std::uint32_t decode_vertices_impl(const GuestMemory *memory, std::uint32_t addr
+     const std::uint32_t position_offset = placement.position_offset;
+     const std::uint32_t stride = placement.stride;
+     if (alpha_summary != nullptr) *alpha_summary = 0u;
++    if (alpha_min_out != nullptr) *alpha_min_out = 255u;
++    if (alpha_max_out != nullptr) *alpha_max_out = 255u;
+     if (stride == 0u || count == 0u) return stride;
+ 
+     float local_bone_mats[8 * 12];
+@@ -896,7 +1014,8 @@ std::uint32_t decode_vertices_impl(const GuestMemory *memory, std::uint32_t addr
+         layout.skin_normals = check_decode ? true : skin_normals;
+         layout.exact_skin_order = check_decode;
+         out.resize(count);
+-        fast_run(data, count, layout, out.data(), bone_matrices, bone_columns, alpha_summary);
++        fast_run(data, count, layout, out.data(), bone_matrices, bone_columns, alpha_summary, alpha_min_out,
++                 alpha_max_out);
+         if (!check_decode) return stride;
+     }
+     ensure_bone_matrices();
+@@ -951,6 +1070,8 @@ std::uint32_t decode_vertices_impl(const GuestMemory *memory, std::uint32_t addr
+ 
+     out.clear();
+     out.reserve(count);
++    std::uint32_t gen_a_min = 255u;
++    std::uint32_t gen_a_max = color_offset != 0xFFFFFFFFu ? 0u : 255u;
+     for (std::uint32_t i = 0; i < count; ++i) {
+         const std::uint32_t base = address + i * stride;
+         Vertex vertex{};
+@@ -967,6 +1088,9 @@ std::uint32_t decode_vertices_impl(const GuestMemory *memory, std::uint32_t addr
+             const std::uint32_t raw = color_component == 2u ? load16(base + color_offset)
+                                                             : load32(base + color_offset);
+             vertex.color = expand_color(raw, color_type);
++            const std::uint32_t a = vertex.color >> 24u;
++            if (a < gen_a_min) gen_a_min = a;
++            if (a > gen_a_max) gen_a_max = a;
+         }
+         if (normal_offset != 0xFFFFFFFFu) {
+             const std::uint32_t component = kComponentSize[normal_type];
+@@ -1037,22 +1161,300 @@ std::uint32_t decode_vertices_impl(const GuestMemory *memory, std::uint32_t addr
+             std::cout << "[decode-check] " << c << " runs compared, " << differed.load(std::memory_order_relaxed)
+                       << " differed" << std::endl;
+     }
++    if (count == 0u) {
++        gen_a_min = 255u;
++        gen_a_max = 255u;
++    }
++    if (alpha_min_out != nullptr) *alpha_min_out = static_cast<std::uint8_t>(gen_a_min);
++    if (alpha_max_out != nullptr) *alpha_max_out = static_cast<std::uint8_t>(gen_a_max);
++    if (alpha_summary != nullptr) {
++        *alpha_summary = gen_a_min == 255u ? 1u : (gen_a_max == 0u && count != 0u ? 3u : 2u);
++    }
+     return stride;
+ }
+ 
+ std::uint32_t decode_vertices_with_raw(const GuestMemory &memory, std::uint32_t address, const std::uint8_t *raw_hint,
+                                        std::uint32_t vertex_type, std::uint32_t count, VertexList &out,
+                                        const float *bone_matrices, std::uint8_t *alpha_summary, bool skin_normals,
+-                                       const float *bone_columns = nullptr) {
++                                       const float *bone_columns = nullptr,
++                                       std::uint8_t *alpha_min_out = nullptr, std::uint8_t *alpha_max_out = nullptr) {
+     const std::uint32_t stride = placement_for(vertex_type).stride;
+     if (alpha_summary != nullptr) *alpha_summary = 0u;
++    if (alpha_min_out != nullptr) *alpha_min_out = 255u;
++    if (alpha_max_out != nullptr) *alpha_max_out = 255u;
+     if (stride == 0u || count == 0u) return stride;
+     // Resolve the whole vertex run once and read it directly; a run that is not
+     // contiguous in host memory falls back to checked loads.
+     const std::uint8_t *data =
+         raw_hint != nullptr ? raw_hint : memory.raw_pointer(address, static_cast<std::size_t>(count) * stride);
+     return decode_vertices_impl(&memory, address, data, vertex_type, count, out, bone_matrices, bone_columns,
+-                                alpha_summary, skin_normals);
++                                alpha_summary, skin_normals, alpha_min_out, alpha_max_out);
++}
++
++template <std::uint32_t WeightType, std::uint32_t NormalType, std::uint32_t PositionType>
++void decode_compact_run(const std::uint8_t *data, std::uint32_t count, const VertexLayout &vlayout,
++                        VertexLayoutKind layout_kind, std::uint8_t *out_bytes,
++                        std::uint8_t &alpha_summary, std::uint8_t &alpha_min, std::uint8_t &alpha_max,
++                        float uv_bounds[4]) {
++    constexpr std::uint32_t normal_size = kFieldSize[NormalType];
++    constexpr std::uint32_t position_size = kFieldSize[PositionType];
++    const std::uint32_t texcoord_type = vlayout.texcoord_type;
++    const std::uint32_t texcoord_size = kFieldSize[texcoord_type];
++    const float texcoord_scale = texcoord_type == 1u ? 1.0f / 128.0f
++                                                     : (texcoord_type == 2u ? 1.0f / 32768.0f : 1.0f);
++    constexpr float normal_scale = NormalType == 1u ? 1.0f / 128.0f : (NormalType == 2u ? 1.0f / 32768.0f : 1.0f);
++    constexpr float position_scale = PositionType == 1u ? 1.0f / 128.0f : (PositionType == 2u ? 1.0f / 32768.0f : 1.0f);
++    const std::uint32_t color_type = vlayout.color_type;
++    const bool has_texcoord = vlayout.texcoord_offset != kNoField;
++    const bool has_color = vlayout.color_offset != kNoField;
++    const bool write_normal = vertex_layout_is_lit(layout_kind);
++    const std::uint8_t skin_bones = vertex_layout_skin_bones(layout_kind);
++    const std::uint32_t weight_count = std::min(vlayout.weight_count, static_cast<std::uint32_t>(skin_bones));
++    const std::uint32_t in_stride = vlayout.stride;
++    const std::uint32_t out_stride = vertex_layout_stride(layout_kind);
++    const std::uint32_t uv_off = vertex_layout_uv_offset(layout_kind);
++    const std::uint32_t col_off = vertex_layout_color_offset(layout_kind);
++    const std::uint32_t w0_off = vertex_layout_weights0_offset(layout_kind);
++    const std::uint32_t in_pos_off = vlayout.position_offset;
++    const std::uint32_t in_norm_off = vlayout.normal_offset;
++    const std::uint32_t in_uv_off = vlayout.texcoord_offset;
++    const std::uint32_t in_col_off = vlayout.color_offset;
++    const std::uint32_t in_w_off = vlayout.weight_offset;
++
++    std::uint32_t a_min = 255u;
++    std::uint32_t a_max = has_color ? 0u : 255u;
++    float u_min = has_texcoord ? std::numeric_limits<float>::infinity() : 0.0f;
++    float u_max = has_texcoord ? -std::numeric_limits<float>::infinity() : 0.0f;
++    float v_min = has_texcoord ? std::numeric_limits<float>::infinity() : 0.0f;
++    float v_max = has_texcoord ? -std::numeric_limits<float>::infinity() : 0.0f;
++
++    const std::uint8_t *src = data;
++    std::uint8_t *dst = out_bytes;
++    for (std::uint32_t i = 0u; i < count; ++i, src += in_stride, dst += out_stride) {
++        {
++            const std::uint8_t *at = src + in_pos_off;
++            float pos[3];
++            if constexpr (PositionType == 3u) {
++                std::memcpy(pos, at, 12u);
++            } else {
++                pos[0] = read_field<PositionType, true>(at) * position_scale;
++                pos[1] = read_field<PositionType, true>(at + position_size) * position_scale;
++                pos[2] = read_field<PositionType, true>(at + 2u * position_size) * position_scale;
++            }
++            std::memcpy(dst, pos, 12u);
++        }
++        if (write_normal) {
++            float norm[3];
++            if constexpr (NormalType != 0u) {
++                const std::uint8_t *at = src + in_norm_off;
++                if constexpr (NormalType == 3u) {
++                    std::memcpy(norm, at, 12u);
++                } else {
++                    norm[0] = read_field<NormalType, true>(at) * normal_scale;
++                    norm[1] = read_field<NormalType, true>(at + normal_size) * normal_scale;
++                    norm[2] = read_field<NormalType, true>(at + 2u * normal_size) * normal_scale;
++                }
++            } else {
++                norm[0] = 0.0f;
++                norm[1] = 0.0f;
++                norm[2] = 0.0f;
++            }
++            std::memcpy(dst + 12u, norm, 12u);
++        }
++        {
++            float uv[2];
++            if (has_texcoord) {
++                const std::uint8_t *at = src + in_uv_off;
++                if (texcoord_type == 2u) {
++                    uv[0] = read_field<2u, false>(at) * texcoord_scale;
++                    uv[1] = read_field<2u, false>(at + 2u) * texcoord_scale;
++                } else if (texcoord_type == 3u) {
++                    std::memcpy(uv, at, 8u);
++                } else {
++                    uv[0] = read_field<1u, false>(at) * texcoord_scale;
++                    uv[1] = read_field<1u, false>(at + texcoord_size) * texcoord_scale;
++                }
++                if (uv[0] < u_min) u_min = uv[0];
++                if (uv[0] > u_max) u_max = uv[0];
++                if (uv[1] < v_min) v_min = uv[1];
++                if (uv[1] > v_max) v_max = uv[1];
++            } else {
++                uv[0] = 0.0f;
++                uv[1] = 0.0f;
++            }
++            std::memcpy(dst + uv_off, uv, 8u);
++        }
++        {
++            std::uint32_t c = 0xFFFFFFFFu;
++            if (has_color) {
++                const std::uint8_t *at = src + in_col_off;
++                if (color_type == 7u) {
++                    c = read_raw<std::uint32_t>(at);
++                } else {
++                    c = expand_color(read_raw<std::uint16_t>(at), color_type);
++                }
++                const std::uint32_t a = c >> 24u;
++                if (a < a_min) a_min = a;
++                if (a > a_max) a_max = a;
++            }
++            std::memcpy(dst + col_off, &c, 4u);
++        }
++        if (skin_bones != 0u) {
++            if constexpr (WeightType != 0u) {
++                const std::uint8_t *w_at = src + in_w_off;
++#if defined(__vita__)
++                std::uint16_t w_out[8];
++                for (std::uint32_t b = 0u; b < weight_count; ++b) {
++                    if constexpr (WeightType == 1u) {
++                        w_out[b] = kU8WeightToF16[w_at[b]];
++                    } else if constexpr (WeightType == 2u) {
++                        const std::uint16_t raw_w = read_raw<std::uint16_t>(w_at + b * 2u);
++                        w_out[b] = raw_w == 0u ? 0u
++                                               : (raw_w == 32768u
++                                                      ? 0x3C00u
++                                                      : float_to_f16(static_cast<float>(raw_w) * (1.0f / 32768.0f)));
++                    } else {
++                        w_out[b] = float_to_f16(read_raw<float>(w_at + b * 4u));
++                    }
++                }
++                for (std::uint32_t b = weight_count; b < skin_bones; ++b) w_out[b] = 0u;
++                std::memcpy(dst + w0_off, w_out, static_cast<std::size_t>(skin_bones) * 2u);
++#else
++                float w_out[8];
++                for (std::uint32_t b = 0u; b < weight_count; ++b) {
++                    if constexpr (WeightType == 1u) {
++                        w_out[b] = static_cast<float>(w_at[b]) * (1.0f / 128.0f);
++                    } else if constexpr (WeightType == 2u) {
++                        w_out[b] = static_cast<float>(read_raw<std::uint16_t>(w_at + b * 2u)) * (1.0f / 32768.0f);
++                    } else {
++                        w_out[b] = read_raw<float>(w_at + b * 4u);
++                    }
++                }
++                for (std::uint32_t b = weight_count; b < skin_bones; ++b) w_out[b] = 0.0f;
++                std::memcpy(dst + w0_off, w_out, static_cast<std::size_t>(skin_bones) * 4u);
++#endif
++            } else {
++#if defined(__vita__)
++                std::memset(dst + w0_off, 0, static_cast<std::size_t>(skin_bones) * 2u);
++#else
++                std::memset(dst + w0_off, 0, static_cast<std::size_t>(skin_bones) * 4u);
++#endif
++            }
++        }
++    }
++    if (count == 0u) {
++        a_min = 255u;
++        a_max = 255u;
++    }
++    if (u_min > u_max) {
++        u_min = 0.0f;
++        u_max = 0.0f;
++    }
++    if (v_min > v_max) {
++        v_min = 0.0f;
++        v_max = 0.0f;
++    }
++    alpha_min = static_cast<std::uint8_t>(a_min);
++    alpha_max = static_cast<std::uint8_t>(a_max);
++    alpha_summary = (a_min == 255u) ? 1u : ((a_max == 0u && count != 0u) ? 3u : 2u);
++    uv_bounds[0] = u_min;
++    uv_bounds[1] = u_max;
++    uv_bounds[2] = v_min;
++    uv_bounds[3] = v_max;
++}
++
++using CompactDecodeRun = void (*)(const std::uint8_t *, std::uint32_t, const VertexLayout &, VertexLayoutKind,
++                                  std::uint8_t *, std::uint8_t &, std::uint8_t &, std::uint8_t &, float[4]);
++
++template <std::uint32_t WeightType, std::uint32_t NormalType>
++constexpr std::array<CompactDecodeRun, 4> compact_runs_for_position() {
++    return {nullptr, &decode_compact_run<WeightType, NormalType, 1u>,
++            &decode_compact_run<WeightType, NormalType, 2u>, &decode_compact_run<WeightType, NormalType, 3u>};
++}
++
++template <std::uint32_t WeightType>
++constexpr std::array<std::array<CompactDecodeRun, 4>, 4> compact_runs_for_normal() {
++    return {compact_runs_for_position<WeightType, 0u>(), compact_runs_for_position<WeightType, 1u>(),
++            compact_runs_for_position<WeightType, 2u>(), compact_runs_for_position<WeightType, 3u>()};
++}
++
++constexpr std::array<std::array<std::array<CompactDecodeRun, 4>, 4>, 4> kCompactRuns{
++    compact_runs_for_normal<0u>(), compact_runs_for_normal<1u>(), compact_runs_for_normal<2u>(),
++    compact_runs_for_normal<3u>()};
++
++std::uint32_t decode_vertices_compact(const std::uint8_t *raw_data, std::uint32_t vertex_type, std::uint32_t count,
++                                      VertexLayoutKind layout_kind, CompactVertexBytes &out,
++                                      const float *bone_matrices, const float *bone_columns,
++                                      std::uint8_t &alpha_summary, std::uint8_t &alpha_min, std::uint8_t &alpha_max,
++                                      float uv_bounds[4]) {
++    const std::uint32_t texcoord_type = vertex_type & 3u;
++    const std::uint32_t color_type = (vertex_type >> 2u) & 7u;
++    const std::uint32_t normal_type = (vertex_type >> 5u) & 3u;
++    const std::uint32_t position_type = (vertex_type >> 7u) & 3u;
++    const std::uint32_t weight_type = (vertex_type >> 9u) & 3u;
++    const std::uint32_t weight_count = ((vertex_type >> 14u) & 7u) + 1u;
++    const std::uint32_t morph_count = ((vertex_type >> 18u) & 7u) + 1u;
++    const CachedPlacement &placement = placement_for(vertex_type);
++    const std::uint32_t stride = placement.stride;
++    alpha_summary = 0u;
++    alpha_min = 255u;
++    alpha_max = 255u;
++    uv_bounds[0] = uv_bounds[1] = uv_bounds[2] = uv_bounds[3] = 0.0f;
++    if (raw_data == nullptr || stride == 0u || count == 0u || morph_count != 1u || position_type == 0u) {
++        return count == 0u ? stride : 0u;
++    }
++
++    const std::uint32_t out_stride = vertex_layout_stride(layout_kind);
++    const bool is_lit = vertex_layout_is_lit(layout_kind);
++    const std::uint8_t skin_bones = vertex_layout_skin_bones(layout_kind);
++    if (weight_type != 0u && skin_bones == 0u && (bone_matrices != nullptr || bone_columns != nullptr)) {
++        VertexList tmp;
++        const std::uint32_t decoded_stride = decode_vertices_impl(
++            nullptr, 0u, raw_data, vertex_type, count, tmp, bone_matrices, bone_columns,
++            &alpha_summary, is_lit, &alpha_min, &alpha_max);
++        if (decoded_stride == 0u || tmp.size() != count) return 0u;
++        out.resize(static_cast<std::size_t>(count) * out_stride);
++        std::uint8_t *dst = out.data();
++        const std::uint32_t uv_off = vertex_layout_uv_offset(layout_kind);
++        const std::uint32_t col_off = vertex_layout_color_offset(layout_kind);
++        float u_min = std::numeric_limits<float>::infinity();
++        float u_max = -std::numeric_limits<float>::infinity();
++        float v_min = std::numeric_limits<float>::infinity();
++        float v_max = -std::numeric_limits<float>::infinity();
++        for (std::uint32_t i = 0u; i < count; ++i, dst += out_stride) {
++            const Vertex &v = tmp[i];
++            std::memcpy(dst, v.position.data(), 12u);
++            if (is_lit) std::memcpy(dst + 12u, v.normal.data(), 12u);
++            std::memcpy(dst + uv_off, v.texcoord.data(), 8u);
++            std::memcpy(dst + col_off, &v.color, 4u);
++            if (v.texcoord[0] < u_min) u_min = v.texcoord[0];
++            if (v.texcoord[0] > u_max) u_max = v.texcoord[0];
++            if (v.texcoord[1] < v_min) v_min = v.texcoord[1];
++            if (v.texcoord[1] > v_max) v_max = v.texcoord[1];
++        }
++        uv_bounds[0] = u_min <= u_max ? u_min : 0.0f;
++        uv_bounds[1] = u_min <= u_max ? u_max : 0.0f;
++        uv_bounds[2] = v_min <= v_max ? v_min : 0.0f;
++        uv_bounds[3] = v_min <= v_max ? v_max : 0.0f;
++        return decoded_stride;
++    }
++
++    const std::uint32_t eff_normal = is_lit ? normal_type : 0u;
++    const CompactDecodeRun run = kCompactRuns[weight_type][eff_normal][position_type];
++    if (run == nullptr) return 0u;
++    VertexLayout vlayout{};
++    vlayout.texcoord_type = texcoord_type;
++    vlayout.color_type = color_type;
++    vlayout.weight_count = weight_count;
++    vlayout.weight_offset = placement.weight_offset;
++    vlayout.texcoord_offset = placement.texcoord_offset;
++    vlayout.color_offset = placement.color_offset;
++    vlayout.normal_offset = placement.normal_offset;
++    vlayout.position_offset = placement.position_offset;
++    vlayout.stride = stride;
++    out.resize(static_cast<std::size_t>(count) * out_stride);
++    run(raw_data, count, vlayout, layout_kind, out.data(), alpha_summary, alpha_min, alpha_max, uv_bounds);
++    return stride;
+ }
+ 
+ } // namespace
+@@ -1131,21 +1533,26 @@ inline void GeState::store_matrix_value(std::uint32_t command, std::uint32_t dat
+     static constexpr std::uint8_t k3x4Map[12] = {0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14};
+     const auto store_3x4 = [&](std::array<float, 16> &matrix, std::uint32_t &index) {
+         if (index < 12u) {
+-            set(matrix[k3x4Map[index]], value);
+             if (matrix[15] != 1.0f) {
+                 set(matrix[3], 0.0f);
+                 set(matrix[7], 0.0f);
+                 set(matrix[11], 0.0f);
+                 set(matrix[15], 1.0f);
+             }
++            set(matrix[k3x4Map[index]], value);
+         }
+         ++index;
+     };
+     switch (command) {
+     case kBoneMatrixData:
+-        if (bone_write_index_ < bone_matrices_.size()) bone_matrices_[bone_write_index_] = value;
++        if (bone_write_index_ < bone_matrices_.size()) {
++            float &slot = bone_matrices_[bone_write_index_];
++            if (std::bit_cast<std::uint32_t>(slot) != std::bit_cast<std::uint32_t>(value)) {
++                slot = value;
++                if (++bone_serial_ == 0u) bone_serial_ = 1u;
++            }
++        }
+         ++bone_write_index_;
+-        if (++bone_serial_ == 0u) bone_serial_ = 1u;
+         break;
+     case kWorldMatrixData: store_3x4(world_, world_write_index_); break;
+     case kViewMatrixData: store_3x4(view_, view_write_index_); break;
+@@ -1559,12 +1966,49 @@ void GeState::fill_draw_state(DrawCall &call) {
+     }
+     call.matrix_version = matrix_version_;
+     call.prepared_vertex_alpha = 0u;  // the call is reused: what a renderer prepared belongs to the previous draw
++    call.raw_vertices = nullptr;
++    call.raw_count = 0u;
++    call.raw_stride = 0u;
++    call.bone_matrices = nullptr;
++    call.bone_columns = nullptr;
++    call.raw_skin_normals = false;
++    call.compact_vertices.clear();
++    call.vertex_count = 0u;
++    call.vertex_layout = VertexLayoutKind::Full40;
++    call.skin_bones = 0u;
++    call.vertex_alpha_min = 0u;
++    call.vertex_alpha_max = 255u;
++    call.vertex_alpha_known = false;
++    call.indices_trusted = false;
++    call.static_mesh_upload = false;
++    call.has_uv_bounds = false;
++    call.bone_serial = 0u;
++    call.bone_rows = nullptr;
++    call.static_mesh_key = 0u;
+     if (texture_matrix_dirty_) {
+         call.texture_matrix = texture_matrix_;
+         texture_matrix_dirty_ = false;
+     }
+ }
+ 
++const float *GeState::refresh_bone_rows() noexcept {
++    if (bone_rows_serial_ != bone_serial_) {
++        const auto sanitize = [](float f) noexcept -> float {
++            const std::uint32_t bits = std::bit_cast<std::uint32_t>(f);
++            return (bits & 0x7F800000u) == 0x7F800000u ? 0.0f : f;
++        };
++        for (std::uint32_t bone = 0u; bone < 8u; ++bone) {
++            const float *m = bone_matrices_.data() + bone * 12u;
++            float *dst = bone_rows_cache_.data() + bone * 12u;
++            dst[0] = sanitize(m[0]);   dst[1] = sanitize(m[3]);  dst[2] = sanitize(m[6]);   dst[3] = sanitize(m[9]);
++            dst[4] = sanitize(m[1]);   dst[5] = sanitize(m[4]);  dst[6] = sanitize(m[7]);   dst[7] = sanitize(m[10]);
++            dst[8] = sanitize(m[2]);   dst[9] = sanitize(m[5]);  dst[10] = sanitize(m[8]);  dst[11] = sanitize(m[11]);
++        }
++        bone_rows_serial_ = bone_serial_;
++    }
++    return bone_rows_cache_.data();
++}
++
+ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
+     const std::uint32_t count = data & 0xFFFFu;
+     const auto primitive = static_cast<PrimitiveType>((data >> 16u) & 7u);
+@@ -1599,15 +2043,118 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
+     static const bool time_ge_vertex = portablekit::env("TIME_GE_VERTEX") != nullptr;
+     std::optional<phase::Scope> vertex_phase;
+     if (time_ge_vertex) vertex_phase.emplace(phase::GeVertex);
++    const std::uint32_t probe = vertex_stride(vertex_type_);
++    if (probe == 0u) return;
++
++    const bool is_indexed = index_type != 0u && index_address_ != 0u;
++    const std::uint32_t index_size = index_type == 1u ? 1u : index_type == 2u ? 2u : 4u;
++    const std::size_t index_bytes = is_indexed ? static_cast<std::size_t>(count) * index_size : 0u;
++    const std::uint8_t *raw_index_ptr = is_indexed ? memory.raw_pointer(index_address_, index_bytes) : nullptr;
++    if (is_indexed && raw_index_ptr == nullptr && !memory.contains(index_address_, index_bytes)) return;
++
++    const bool triangles = primitive == PrimitiveType::Triangles || primitive == PrimitiveType::TriangleStrip ||
++                           primitive == PrimitiveType::TriangleFan;
++    const bool one_morph = ((vertex_type_ >> 18u) & 7u) == 0u;
++    const bool positioned = ((vertex_type_ >> 7u) & 3u) != 0u;
++    const std::uint32_t weight_type = (vertex_type_ >> 9u) & 3u;
++    const std::uint32_t weight_count = ((vertex_type_ >> 14u) & 7u) + 1u;
++    const bool has_weights = weight_type != 0u && !call.through;
++    const bool use_gpu_skin_pre = gpu_skinning_ && compact_decode_ && !call.through && triangles && one_morph &&
++                                  positioned && has_weights && !raw_vertices_ && !raw_also_decoded_;
++    const bool can_compact_pre = compact_decode_ && !call.through && triangles && one_morph && positioned &&
++                                 !raw_vertices_ && !raw_also_decoded_ && (!has_weights || use_gpu_skin_pre);
++    const VertexLayoutKind compact_layout = use_gpu_skin_pre
++        ? ((weight_count <= 4u)
++               ? (lighting_enabled_ ? VertexLayoutKind::Skin4Lit : VertexLayoutKind::Skin4Unlit)
++               : (lighting_enabled_ ? VertexLayoutKind::Skin8Lit : VertexLayoutKind::Skin8Unlit))
++        : (lighting_enabled_ ? VertexLayoutKind::Lit36 : VertexLayoutKind::Unlit24);
++    const bool mat_color_dynamic = !call.has_vertex_color && !lighting_enabled_ && material_color_ != 0xFFFFFFFFu;
++    const std::uint32_t key_idx_addr = is_indexed ? index_address_ : 0u;
++    const std::size_t compact_set_base =
++        (((vertex_address_ >> 4u) ^ (key_idx_addr >> 3u) ^ (vertex_type_ * 2654435761u >> 16u) ^ (count * 131u) ^
++          (static_cast<std::uint32_t>(primitive) * 7919u) ^ (static_cast<std::uint32_t>(compact_layout) * 104729u)) &
++         (kCompactMeshSets - 1u)) *
++        kCompactMeshWays;
++
++    std::uint32_t stride = 0u;
++    bool fast_compact_hit = false;
++    CompactMeshSlot *reupload_slot = nullptr;
++    if (can_compact_pre && static_vbo_dir_ != nullptr && !mat_color_dynamic &&
++        (!is_indexed || (raw_index_ptr != nullptr && index_bytes <= 65536u))) {
++        if (compact_mesh_cache_.empty()) compact_mesh_cache_.resize(kCompactMeshSlots);
++        for (std::size_t w = 0u; w < kCompactMeshWays; ++w) {
++            CompactMeshSlot &slot = compact_mesh_cache_[compact_set_base + w];
++            if (!slot.promoted || slot.address != vertex_address_ || slot.index_address != key_idx_addr ||
++                slot.vertex_type != vertex_type_ || slot.primitive != primitive || slot.count != count ||
++                slot.layout != compact_layout || slot.vertex_count < 16u || slot.vertex_count > 4096u ||
++                slot.static_mesh_key == 0u) {
++                continue;
++            }
++            const std::size_t slot_raw_bytes = static_cast<std::size_t>(probe) * slot.vertex_count;
++            const std::uint8_t *first_vert_ptr =
++                slot_raw_bytes <= 65536u ? memory.raw_pointer(slot.first_address, slot_raw_bytes) : nullptr;
++            if (first_vert_ptr == nullptr) break;
++            const std::uint64_t spot_v = fast_spot4(first_vert_ptr, slot_raw_bytes);
++            const std::uint64_t spot_i = is_indexed ? fast_spot4(raw_index_ptr, index_bytes) : 0u;
++            if (spot_v == slot.fast_spot_v && spot_i == slot.fast_spot_i) {
++                const std::uint8_t next_hit = static_cast<std::uint8_t>((slot.hit_counter + 1u) & 63u);
++                slot.hit_counter = next_hit;
++                bool verified = true;
++                if (next_hit == 0u) {
++                    const std::uint64_t full = compute_mesh_hash(
++                        first_vert_ptr, slot_raw_bytes, is_indexed ? raw_index_ptr : nullptr, index_bytes);
++                    if (full != slot.hash) {
++                        verified = false;
++                        slot.promoted = false;
++                    }
++                }
++                if (verified) {
++                    const std::uint32_t cur_epoch = static_vbo_dir_->epoch.load(std::memory_order_acquire);
++                    const bool gpu_resident =
++                        (cur_epoch == slot.dir_epoch) &&
++                        static_vbo_dir_->is_resident(slot.static_mesh_key) &&
++                        (list_tick_ - slot.last_sent_list <= 128u);
++                    if (gpu_resident) {
++                        call.static_mesh_key = slot.static_mesh_key;
++                        call.static_mesh_upload = false;
++                        call.vertex_layout = compact_layout;
++                        call.vertex_count = slot.vertex_count;
++                        call.indices_trusted = true;
++                        call.vertex_alpha_min = slot.alpha_min;
++                        call.vertex_alpha_max = slot.alpha_max;
++                        call.vertex_alpha_known = true;
++                        call.prepared_vertex_alpha = slot.alpha_summary;
++                        call.has_uv_bounds = true;
++                        std::memcpy(call.static_uv_bounds, slot.uv_bounds, sizeof(slot.uv_bounds));
++                        if (use_gpu_skin_pre) {
++                            call.skin_bones = vertex_layout_skin_bones(compact_layout);
++                            call.bone_serial = bone_serial_;
++                            call.bone_rows = refresh_bone_rows();
++                        }
++                        slot.last_sent_list = list_tick_;
++                        stride = probe;
++                        fast_compact_hit = true;
++                    } else {
++                        // Evicted from GPU static VBO (or awaiting first Core 1 upload): re-decode once and re-upload.
++                        slot.dir_epoch = cur_epoch;
++                        slot.last_sent_list = list_tick_;
++                        reupload_slot = &slot;
++                    }
++                }
++            } else {
++                slot.promoted = false;
++            }
++            break;
++        }
++    }
++
++    if (!fast_compact_hit) {
+     std::uint32_t vertex_count = count;
+     std::uint32_t first_vertex = 0u;
+-    if (index_type != 0u && index_address_ != 0u) {
++    if (is_indexed) {
+         // A list that points its indices outside RAM is malformed; skip the draw
+         // rather than faulting the whole runtime on it.
+-        const std::uint32_t index_size = index_type == 1u ? 1u : index_type == 2u ? 2u : 4u;
+-        const std::size_t index_bytes = static_cast<std::size_t>(count) * index_size;
+-        const std::uint8_t *raw = memory.raw_pointer(index_address_, index_bytes);
+-        if (raw == nullptr && !memory.contains(index_address_, index_bytes)) return;
++        const std::uint8_t *raw = raw_index_ptr;
+         call.indices.resize(count);
+         // Games draw a mesh as many indexed prims into one shared vertex
+         // buffer. Decode only the vertices this prim references, not the
+@@ -1685,38 +2232,133 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
+             vertex_count = count != 0u ? highest - lowest + 1u : 0u;
+         }
+     }
++    call.indices_trusted = !is_indexed || index_type != 3u || vertex_count <= 65536u;
+ 
+-    const std::uint32_t probe = vertex_stride(vertex_type_);
+-    if (probe == 0u) return;
+     const std::uint32_t first_address = vertex_address_ + first_vertex * probe;
+     const std::size_t raw_bytes = static_cast<std::size_t>(probe) * vertex_count;
+     // Resolve contiguous guest vertex pointer once (avoids 2-3 redundant GuestMemory::locate() lookups per draw).
+     const std::uint8_t *resolved_raw = memory.raw_pointer(first_address, raw_bytes);
+     if (resolved_raw == nullptr && !memory.contains(first_address, raw_bytes)) return;
+-    call.raw_vertices = nullptr;
+-    call.raw_count = 0u;
+-    call.raw_stride = 0u;
+-    call.bone_matrices = nullptr;
+-    call.bone_columns = nullptr;
+-    call.raw_skin_normals = false;
+-    std::uint32_t stride = 0u;
+-    const bool triangles = primitive == PrimitiveType::Triangles || primitive == PrimitiveType::TriangleStrip ||
+-                           primitive == PrimitiveType::TriangleFan;
+-    const bool one_morph = ((vertex_type_ >> 18u) & 7u) == 0u;
+-    const bool positioned = ((vertex_type_ >> 7u) & 3u) != 0u;
+     if (raw_vertices_ && !call.through && triangles && one_morph && positioned && vertex_count != 0u) {
+         call.raw_vertices = resolved_raw;
+         if (call.raw_vertices != nullptr) {
+             call.raw_count = vertex_count;
+             call.raw_stride = probe;
++            call.vertex_count = vertex_count;
+             call.bone_matrices = bone_matrices_.data();
+             stride = probe;
+         }
+     }
+     if (call.raw_vertices == nullptr || raw_also_decoded_) {
+-        const bool is_unskinned = ((vertex_type_ >> 9u) & 3u) == 0u || call.through;
+-        const bool has_weights = !is_unskinned;
++        const bool is_unskinned = !has_weights;
+         const bool need_normals = lighting_enabled_ || ((registers_[0xC0u] & 3u) == 2u);
++        const bool use_gpu_skin = use_gpu_skin_pre && resolved_raw != nullptr && call.raw_vertices == nullptr &&
++                                  vertex_count > 0u && vertex_count <= 65535u;
++        const bool use_compact = can_compact_pre && resolved_raw != nullptr && call.raw_vertices == nullptr &&
++                                 vertex_count > 0u && vertex_count <= 65535u && (!has_weights || use_gpu_skin);
++        if (use_compact) {
++            call.vertex_layout = compact_layout;
++            call.vertex_count = vertex_count;
++            if (use_gpu_skin) {
++                call.skin_bones = vertex_layout_skin_bones(compact_layout);
++                call.bone_serial = bone_serial_;
++                call.bone_rows = refresh_bone_rows();
++            }
++            const bool vbo_eligible = static_vbo_dir_ != nullptr && !mat_color_dynamic &&
++                                      vertex_count >= 16u && vertex_count <= 4096u && raw_bytes <= 65536u &&
++                                      (!is_indexed || (raw_index_ptr != nullptr && index_bytes <= 65536u));
++            std::uint8_t alpha_summary = 0u;
++            std::uint8_t alpha_min = 0u;
++            std::uint8_t alpha_max = 255u;
++            float uv_bounds[4]{};
++            stride = decode_vertices_compact(resolved_raw, vertex_type_, vertex_count, compact_layout,
++                                             call.compact_vertices, nullptr, nullptr,
++                                             alpha_summary, alpha_min, alpha_max, uv_bounds);
++            if (stride != 0u) {
++                call.prepared_vertex_alpha = alpha_summary;
++                call.vertex_alpha_min = alpha_min;
++                call.vertex_alpha_max = alpha_max;
++                call.vertex_alpha_known = true;
++                call.has_uv_bounds = true;
++                std::memcpy(call.static_uv_bounds, uv_bounds, sizeof(uv_bounds));
++                if (reupload_slot != nullptr) {
++                    call.static_mesh_key = reupload_slot->static_mesh_key;
++                    call.static_mesh_upload = true;
++                } else if (vbo_eligible) {
++                    if (compact_mesh_cache_.empty()) compact_mesh_cache_.resize(kCompactMeshSlots);
++                    const std::uint64_t spot_v = fast_spot4(resolved_raw, raw_bytes);
++                    const std::uint64_t spot_i = is_indexed ? fast_spot4(raw_index_ptr, index_bytes) : 0u;
++                    CompactMeshSlot *matched = nullptr;
++                    CompactMeshSlot *victim = nullptr;
++                    for (std::size_t w = 0u; w < kCompactMeshWays; ++w) {
++                        CompactMeshSlot &s = compact_mesh_cache_[compact_set_base + w];
++                        if (s.valid && s.address == vertex_address_ && s.first_address == first_address &&
++                            s.index_address == key_idx_addr && s.vertex_type == vertex_type_ &&
++                            s.primitive == primitive && s.count == count && s.vertex_count == vertex_count &&
++                            s.layout == compact_layout) {
++                            matched = &s;
++                            break;
++                        }
++                        if (victim == nullptr) {
++                            victim = &s;
++                        } else if (!s.valid && victim->valid) {
++                            victim = &s;
++                        } else if (victim->valid && !s.promoted && victim->promoted) {
++                            victim = &s;
++                        } else if (s.valid == victim->valid && s.promoted == victim->promoted &&
++                                   s.last_sent_list < victim->last_sent_list) {
++                            victim = &s;
++                        }
++                    }
++                    if (matched != nullptr) {
++                        if (!matched->promoted && spot_v == matched->fast_spot_v && spot_i == matched->fast_spot_i) {
++                            // 2nd matching observation: compute full XXH3 once and promote to GPU static VBO.
++                            const std::uint64_t full_hash = compute_mesh_hash(
++                                resolved_raw, raw_bytes, is_indexed ? raw_index_ptr : nullptr, index_bytes);
++                            matched->hash = full_hash;
++                            matched->static_mesh_key = compute_static_mesh_key(
++                                full_hash, first_address, key_idx_addr, vertex_type_, count, vertex_count,
++                                primitive, compact_layout);
++                            matched->alpha_summary = alpha_summary;
++                            matched->alpha_min = alpha_min;
++                            matched->alpha_max = alpha_max;
++                            std::memcpy(matched->uv_bounds, uv_bounds, sizeof(uv_bounds));
++                            matched->dir_epoch = static_vbo_dir_->epoch.load(std::memory_order_acquire);
++                            matched->last_sent_list = list_tick_;
++                            matched->hit_counter = 1u;
++                            matched->promoted = true;
++                            call.static_mesh_key = matched->static_mesh_key;
++                            call.static_mesh_upload = true;
++                        } else {
++                            // Dynamic mesh (contents changed between draws): update cheap spot check only.
++                            matched->fast_spot_v = spot_v;
++                            matched->fast_spot_i = spot_i;
++                            matched->last_sent_list = list_tick_;
++                            matched->promoted = false;
++                            matched->hit_counter = 0u;
++                        }
++                    } else if (victim != nullptr) {
++                        victim->address = vertex_address_;
++                        victim->first_address = first_address;
++                        victim->index_address = key_idx_addr;
++                        victim->vertex_type = vertex_type_;
++                        victim->count = count;
++                        victim->vertex_count = vertex_count;
++                        victim->primitive = primitive;
++                        victim->layout = compact_layout;
++                        victim->fast_spot_v = spot_v;
++                        victim->fast_spot_i = spot_i;
++                        victim->hash = 0u;
++                        victim->static_mesh_key = 0u;
++                        victim->dir_epoch = 0u;
++                        victim->last_sent_list = list_tick_;
++                        victim->promoted = false;
++                        victim->valid = true;
++                        victim->hit_counter = 0u;
++                    }
++                }
++            }
++        } else {
+         const auto refresh_bone_columns = [&]() noexcept -> const float * {
+             if (bone_columns_serial_ != bone_serial_) {
+                 for (std::uint32_t bone = 0u; bone < 8u; ++bone) {
+@@ -1756,6 +2398,7 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
+             call.raw_vertices = resolved_raw;
+             call.raw_count = vertex_count;
+             call.raw_stride = probe;
++            call.vertex_count = vertex_count;
+             call.bone_matrices = has_weights ? bone_matrices_.data() : nullptr;
+             call.bone_columns = bone_cols;
+             call.raw_skin_normals = need_normals;
+@@ -1767,14 +2410,17 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
+                     ? resolved_raw
+                     : nullptr;
+             bool cache_hit = false;
++            std::uint8_t a_min = 0u;
++            std::uint8_t a_max = 255u;
+             if (raw_ptr != nullptr) {
+                 const std::uint64_t spot = compute_spot_hash(raw_ptr, raw_bytes);
+                 const std::size_t idx =
+                     ((first_address >> 4u) ^ (vertex_type_ * 2654435761u >> 16u) ^ (vertex_count * 131u)) &
+                     (kStaticVertCacheSlots - 1u);
+                 StaticVertSlot &slot = static_vert_cache_[idx];
+-                const bool meta_match = slot.address == first_address && slot.vertex_type == vertex_type_ &&
+-                                        slot.count == vertex_count && slot.spot_hash == spot;
++                const bool meta_match = slot.address == first_address &&
++                                        slot.vertex_type == vertex_type_ && slot.count == vertex_count &&
++                                        slot.spot_hash == spot;
+                 if (meta_match && slot.promoted) {
+                     const std::uint8_t next_hit = static_cast<std::uint8_t>((slot.hit_counter + 1u) & 63u);
+                     slot.hit_counter = next_hit;
+@@ -1785,7 +2431,7 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
+                             verified = false;
+                             stride = decode_vertices_with_raw(memory, first_address, resolved_raw, vertex_type_, vertex_count,
+                                                               call.vertices, bone_matrices_.data(), &call.prepared_vertex_alpha,
+-                                                              need_normals, bone_cols);
++                                                              need_normals, bone_cols, &a_min, &a_max);
+                             slot.hash = full;
+                             slot.spot_hash = spot;
+                             slot.promoted = false;
+@@ -1796,17 +2442,21 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
+                         if (need_normals && !slot.normals_decoded) {
+                             stride = decode_vertices_with_raw(memory, first_address, resolved_raw, vertex_type_, vertex_count,
+                                                               call.vertices, bone_matrices_.data(), &call.prepared_vertex_alpha,
+-                                                              true, bone_cols);
++                                                              true, bone_cols, &a_min, &a_max);
+                             if (stride != 0u && call.vertices.size() == vertex_count) {
+                                 slot.vertices.resize(vertex_count);
+                                 std::memcpy(slot.vertices.data(), call.vertices.data(), vertex_count * sizeof(Vertex));
+                                 slot.alpha_summary = call.prepared_vertex_alpha;
++                                slot.alpha_min = a_min;
++                                slot.alpha_max = a_max;
+                                 slot.normals_decoded = true;
+                             }
+                         } else {
+                             call.vertices.resize(vertex_count);
+                             std::memcpy(call.vertices.data(), slot.vertices.data(), vertex_count * sizeof(Vertex));
+                             call.prepared_vertex_alpha = slot.alpha_summary;
++                            a_min = slot.alpha_min;
++                            a_max = slot.alpha_max;
+                             stride = probe;
+                         }
+                     }
+@@ -1815,12 +2465,14 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
+                     const std::uint64_t full = raw_bytes <= 512u ? spot : XXH3_64bits(raw_ptr, raw_bytes);
+                     stride = decode_vertices_with_raw(memory, first_address, resolved_raw, vertex_type_, vertex_count,
+                                                       call.vertices, bone_matrices_.data(), &call.prepared_vertex_alpha,
+-                                                      need_normals, bone_cols);
++                                                      need_normals, bone_cols, &a_min, &a_max);
+                     if (full == slot.hash) {
+                         if (stride != 0u && call.vertices.size() == vertex_count) {
+                             slot.vertices.resize(vertex_count);
+                             std::memcpy(slot.vertices.data(), call.vertices.data(), vertex_count * sizeof(Vertex));
+                             slot.alpha_summary = call.prepared_vertex_alpha;
++                            slot.alpha_min = a_min;
++                            slot.alpha_max = a_max;
+                             slot.promoted = true;
+                             slot.normals_decoded = need_normals;
+                             slot.hit_counter = 1u;
+@@ -1836,7 +2488,7 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
+                 } else {
+                     stride = decode_vertices_with_raw(memory, first_address, resolved_raw, vertex_type_, vertex_count,
+                                                       call.vertices, bone_matrices_.data(), &call.prepared_vertex_alpha,
+-                                                      need_normals, bone_cols);
++                                                      need_normals, bone_cols, &a_min, &a_max);
+                     slot.address = first_address;
+                     slot.vertex_type = vertex_type_;
+                     slot.count = vertex_count;
+@@ -1851,14 +2503,23 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
+             if (!cache_hit) {
+                 stride = decode_vertices_with_raw(memory, first_address, resolved_raw, vertex_type_, vertex_count,
+                                                   call.vertices, bone_matrices_.data(), &call.prepared_vertex_alpha,
+-                                                  need_normals, bone_cols);
++                                                  need_normals, bone_cols, &a_min, &a_max);
+             }
++            if (stride != 0u && !call.vertices.empty()) {
++                call.vertex_count = static_cast<std::uint32_t>(call.vertices.size());
++                call.vertex_alpha_min = a_min;
++                call.vertex_alpha_max = a_max;
++                call.vertex_alpha_known = true;
++            }
++        }
+         }
+     }
++    }
+     if (split) perf::add_split(perf::Split::Decode, perf::split_ticks() - split_start);
+     decode_scope.reset();
+     vertex_phase.reset();
+-    if (stride == 0u || (call.vertices.empty() && call.raw_vertices == nullptr)) return;
++    const bool has_compact = !call.compact_vertices.empty() || (call.static_mesh_key != 0u && !call.static_mesh_upload);
++    if (stride == 0u || (call.vertices.empty() && call.raw_vertices == nullptr && !has_compact)) return;
+     // A prim leaves VADDR/IADDR alone but advances the pointer it consumed, so
+     // a run of prims can share one setup. An indexed prim consumes indices, not
+     // vertices: advancing the vertex pointer instead walked it off the mesh and
+@@ -1891,7 +2552,7 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
+     }
+ 
+     ++draw_count_;
+-    vertex_count_ += call.raw_vertices != nullptr ? call.raw_count : call.vertices.size();
++    vertex_count_ += call.raw_vertices != nullptr ? call.raw_count : (call.vertex_count != 0u ? call.vertex_count : call.vertices.size());
+     if (draw_sink_) draw_sink_(call);
+ }
+ 
+@@ -2119,6 +2780,8 @@ void GeState::draw_patch(const GuestMemory &memory, std::uint32_t command, std::
+         for (std::uint32_t i = 0; i < u_samples; ++i)
+             for (std::uint32_t j = 0; j + 1u < v_samples; ++j) call.indices.insert(call.indices.end(), {at(i, j), at(i, j + 1u)});
+     }
++    call.vertex_count = static_cast<std::uint32_t>(call.vertices.size());
++    call.indices_trusted = true;
+     ++draw_count_;
+     vertex_count_ += call.vertices.size();
+     if (draw_sink_) draw_sink_(call);
+@@ -2205,6 +2868,7 @@ bool GeState::load_state(const std::uint8_t *data, std::size_t size) {
+ 
+ std::uint32_t GeState::execute(const GuestMemory &memory, std::uint32_t pc, std::uint32_t stall, bool &finished) {
+     finished = false;
++    ++list_tick_;
+     // The trace switches, read once: handle_command() runs for every command word, and a function-local static is a
+     // guarded load with a barrier on ARM each time it is reached.
+     if (!trace_flags_read_) {
+@@ -2364,7 +3028,15 @@ std::uint32_t GeState::execute(const GuestMemory &memory, std::uint32_t pc, std:
+         // window to eliminate switch/fetch overhead on 96-word bone uploads and 12/16-word matrix uploads.
+         case kBoneMatrixData: {
+             std::uint32_t last_data = data;
+-            if (bone_write_index_ < bone_matrices_.size()) bone_matrices_[bone_write_index_] = decode_float24(data);
++            bool changed = false;
++            if (bone_write_index_ < bone_matrices_.size()) {
++                const float value = decode_float24(data);
++                float &slot = bone_matrices_[bone_write_index_];
++                if (std::bit_cast<std::uint32_t>(slot) != std::bit_cast<std::uint32_t>(value)) {
++                    slot = value;
++                    changed = true;
++                }
++            }
+             ++bone_write_index_;
+             if (window != nullptr && !dump) {
+                 std::uint32_t extra = 0u;
+@@ -2373,7 +3045,14 @@ std::uint32_t GeState::execute(const GuestMemory &memory, std::uint32_t pc, std:
+                     std::memcpy(&next_word, window + (pc - window_base), sizeof(next_word));
+                     if ((next_word >> 24u) != kBoneMatrixData) break;
+                     last_data = next_word & 0x00FFFFFFu;
+-                    if (bone_write_index_ < bone_matrices_.size()) bone_matrices_[bone_write_index_] = decode_float24(last_data);
++                    if (bone_write_index_ < bone_matrices_.size()) {
++                        const float value = decode_float24(last_data);
++                        float &slot = bone_matrices_[bone_write_index_];
++                        if (std::bit_cast<std::uint32_t>(slot) != std::bit_cast<std::uint32_t>(value)) {
++                            slot = value;
++                            changed = true;
++                        }
++                    }
+                     ++bone_write_index_;
+                     pc += 4u;
+                     ++steps;
+@@ -2381,7 +3060,7 @@ std::uint32_t GeState::execute(const GuestMemory &memory, std::uint32_t pc, std:
+                 }
+                 if (trace_command_counts_) [[unlikely]] command_counts_[kBoneMatrixData] += extra;
+             }
+-            if (++bone_serial_ == 0u) bone_serial_ = 1u;
++            if (changed && ++bone_serial_ == 0u) bone_serial_ = 1u;
+             registers_[kBoneMatrixData] = last_data;
+             continue;
+         }
+diff --git a/host/gpu/ge_state.hpp b/host/gpu/ge_state.hpp
+index 7b36105..7879ce8 100644
+--- a/host/gpu/ge_state.hpp
++++ b/host/gpu/ge_state.hpp
+@@ -3,6 +3,7 @@
+ #include "psprecomp/guest_memory.hpp"
+ 
+ #include <array>
++#include <atomic>
+ #include <cstdint>
+ #include <functional>
+ #include <memory>
+@@ -64,6 +65,74 @@ template <typename T, typename U>
+ bool operator==(const UninitializedAllocator<T> &, const UninitializedAllocator<U> &) noexcept { return true; }
+ using VertexList = std::vector<Vertex, UninitializedAllocator<Vertex>>;
+ 
++enum class VertexLayoutKind : std::uint8_t {
++    Full40 = 0,
++    Lit36 = 1,
++    Unlit24 = 2,
++    Skin4Lit = 3,
++    Skin4Unlit = 4,
++    Skin8Lit = 5,
++    Skin8Unlit = 6,
++    Count = 7,
++};
++
++[[nodiscard]] constexpr std::uint32_t vertex_layout_stride(VertexLayoutKind kind) noexcept {
++#if defined(__vita__)
++    constexpr std::uint32_t kWeight4Bytes = 8u;
++#else
++    constexpr std::uint32_t kWeight4Bytes = 16u;
++#endif
++    switch (kind) {
++    case VertexLayoutKind::Full40:     return static_cast<std::uint32_t>(sizeof(Vertex));
++    case VertexLayoutKind::Lit36:      return 36u;
++    case VertexLayoutKind::Unlit24:    return 24u;
++    case VertexLayoutKind::Skin4Lit:   return 36u + kWeight4Bytes;
++    case VertexLayoutKind::Skin4Unlit: return 24u + kWeight4Bytes;
++    case VertexLayoutKind::Skin8Lit:   return 36u + 2u * kWeight4Bytes;
++    case VertexLayoutKind::Skin8Unlit: return 24u + 2u * kWeight4Bytes;
++    default:                           return static_cast<std::uint32_t>(sizeof(Vertex));
++    }
++}
++[[nodiscard]] constexpr bool vertex_layout_is_lit(VertexLayoutKind kind) noexcept {
++    return kind == VertexLayoutKind::Lit36 || kind == VertexLayoutKind::Skin4Lit || kind == VertexLayoutKind::Skin8Lit;
++}
++[[nodiscard]] constexpr std::uint8_t vertex_layout_skin_bones(VertexLayoutKind kind) noexcept {
++    if (kind == VertexLayoutKind::Skin4Lit || kind == VertexLayoutKind::Skin4Unlit) return 4u;
++    if (kind == VertexLayoutKind::Skin8Lit || kind == VertexLayoutKind::Skin8Unlit) return 8u;
++    return 0u;
++}
++[[nodiscard]] constexpr std::uint32_t vertex_layout_uv_offset(VertexLayoutKind kind) noexcept {
++    if (kind == VertexLayoutKind::Full40) return 28u;
++    return vertex_layout_is_lit(kind) ? 24u : 12u;
++}
++[[nodiscard]] constexpr std::uint32_t vertex_layout_color_offset(VertexLayoutKind kind) noexcept {
++    if (kind == VertexLayoutKind::Full40) return 36u;
++    return vertex_layout_is_lit(kind) ? 32u : 20u;
++}
++[[nodiscard]] constexpr std::uint32_t vertex_layout_weights0_offset(VertexLayoutKind kind) noexcept {
++    return vertex_layout_is_lit(kind) ? 36u : 24u;
++}
++
++using CompactVertexBytes = std::vector<std::uint8_t, UninitializedAllocator<std::uint8_t>>;
++
++struct StaticVboDirectory {
++    static constexpr std::size_t kSets = 512u;
++    static constexpr std::size_t kWays = 4u;
++    static constexpr std::size_t kSetMask = kSets - 1u;
++    static constexpr std::size_t kSlots = kSets * kWays;
++    static constexpr std::size_t kMask = kSlots - 1u;
++    std::atomic<std::uint32_t> epoch{1u};
++    std::array<std::atomic<std::uint64_t>, kSlots> resident_key{};
++
++    [[nodiscard]] bool is_resident(std::uint64_t key) const noexcept {
++        const std::size_t base = (static_cast<std::size_t>(key) & kSetMask) * kWays;
++        for (std::size_t w = 0u; w < kWays; ++w) {
++            if (resident_key[base + w].load(std::memory_order_acquire) == key) return true;
++        }
++        return false;
++    }
++};
++
+ struct TextureState {
+     bool enabled{};
+     std::uint32_t address{};
+@@ -246,6 +315,20 @@ struct DrawCall {
+     const float *bone_matrices{};
+     const float *bone_columns{};
+     bool raw_skin_normals{};
++    CompactVertexBytes compact_vertices;
++    std::uint32_t vertex_count{};
++    VertexLayoutKind vertex_layout{VertexLayoutKind::Full40};
++    std::uint8_t skin_bones{};           // 0 = none/CPU-skinned, 4 = kSkin4 (u_bones[12]), 8 = kSkin8 (u_bones[24])
++    std::uint8_t vertex_alpha_min{0u};
++    std::uint8_t vertex_alpha_max{255u};
++    bool vertex_alpha_known{false};
++    bool indices_trusted{false};
++    bool static_mesh_upload{false};
++    bool has_uv_bounds{false};
++    std::uint32_t bone_serial{};
++    const float *bone_rows{};            // 12 vec4 (48 floats) for skin_bones==4, 24 vec4 (96 floats) for 8
++    std::uint64_t static_mesh_key{};
++    float static_uv_bounds[4]{};         // [u_min, u_max, v_min, v_max] in decoded vertex UV space
+ };
+ 
+ // Where each field of a vertex of `vertex_type` lies in its bytes, as
+@@ -313,6 +396,9 @@ public:
+         raw_also_decoded_ = also_decode;
+     }
+     void set_defer_raw_decode(bool on) noexcept { defer_raw_decode_ = on; }
++    void set_compact_decode(bool on) noexcept { compact_decode_ = on; }
++    void set_gpu_skinning(bool on) noexcept { gpu_skinning_ = on; }
++    void set_static_vbo_directory(const StaticVboDirectory *dir) noexcept { static_vbo_dir_ = dir; }
+ 
+     // Runs commands from `pc` until `stall` (0 = no stall) or END. Returns the
+     // address execution stopped at; `finished` reports whether the list ended.
+@@ -367,13 +453,14 @@ private:
+     void draw_primitive(const GuestMemory &memory, std::uint32_t data);
+     // Copies the state every draw is made with into call_.
+     void fill_draw_state(DrawCall &call);
++    // Transposes bone_matrices_ into 3x4 row vec4s (24 vec4s) for GPU skinning.
++    [[nodiscard]] const float *refresh_bone_rows() noexcept;
+     // BEZIER and SPLINE: tessellates the surface the control points describe
+     // and draws it as triangles (or lines or points, as PATCHPRIMITIVE says).
+     void draw_patch(const GuestMemory &memory, std::uint32_t command, std::uint32_t data);
+ 
+-    // Direct-mapped cache of decoded static unskinned geometry (buildings, streets, props). Requires two matching
+-    // XXH3_64bits hashes before caching so dynamic particle/UI buffers never pollute the cache.
+-    // Hardware A/B verified on PS Vita Core 2: saves ~2.6 ms/frame (+4-5 fps) in Mission 1 combat.
++    // Direct-mapped cache of decoded Full40 fallback static geometry.
++    // Requires two matching XXH3_64bits hashes before caching so dynamic particle/UI buffers never pollute the cache.
+     struct StaticVertSlot {
+         std::uint32_t address{};
+         std::uint32_t vertex_type{};
+@@ -381,13 +468,45 @@ private:
+         std::uint64_t hash{};
+         std::uint64_t spot_hash{};
+         std::uint8_t alpha_summary{};
++        std::uint8_t alpha_min{0u};
++        std::uint8_t alpha_max{255u};
+         std::uint8_t hit_counter{};
+         bool promoted{};
+         bool normals_decoded{};
+         VertexList vertices;
+     };
+-    static constexpr std::size_t kStaticVertCacheSlots = 128u;
++    static constexpr std::size_t kStaticVertCacheSlots = 256u;
+     std::array<StaticVertSlot, kStaticVertCacheSlots> static_vert_cache_{};
++
++    // 4-way set-associative metadata-only cache for compact/GPU-skinned static VBOs (512 sets x 4 ways = 2048 slots).
++    // Holds no vertex/index copies on Core 2 (zero walker-arena bloat); on rare GPU eviction, falls through to re-decode once.
++    struct CompactMeshSlot {
++        std::uint32_t address{};
++        std::uint32_t first_address{};
++        std::uint32_t index_address{};
++        std::uint32_t vertex_type{};
++        std::uint32_t count{};
++        std::uint32_t vertex_count{};
++        std::uint32_t dir_epoch{};
++        std::uint64_t hash{};
++        std::uint64_t fast_spot_v{};
++        std::uint64_t fast_spot_i{};
++        std::uint64_t static_mesh_key{};
++        std::uint64_t last_sent_list{};
++        float uv_bounds[4]{};
++        PrimitiveType primitive{};
++        VertexLayoutKind layout{VertexLayoutKind::Full40};
++        std::uint8_t alpha_summary{};
++        std::uint8_t alpha_min{0u};
++        std::uint8_t alpha_max{255u};
++        std::uint8_t hit_counter{};
++        bool promoted{};
++        bool valid{};
++    };
++    static constexpr std::size_t kCompactMeshSets = 512u;
++    static constexpr std::size_t kCompactMeshWays = 4u;
++    static constexpr std::size_t kCompactMeshSlots = kCompactMeshSets * kCompactMeshWays;
++    std::vector<CompactMeshSlot> compact_mesh_cache_;
+     bool (*skip_fn_)(void *){nullptr};
+     void *skip_ctx_{nullptr};
+     bool trace_lighting_draw_{false};
+@@ -453,6 +572,12 @@ private:
+     bool raw_vertices_{};
+     bool raw_also_decoded_{};
+     bool defer_raw_decode_{};
++    bool compact_decode_{false};
++    bool gpu_skinning_{false};
++    const StaticVboDirectory *static_vbo_dir_{nullptr};
++    std::uint64_t list_tick_{0u};
++    alignas(16) std::array<float, 96> bone_rows_cache_{};
++    std::uint32_t bone_rows_serial_{0u};
+ };
+ 
+ // Copies the game makes out of VRAM with the DMA controller, remembered for
+diff --git a/host/gpu/gl/gl_platform.h b/host/gpu/gl/gl_platform.h
+index 54834a9..7aabeb7 100644
+--- a/host/gpu/gl/gl_platform.h
++++ b/host/gpu/gl/gl_platform.h
+@@ -23,6 +23,9 @@ static inline void glBlendColor(GLfloat, GLfloat, GLfloat, GLfloat) {}
+ #include <GLES2/gl2.h>
+ #include <GLES2/gl2ext.h>
+ #endif
++#ifndef GL_HALF_FLOAT_OES
++#define GL_HALF_FLOAT_OES 0x8D61
++#endif
+ 
+ #include <cstddef>
+ #include <cstdint>
+@@ -85,6 +88,23 @@ inline void buffer_use_mapped(GLenum target, const void *data) {
+     (void)data;
+ #endif
+ }
++// Persistent GPU-visible RAM allocations (vitaGL VGL_MEM_RAM, USER_RW_UNCACHE) for cached static vertex/index buffers.
++// Avoids CDRAM contention with textures and render targets. Returns nullptr on platforms without mapped GPU RAM.
++inline void *alloc_static_gpu(std::size_t bytes) {
++#if defined(__vita__)
++    return bytes != 0u ? vglAlloc(static_cast<uint32_t>(bytes), VGL_MEM_RAM) : nullptr;
++#else
++    (void)bytes;
++    return nullptr;
++#endif
++}
++inline void free_static_gpu(void *ptr) {
++#if defined(__vita__)
++    if (ptr != nullptr) vglFree(ptr);
++#else
++    (void)ptr;
++#endif
++}
+ #if defined(__vita__)
+ void scratch_mark_dirty(const void *ptr, std::size_t bytes);
+ [[nodiscard]] bool has_cached_stream() noexcept;
+diff --git a/host/gpu/gl/gl_post.inc b/host/gpu/gl/gl_post.inc
+index 8a5bc0e..4e63659 100644
+--- a/host/gpu/gl/gl_post.inc
++++ b/host/gpu/gl/gl_post.inc
+@@ -790,6 +790,7 @@
+             variant_names.push_back("overlay:ui");
+         }
+         client_arrays();   // the canvas draws from client arrays
++        disable_skin_attribs_on_vao0();
+         canvas.begin(width, height, top_is_clip_top);
+         if (menu && overlay_paint) overlay_paint(canvas);
+         // The game is paused while the panel is open, so the counter would only show stale numbers under it.
+@@ -958,13 +959,42 @@
+     void check_uv_coverage(TextureEntry &entry, const DrawCall &call) {
+         const TextureState &texture = call.texture;
+         float u_min = 1.0e9f, u_max = -1.0e9f, v_min = 1.0e9f, v_max = -1.0e9f;
+-        for (const Vertex &vertex : call.vertices) {
+-            const float u = vertex.texcoord[0] * texture.scale_u + texture.offset_u;
+-            const float v = vertex.texcoord[1] * texture.scale_v + texture.offset_v;
+-            u_min = std::min(u_min, u);
+-            u_max = std::max(u_max, u);
+-            v_min = std::min(v_min, v);
+-            v_max = std::max(v_max, v);
++        if (call.has_uv_bounds) {
++            const float u0 = call.static_uv_bounds[0] * texture.scale_u + texture.offset_u;
++            const float u1 = call.static_uv_bounds[1] * texture.scale_u + texture.offset_u;
++            const float v0 = call.static_uv_bounds[2] * texture.scale_v + texture.offset_v;
++            const float v1 = call.static_uv_bounds[3] * texture.scale_v + texture.offset_v;
++            u_min = std::min(u0, u1);
++            u_max = std::max(u0, u1);
++            v_min = std::min(v0, v1);
++            v_max = std::max(v0, v1);
++        } else if (!call.compact_vertices.empty() && call.vertex_count != 0u) {
++            const std::size_t stride = vertex_layout_stride(call.vertex_layout);
++            const std::size_t uv_off = vertex_layout_uv_offset(call.vertex_layout);
++            const std::size_t n = std::min<std::size_t>(call.vertex_count, call.compact_vertices.size() / stride);
++            if (n == 0u) return;
++            const std::uint8_t *ptr = call.compact_vertices.data() + uv_off;
++            for (std::size_t i = 0u; i < n; ++i, ptr += stride) {
++                float uv[2];
++                std::memcpy(uv, ptr, sizeof(uv));
++                const float u = uv[0] * texture.scale_u + texture.offset_u;
++                const float v = uv[1] * texture.scale_v + texture.offset_v;
++                u_min = std::min(u_min, u);
++                u_max = std::max(u_max, u);
++                v_min = std::min(v_min, v);
++                v_max = std::max(v_max, v);
++            }
++        } else if (!call.vertices.empty()) {
++            for (const Vertex &vertex : call.vertices) {
++                const float u = vertex.texcoord[0] * texture.scale_u + texture.offset_u;
++                const float v = vertex.texcoord[1] * texture.scale_v + texture.offset_v;
++                u_min = std::min(u_min, u);
++                u_max = std::max(u_max, u);
++                v_min = std::min(v_min, v);
++                v_max = std::max(v_max, v);
++            }
++        } else {
++            return;
+         }
+         const bool whole_u = texture.wrap_s == 0u || u_max - u_min >= 0.9f;
+         const bool whole_v = texture.wrap_t == 0u || v_max - v_min >= 0.9f;
+@@ -1028,6 +1058,9 @@
+             return;
+         }
+         ensure_traits(entry, memory);
+-        if (entry.uv_verdict != 2u && (call.texture.wrap_s != 0u || call.texture.wrap_t != 0u)) check_uv_coverage(entry, call);
++        if (entry.uv_verdict != 2u && entry.uv_checks < 2u && (call.texture.wrap_s != 0u || call.texture.wrap_t != 0u)) {
++            check_uv_coverage(entry, call);
++            ++entry.uv_checks;
++        }
+         if (opt.mips && !entry.mips_tried) build_mips(entry, call, memory);
+     }
+diff --git a/host/gpu/gl/gl_renderer.cpp b/host/gpu/gl/gl_renderer.cpp
+index 2dde6b5..da3e334 100644
+--- a/host/gpu/gl/gl_renderer.cpp
++++ b/host/gpu/gl/gl_renderer.cpp
+@@ -119,12 +119,39 @@ constexpr std::uint32_t kUnlitStride = 24u;   // position (3 floats), texture co
+ constexpr std::uint32_t kLitStride = 36u;     // position (3 floats), normal (3), texture coordinates (2), colour (4 bytes)
+ constexpr std::uint32_t kUnlitTexcoordOffset = 12u;
+ constexpr std::uint32_t kLitNormalOffset = 12u;
+-constexpr std::uint32_t kLitTexcoordOffset = 24u;
+ static_assert(offsetof(Vertex, texcoord) == offsetof(Vertex, normal) + sizeof(Vertex::normal) &&
+                   offsetof(Vertex, color) == offsetof(Vertex, texcoord) + sizeof(Vertex::texcoord) &&
+                   sizeof(Vertex) == offsetof(Vertex, color) + sizeof(std::uint32_t),
+               "the compact vertices copy the normal, the texture coordinates and the colour in one piece");
+ 
++constexpr std::size_t kLutMaxVerts = 2048u;
++constexpr std::size_t kLutMaxIndices = (kLutMaxVerts - 2u) * 3u;
++struct CanonicalLuts {
++    std::array<std::uint16_t, kLutMaxIndices> strip{};
++    std::array<std::uint16_t, kLutMaxIndices> fan{};
++    CanonicalLuts() noexcept {
++        for (std::size_t t = 0u; t + 2u < kLutMaxVerts; ++t) {
++            const std::size_t off = t * 3u;
++            if ((t & 1u) == 0u) {
++                strip[off + 0u] = static_cast<std::uint16_t>(t);
++                strip[off + 1u] = static_cast<std::uint16_t>(t + 1u);
++                strip[off + 2u] = static_cast<std::uint16_t>(t + 2u);
++            } else {
++                strip[off + 0u] = static_cast<std::uint16_t>(t);
++                strip[off + 1u] = static_cast<std::uint16_t>(t + 2u);
++                strip[off + 2u] = static_cast<std::uint16_t>(t + 1u);
++            }
++            fan[off + 0u] = 0u;
++            fan[off + 1u] = static_cast<std::uint16_t>(t + 1u);
++            fan[off + 2u] = static_cast<std::uint16_t>(t + 2u);
++        }
++    }
++};
++const CanonicalLuts &canonical_luts() noexcept {
++    static const CanonicalLuts luts;
++    return luts;
++}
++
+ Matrix multiply(const Matrix &a, const Matrix &b) {
+     Matrix result{};
+ #if defined(__ARM_NEON) || defined(__ARM_NEON__)
+@@ -224,10 +251,13 @@ struct DrawState {
+     float flags[4];  // u_flags
+     std::uint32_t environment_low, environment_high, material_low, material_high;
+     std::uint32_t matrix_serial_low, matrix_serial_high;  // GlRenderer::Impl::memo_serial; 0 in through mode
++    std::uint32_t bone_serial;
++    std::uint32_t vertex_layout;
+     // Not compared (see above), and only written when the draw's program uses them.
+     float transform[16];
+     float world[16];
+     float view_z[4];
++    float bones[96];
+ };
+ constexpr std::size_t kDrawStateCompared = offsetof(DrawState, transform);
+ static_assert(sizeof(DrawState) % 4u == 0u);
+@@ -264,7 +294,7 @@ struct Target {
+ // ---- programs --------------------------------------------------------------------------------
+ 
+ constexpr std::uint32_t kUniformFloats[glsl::kUniformCount] = {
+-    16, 16, 2, 2, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 16, 16, 16, 16, 16, 16, 16, 0, 4, 4, 4, 4,
++    16, 16, 2, 2, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 16, 16, 16, 16, 16, 16, 16, 0, 4, 4, 4, 4, 0,
+ };
+ static_assert(sizeof(kUniformFloats) / sizeof(kUniformFloats[0]) == glsl::kUniformCount);
+ 
+@@ -278,6 +308,7 @@ struct Program {
+     std::uint64_t environment_serial{};  // the renderer's environment_serial when this program's uniforms last had it
+     std::uint64_t material_serial{};     // the renderer's material_serial when this program's uniforms last had it
+     std::uint64_t matrix_serial{};       // the DrawState::matrix_serial of the matrices this program has (0: none)
++    std::uint32_t bone_serial{0u};
+ };
+ 
+ // ---- textures --------------------------------------------------------------------------------
+@@ -336,6 +367,7 @@ struct TextureEntry {
+     bool tiny{};                   // too small to filter or mip: lookup tables, flat colours (see classify)
+     bool power_of_two{};
+     std::uint8_t uv_verdict{};     // 3D draws with clamped wrap: 0 not looked at, 1 uses the whole texture, 2 a part (an atlas)
++    std::uint8_t uv_checks{0u};
+     bool mips_tried{};
+     std::uint32_t mip_levels{1u};  // levels the GPU texture holds, including level 0
+     HdTextureInfo hd;    // the HD pack's replacement for it, if any (gl_hd_textures.hpp)
+@@ -372,6 +404,7 @@ struct BlendPlan {
+     bool enable{};
+     GLenum source{GL_ONE}, destination{GL_ZERO}, equation{GL_FUNC_ADD};
+     bool constant{};
++    std::uint32_t shader_mode{0u};
+     float color[4]{};
+     float shader[4]{};
+ };
+@@ -497,6 +530,10 @@ struct GlRenderer::Impl {
+     Target *target_flat_[kMaxFlatTargets]{};
+     std::size_t target_flat_count_{};
+     bool target_flat_overflow_{};
++    std::uint32_t last_target_addr_{0u};
++    std::uint32_t last_target_stride_{0u};
++    std::uint32_t last_target_format_{0u};
++    Target *last_target_ptr_{nullptr};
+     struct SkippedGlowTarget {
+         std::uint32_t address{};
+         std::uint32_t bytes{};
+@@ -575,13 +612,55 @@ struct GlRenderer::Impl {
+     BatchBuffer<std::uint8_t> batch_vertices{1024u * 1024u, 16u};   // 1 MiB chunks; batches at multiples of 16 bytes
+     BatchBuffer<std::uint16_t> batch_indices{65536u, 8u};    // 128 KiB chunks; batches at multiples of 16 bytes
+     std::size_t batch_vertex_count{};
++    VertexLayoutKind batch_layout{VertexLayoutKind::Full40};
+     std::uint32_t batch_stride{sizeof(Vertex)};
+     DrawState batch_state{};
+     bool batch_open{};
+     std::vector<std::uint16_t> index_scratch;
+     std::vector<std::uint16_t> compact_map;
+     VertexList compact_vertices;
++    std::vector<std::uint8_t> compact_bytes_scratch_;
+     std::vector<Vertex> through_stage_;
++    struct LastTexMemo {
++        std::uint64_t list_serial{~0ull};
++        std::uint32_t address{};
++        std::uint32_t size{};
++        std::uint32_t buffer_width{};
++        std::uint32_t format{};
++        bool swizzled{};
++        std::uint32_t clut_address{};
++        std::uint32_t clut_format{};
++        std::uint32_t clut_shift{};
++        std::uint32_t clut_mask{};
++        std::uint32_t clut_offset{};
++        bool through{};
++        TextureEntry *entry{};
++    } last_tex_memo_;
++    StaticVboDirectory static_vbo_dir_;
++    struct StaticVboEntry {
++        std::uint64_t key{};
++        std::uint64_t last_used_frame{};
++        std::uint64_t last_used_list{};
++        void *vbo_ptr{};
++        void *ibo_ptr{};
++        GLuint vbo_id{};
++        GLuint ibo_id{};
++        std::uint32_t vertex_count{};
++        std::uint32_t index_count{};
++        std::uint32_t bytes{};
++        VertexLayoutKind layout{VertexLayoutKind::Full40};
++    };
++    std::array<StaticVboEntry, StaticVboDirectory::kSlots> static_vbo_slots_{};
++    std::uint64_t static_vbo_bytes_{0u};
++    struct DeferredStaticFree {
++        std::uint64_t free_after_frame{};
++        void *vbo_ptr{};
++        void *ibo_ptr{};
++        GLuint vbo_id{};
++        GLuint ibo_id{};
++    };
++    std::vector<DeferredStaticFree> deferred_static_frees_;
++    std::vector<std::uint16_t> static_idx_scratch_;
+     // Isolated on its own 64-byte cache line(s): prepare_draw() mutates this on the GE worker / Core 2 while Core 1
+     // reads/writes hot Impl fields. sizeof(PrepareCacheLine) == 64 guarantees separation both before and after.
+     struct alignas(64) PrepareCacheLine {
+@@ -733,6 +812,8 @@ struct GlRenderer::Impl {
+         if (!blit) {
+             glBindAttribLocation(program.id, 1u, "a_normal");
+             glBindAttribLocation(program.id, 3u, "a_color");
++            glBindAttribLocation(program.id, 4u, "a_weights0");
++            glBindAttribLocation(program.id, 5u, "a_weights1");
+         }
+         glBindAttribLocation(program.id, 2u, "a_texcoord");
+         glLinkProgram(program.id);
+@@ -1108,6 +1189,7 @@ struct GlRenderer::Impl {
+         }
+         target.unusable = true;
+         target.retry_frame = frames + 120u;
++        last_target_ptr_ = nullptr;
+         cache.fbo = -1;
+         glBindFramebuffer(GL_FRAMEBUFFER, 0u);
+         return false;
+@@ -1184,6 +1266,7 @@ struct GlRenderer::Impl {
+     }
+ 
+     void rebuild_target_flat() {
++        last_target_ptr_ = nullptr;
+         target_flat_count_ = 0u;
+         target_flat_overflow_ = false;
+         for (const auto &entry : targets) {
+@@ -1258,6 +1341,10 @@ struct GlRenderer::Impl {
+ 
+     Target &target_for(std::uint32_t address, std::uint32_t stride, std::uint32_t format) {
+         const std::uint32_t key = GuestMemory::canonical(address);
++        if (last_target_ptr_ != nullptr && last_target_addr_ == key && last_target_stride_ == stride &&
++            last_target_format_ == format && !last_target_ptr_->unusable) {
++            return *last_target_ptr_;
++        }
+         Target *found_ptr = nullptr;
+         if (!target_flat_overflow_) {
+             for (std::size_t i = 0; i < target_flat_count_; ++i) {
+@@ -1302,6 +1389,14 @@ struct GlRenderer::Impl {
+             purge_textures_in(key, stride * kPspHeight * framebuffer_bytes_per_pixel(format));
+         }
+         target.format = format;
++        if (target.fbo != 0u && !target.unusable) {
++            last_target_addr_ = key;
++            last_target_stride_ = stride;
++            last_target_format_ = format;
++            last_target_ptr_ = &target;
++        } else {
++            last_target_ptr_ = nullptr;
++        }
+         return target;
+     }
+ 
+@@ -1859,6 +1954,7 @@ struct GlRenderer::Impl {
+ 
+     // Cached textures decoded from memory the game now renders into are stale.
+     void purge_textures_in(std::uint32_t address, std::uint32_t bytes) {
++        last_tex_memo_.entry = nullptr;
+         for (auto it = textures.begin(); it != textures.end();) {
+             const std::uint32_t begin = it->first.address;
+             if (begin < address + bytes && begin + it->second->guest_bytes > address) {
+@@ -1872,6 +1968,7 @@ struct GlRenderer::Impl {
+     }
+ 
+     void destroy_texture(TextureEntry &entry) {
++        last_tex_memo_.entry = nullptr;
+         texture_front.fill(TextureFront{});
+         if (cache.texture == entry.id) cache.texture = ~0u;
+         forget_sampler(entry.id);
+@@ -1972,10 +2069,12 @@ struct GlRenderer::Impl {
+         case 5u: plan.source = GL_ONE_MINUS_DST_ALPHA; break;
+         case 6u:  // twice the source alpha: the fragment shader scales the source by it
+             plan.source = GL_ONE;
++            plan.shader_mode = 1u;
+             plan.shader[0] = 1.0f;
+             break;
+         case 7u:
+             plan.source = GL_ONE;
++            plan.shader_mode = 2u;
+             plan.shader[0] = 2.0f;
+             break;
+         case 8u:
+@@ -1999,6 +2098,7 @@ struct GlRenderer::Impl {
+                 plan.color[2] = static_cast<float>((fixed_source >> 16u) & 0xFFu) / 255.0f;
+             } else {
+                 plan.source = GL_ONE;
++                plan.shader_mode = 3u;
+                 plan.shader[0] = 3.0f;
+                 plan.shader[1] = static_cast<float>(fixed_source & 0xFFu) / 255.0f;
+                 plan.shader[2] = static_cast<float>((fixed_source >> 8u) & 0xFFu) / 255.0f;
+@@ -2042,6 +2142,7 @@ struct GlRenderer::Impl {
+                 } else {
+                     plan.destination = GL_ONE_MINUS_SRC_ALPHA;
+                     plan.source = GL_ONE;
++                    plan.shader_mode = 4u;
+                     plan.shader[0] = 4.0f;
+                     plan.shader[1] = static_cast<float>(fixed_source & 0xFFu) / 255.0f;
+                     plan.shader[2] = static_cast<float>((fixed_source >> 8u) & 0xFFu) / 255.0f;
+@@ -2065,24 +2166,11 @@ struct GlRenderer::Impl {
+ 
+     // ---- the batch -------------------------------------------------------------------------------
+ 
+-    // Applies the batch's state to GL and draws it.
+-    void flush() {
+-        if (!batch_open) return;
+-        const Span timing_flush(*this, &GlTimes::flush_us);
+-        batch_open = false;
+-        if (batch_indices.empty()) {
+-            clear_vertices();
+-            return;
+-        }
+-        const DrawState &state = batch_state;
++    // Applies `state` to GL and uploads uniforms. Returns false if the program or target is unusable.
++    bool apply_state(const DrawState &state) {
+         Program *program = program_for(state.program_flags);
+         Target *target = find_target(state.target);
+-        if (program == nullptr || target == nullptr) {
+-            ++st().skipped_draws;
+-            clear_vertices();
+-            batch_indices.clear();
+-            return;
+-        }
++        if (program == nullptr || target == nullptr) return false;
+         use_program(*program);
+         if (direct_display_active && state.target == direct_display_target) {
+             if (cache.fbo != 0u) {
+@@ -2135,6 +2223,25 @@ struct GlRenderer::Impl {
+             set_sampler(state.texture, state.min_filter, state.mag_filter, state.wrap_s, state.wrap_t);
+         }
+         upload_uniforms(*program, state);
++        return true;
++    }
++
++    // Applies the batch's state to GL and draws it.
++    void flush() {
++        if (!batch_open) return;
++        const Span timing_flush(*this, &GlTimes::flush_us);
++        batch_open = false;
++        if (batch_indices.empty()) {
++            clear_vertices();
++            return;
++        }
++        const DrawState &state = batch_state;
++        if (!apply_state(state)) {
++            ++st().skipped_draws;
++            clear_vertices();
++            batch_indices.clear();
++            return;
++        }
+         draw_batch(state);
+         clear_vertices();
+         batch_indices.clear();
+@@ -2146,12 +2253,70 @@ struct GlRenderer::Impl {
+         batch_vertex_count = 0u;
+     }
+ 
++    [[nodiscard]] VertexLayoutKind vertex_layout_for(std::uint32_t flags) const {
++        if ((flags & glsl::kThrough) != 0u) return VertexLayoutKind::Full40;
++        const bool lit = (flags & glsl::kLight) != 0u;
++        if ((flags & glsl::kSkin8) != 0u) return lit ? VertexLayoutKind::Skin8Lit : VertexLayoutKind::Skin8Unlit;
++        if ((flags & glsl::kSkin4) != 0u) return lit ? VertexLayoutKind::Skin4Lit : VertexLayoutKind::Skin4Unlit;
++        if (!settings.compact_vertices) return VertexLayoutKind::Full40;
++        return lit ? VertexLayoutKind::Lit36 : VertexLayoutKind::Unlit24;
++    }
++
+     // The bytes a vertex takes in a batch whose program has these flags (see kUnlitStride): the decoder's 40 unless
+     // settings.compact_vertices and a transformed draw. A through draw keeps the whole vertex: its quads carry the texture
+     // rectangle in the normal and w.
+     [[nodiscard]] std::uint32_t vertex_stride_for(std::uint32_t flags) const {
+-        if (!settings.compact_vertices || (flags & glsl::kThrough) != 0u) return static_cast<std::uint32_t>(sizeof(Vertex));
+-        return (flags & glsl::kLight) != 0u ? kLitStride : kUnlitStride;
++        return vertex_layout_stride(vertex_layout_for(flags));
++    }
++
++    void add_compact_bytes(const std::uint8_t *src, std::size_t n, VertexLayoutKind src_layout,
++                           bool override_color, std::uint32_t mat_color) {
++        if (n == 0u) return;
++        if (src_layout == batch_layout) {
++            if (!override_color) {
++                batch_vertices.append(src, n * batch_stride);
++            } else {
++                std::uint8_t *out = batch_vertices.extend(n * batch_stride);
++                const std::size_t col_off = vertex_layout_color_offset(batch_layout);
++                for (std::size_t i = 0u; i < n; ++i, src += batch_stride, out += batch_stride) {
++                    std::memcpy(out, src, batch_stride);
++                    std::memcpy(out + col_off, &mat_color, sizeof(mat_color));
++                }
++            }
++            batch_vertex_count += n;
++            return;
++        }
++        // Fallback if source and batch layouts ever differ: unpack/repack safely.
++        const std::size_t src_stride = vertex_layout_stride(src_layout);
++        const bool src_lit = vertex_layout_is_lit(src_layout);
++        const std::size_t src_uv = vertex_layout_uv_offset(src_layout);
++        const std::size_t src_col = vertex_layout_color_offset(src_layout);
++        const bool dst_lit = vertex_layout_is_lit(batch_layout);
++        const std::size_t dst_uv = vertex_layout_uv_offset(batch_layout);
++        const std::size_t dst_col = vertex_layout_color_offset(batch_layout);
++        std::uint8_t *out = batch_vertices.extend(n * batch_stride);
++        std::memset(out, 0, n * batch_stride);
++        for (std::size_t i = 0u; i < n; ++i, src += src_stride, out += batch_stride) {
++            std::memcpy(out, src, 3u * sizeof(float));
++            if (batch_layout == VertexLayoutKind::Full40) {
++                const float one = 1.0f;
++                std::memcpy(out + 12u, &one, sizeof(one));
++                if (src_lit) std::memcpy(out + offsetof(Vertex, normal), src + kLitNormalOffset, 3u * sizeof(float));
++                std::memcpy(out + offsetof(Vertex, texcoord), src + src_uv, 2u * sizeof(float));
++            } else {
++                if (dst_lit && src_lit) std::memcpy(out + kLitNormalOffset, src + kLitNormalOffset, 3u * sizeof(float));
++                std::memcpy(out + dst_uv, src + src_uv, 2u * sizeof(float));
++            }
++            if (override_color) std::memcpy(out + dst_col, &mat_color, sizeof(mat_color));
++            else std::memcpy(out + dst_col, src + src_col, sizeof(std::uint32_t));
++        }
++        batch_vertex_count += n;
++    }
++
++    void add_compact_vertices(const DrawCall &call, bool override_color = false, std::uint32_t mat_color = 0xFFFFFFFFu) {
++        const std::size_t n = call.vertex_count;
++        if (n == 0u || call.compact_vertices.empty()) return;
++        add_compact_bytes(call.compact_vertices.data(), n, call.vertex_layout, override_color, mat_color);
+     }
+ 
+     // Appends vertices to the batch in flight, in its layout. When `override_color` is true, `mat_color` is written
+@@ -2321,19 +2486,116 @@ struct GlRenderer::Impl {
+         if ((flags & glsl::kTexture) != 0u && !specialized) uniform<glsl::kUTexEnv>(program, state.texenv);
+         if ((flags & glsl::kAlphaTest) != 0u && (!specialized || ((flags >> glsl::kSpecAlphaShift) & 7u) >= 2u))
+             uniform<glsl::kUAlpha>(program, state.alpha);
+-        if ((flags & glsl::kSharpen) != 0u) uniform<glsl::kUInvSize>(program, state.inv_size);
++        if (through && (flags & glsl::kSharpen) != 0u) uniform<glsl::kUInvSize>(program, state.inv_size);
++        if (!through && (flags & (glsl::kSkin4 | glsl::kSkin8)) != 0u) {
++            const GLint loc = program.location[glsl::kUBones];
++            if (loc != -1) {
++                if (state.bone_serial == 0u || program.bone_serial != state.bone_serial) {
++                    const GLsizei vec4s = (flags & glsl::kSkin8) != 0u ? 24 : 12;
++                    glUniform4fv(loc, vec4s, state.bones);
++                    program.bone_serial = state.bone_serial;
++                    ++st().uniform_uploads;
++                } else {
++                    ++st().uniform_skipped;
++                }
++            }
++        }
+         if (!through) program.matrix_serial = matrix_serial;
+     }
+ 
+     GLuint scratch_vbo{}, scratch_ibo{};   // buffer objects whose data is the batch's scratch copy (settings.scratch_buffers)
+-    // Dedicated VAOs per scratch vertex stride (0: full 40B, 1: lit 36B, 2: unlit 24B) so switching between layouts
+-    // never calls glVertexAttribPointer or bumps vitaGL's cur_vao->vertex_layout_version. Default VAO 0 stays for client arrays.
+-    GLuint scratch_vao[3]{};
++    // Dedicated VAOs per VertexLayoutKind (0..6) so switching between layouts never calls glVertexAttribPointer
++    // or bumps vitaGL's cur_vao->vertex_layout_version. Default VAO 0 stays for client arrays.
++    GLuint scratch_vao[static_cast<std::size_t>(VertexLayoutKind::Count)]{};
++    GLuint static_vao[static_cast<std::size_t>(VertexLayoutKind::Count)]{};
++    GLuint static_vbo{}, static_ibo{};
+     // Static fullscreen quad VBO+VAO for blit() and fullscreen_pass(): never mutates VAO 0 attrib enables or circular pool.
+     GLuint quad_vao{}, quad_vbo{};
+     GLuint bound_vao{0u};
+     bool scratch_bound{false};
+-    std::uint32_t scratch_stride{0};   // the vertex stride the bound scratch attributes were set for (non-VAO fallback)
++    VertexLayoutKind scratch_layout_{VertexLayoutKind::Count};   // the layout the bound scratch attributes were set for (non-VAO fallback)
++    bool skin_attribs_enabled[2]{false, false};
++
++    void disable_skin_attribs_on_vao0() {
++        if (bound_vao != 0u) return;
++        if (skin_attribs_enabled[0]) {
++            glDisableVertexAttribArray(4u);
++            skin_attribs_enabled[0] = false;
++        }
++        if (skin_attribs_enabled[1]) {
++            glDisableVertexAttribArray(5u);
++            skin_attribs_enabled[1] = false;
++        }
++    }
++
++    void bind_layout_attributes(VertexLayoutKind layout, const std::uint8_t *at, bool toggle_enables) {
++        const auto field = [at](std::size_t offset) -> const void * {
++            return at != nullptr ? static_cast<const void *>(at + offset) : reinterpret_cast<const void *>(offset);
++        };
++        if (layout == VertexLayoutKind::Full40) {
++            glVertexAttribPointer(0u, 4, GL_FLOAT, GL_FALSE, sizeof(Vertex), field(offsetof(Vertex, position)));
++            glVertexAttribPointer(1u, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), field(offsetof(Vertex, normal)));
++            glVertexAttribPointer(2u, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), field(offsetof(Vertex, texcoord)));
++            glVertexAttribPointer(3u, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(Vertex), field(offsetof(Vertex, color)));
++            if (toggle_enables) {
++                if (bound_vao != 0u || skin_attribs_enabled[0]) {
++                    glDisableVertexAttribArray(4u);
++                    if (bound_vao == 0u) skin_attribs_enabled[0] = false;
++                }
++                if (bound_vao != 0u || skin_attribs_enabled[1]) {
++                    glDisableVertexAttribArray(5u);
++                    if (bound_vao == 0u) skin_attribs_enabled[1] = false;
++                }
++            }
++            return;
++        }
++        // The position is three floats (the shader reads x, y and z). An unlit vertex has no normal, which its
++        // program does not read: the attribute points at bytes inside the vertex, so that nothing it could fetch
++        // is outside the batch.
++        const GLsizei stride = static_cast<GLsizei>(vertex_layout_stride(layout));
++        const bool lit = vertex_layout_is_lit(layout);
++        const std::size_t uv_off = vertex_layout_uv_offset(layout);
++        const std::size_t col_off = vertex_layout_color_offset(layout);
++        const std::uint8_t skin_bones = vertex_layout_skin_bones(layout);
++        glVertexAttribPointer(0u, 3, GL_FLOAT, GL_FALSE, stride, field(0u));
++        glVertexAttribPointer(1u, 3, GL_FLOAT, GL_FALSE, stride, field(lit ? kLitNormalOffset : uv_off));
++        glVertexAttribPointer(2u, 2, GL_FLOAT, GL_FALSE, stride, field(uv_off));
++        glVertexAttribPointer(3u, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, field(col_off));
++        if (skin_bones != 0u) {
++#if defined(__vita__)
++            constexpr GLenum weight_type = GL_HALF_FLOAT_OES;
++            constexpr std::size_t weight4_bytes = 8u;
++#else
++            constexpr GLenum weight_type = GL_FLOAT;
++            constexpr std::size_t weight4_bytes = 16u;
++#endif
++            const std::size_t w0_off = vertex_layout_weights0_offset(layout);
++            glVertexAttribPointer(4u, 4, weight_type, GL_FALSE, stride, field(w0_off));
++            if (toggle_enables && (bound_vao != 0u || !skin_attribs_enabled[0])) {
++                glEnableVertexAttribArray(4u);
++                if (bound_vao == 0u) skin_attribs_enabled[0] = true;
++            }
++            if (skin_bones > 4u) {
++                glVertexAttribPointer(5u, 4, weight_type, GL_FALSE, stride, field(w0_off + weight4_bytes));
++                if (toggle_enables && (bound_vao != 0u || !skin_attribs_enabled[1])) {
++                    glEnableVertexAttribArray(5u);
++                    if (bound_vao == 0u) skin_attribs_enabled[1] = true;
++                }
++            } else if (toggle_enables && (bound_vao != 0u || skin_attribs_enabled[1])) {
++                glDisableVertexAttribArray(5u);
++                if (bound_vao == 0u) skin_attribs_enabled[1] = false;
++            }
++        } else if (toggle_enables) {
++            if (bound_vao != 0u || skin_attribs_enabled[0]) {
++                glDisableVertexAttribArray(4u);
++                if (bound_vao == 0u) skin_attribs_enabled[0] = false;
++            }
++            if (bound_vao != 0u || skin_attribs_enabled[1]) {
++                glDisableVertexAttribArray(5u);
++                if (bound_vao == 0u) skin_attribs_enabled[1] = false;
++            }
++        }
++    }
+ 
+     void apply_scissor(std::int32_t x, std::int32_t y, std::int32_t width, std::int32_t height) {
+         const std::int32_t sc[4] = {x, y, width, height};
+@@ -2382,6 +2644,7 @@ struct GlRenderer::Impl {
+             }
+         }
+         client_arrays();
++        disable_skin_attribs_on_vao0();
+         glDisableVertexAttribArray(1u);
+         glDisableVertexAttribArray(3u);
+         const float *vertices = flip_y ? (kQuadVertices + 16) : kQuadVertices;
+@@ -2401,6 +2664,248 @@ struct GlRenderer::Impl {
+         glBindBuffer(GL_ARRAY_BUFFER, 0u);
+         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0u);
+         scratch_bound = false;
++        scratch_layout_ = VertexLayoutKind::Count;
++    }
++
++    void drain_deferred_static_frees(bool all = false) {
++        std::size_t write = 0u;
++        for (std::size_t i = 0u; i < deferred_static_frees_.size(); ++i) {
++            DeferredStaticFree &item = deferred_static_frees_[i];
++            if (all || frames >= item.free_after_frame) {
++                if (item.vbo_ptr != nullptr) glp::free_static_gpu(item.vbo_ptr);
++                if (item.ibo_ptr != nullptr) glp::free_static_gpu(item.ibo_ptr);
++                if (item.vbo_id != 0u) glDeleteBuffers(1, &item.vbo_id);
++                if (item.ibo_id != 0u) glDeleteBuffers(1, &item.ibo_id);
++            } else {
++                if (write != i) deferred_static_frees_[write] = item;
++                ++write;
++            }
++        }
++        deferred_static_frees_.resize(write);
++    }
++
++    void clear_static_vbos() {
++        static_vbo_dir_.epoch.fetch_add(1u, std::memory_order_acq_rel);
++        for (std::size_t i = 0u; i < StaticVboDirectory::kSlots; ++i) {
++            static_vbo_dir_.resident_key[i].store(0u, std::memory_order_release);
++            StaticVboEntry &slot = static_vbo_slots_[i];
++            if (slot.vbo_ptr != nullptr) glp::free_static_gpu(slot.vbo_ptr);
++            if (slot.ibo_ptr != nullptr) glp::free_static_gpu(slot.ibo_ptr);
++            if (slot.vbo_id != 0u) glDeleteBuffers(1, &slot.vbo_id);
++            if (slot.ibo_id != 0u) glDeleteBuffers(1, &slot.ibo_id);
++            slot = StaticVboEntry{};
++        }
++        static_vbo_bytes_ = 0u;
++        drain_deferred_static_frees(true);
++    }
++
++    bool evict_static_vbo_for(std::size_t need_bytes) {
++        const std::uint64_t budget = static_cast<std::uint64_t>(settings.static_vbo_budget_mb) * 1024ull * 1024ull;
++        if (need_bytes > budget) return false;
++        while (static_vbo_bytes_ + need_bytes > budget) {
++            std::size_t best_idx = StaticVboDirectory::kSlots;
++            std::uint64_t best_frame = ~0ull;
++            std::uint64_t best_list = ~0ull;
++            for (std::size_t i = 0u; i < StaticVboDirectory::kSlots; ++i) {
++                const StaticVboEntry &slot = static_vbo_slots_[i];
++                if (slot.key == 0u) continue;
++                if (frames < slot.last_used_frame + 24u || list_serial < slot.last_used_list + 256u) continue;
++                if (best_idx == StaticVboDirectory::kSlots || slot.last_used_frame < best_frame ||
++                    (slot.last_used_frame == best_frame && slot.last_used_list < best_list)) {
++                    best_idx = i;
++                    best_frame = slot.last_used_frame;
++                    best_list = slot.last_used_list;
++                }
++            }
++            if (best_idx == StaticVboDirectory::kSlots) return false;
++            StaticVboEntry &victim = static_vbo_slots_[best_idx];
++            static_vbo_dir_.resident_key[best_idx].store(0u, std::memory_order_release);
++            static_vbo_bytes_ -= victim.bytes;
++            deferred_static_frees_.push_back(DeferredStaticFree{
++                frames + 4u, victim.vbo_ptr, victim.ibo_ptr, victim.vbo_id, victim.ibo_id});
++            victim = StaticVboEntry{};
++            ++st().static_vbo_evictions;
++        }
++        return static_vbo_bytes_ + need_bytes <= budget;
++    }
++
++    const StaticVboEntry *resolve_or_upload_static_vbo(const DrawCall &call, VertexLayoutKind want_layout) {
++        if (call.static_mesh_key == 0u) return nullptr;
++        const std::size_t base =
++            (static_cast<std::size_t>(call.static_mesh_key) & StaticVboDirectory::kSetMask) * StaticVboDirectory::kWays;
++        std::size_t slot_idx = StaticVboDirectory::kSlots;
++        std::uint64_t oldest_frame = ~0ull;
++        std::uint64_t oldest_list = ~0ull;
++        for (std::size_t w = 0u; w < StaticVboDirectory::kWays; ++w) {
++            const std::size_t idx = base + w;
++            StaticVboEntry &cand = static_vbo_slots_[idx];
++            if (cand.key == call.static_mesh_key && cand.layout == want_layout) {
++                cand.last_used_frame = frames;
++                cand.last_used_list = list_serial;
++                return &cand;
++            }
++            if (cand.key == 0u) {
++                if (slot_idx == StaticVboDirectory::kSlots || static_vbo_slots_[slot_idx].key != 0u) {
++                    slot_idx = idx;
++                }
++            } else if ((slot_idx == StaticVboDirectory::kSlots || static_vbo_slots_[slot_idx].key != 0u) &&
++                       frames >= cand.last_used_frame + 24u && list_serial >= cand.last_used_list + 256u) {
++                if (cand.last_used_frame < oldest_frame ||
++                    (cand.last_used_frame == oldest_frame && cand.last_used_list < oldest_list)) {
++                    slot_idx = idx;
++                    oldest_frame = cand.last_used_frame;
++                    oldest_list = cand.last_used_list;
++                }
++            }
++        }
++        if (!call.static_mesh_upload || slot_idx == StaticVboDirectory::kSlots) return nullptr;
++        StaticVboEntry &slot = static_vbo_slots_[slot_idx];
++        if (slot.key != 0u) {
++            static_vbo_dir_.resident_key[slot_idx].store(0u, std::memory_order_release);
++            static_vbo_bytes_ -= slot.bytes;
++            deferred_static_frees_.push_back(DeferredStaticFree{
++                frames + 4u, slot.vbo_ptr, slot.ibo_ptr, slot.vbo_id, slot.ibo_id});
++            slot = StaticVboEntry{};
++            ++st().static_vbo_evictions;
++        }
++        const std::uint32_t vcount = call.vertex_count;
++        if (vcount == 0u || vcount > 65535u || call.vertex_layout != want_layout) return nullptr;
++        if (call.primitive != PrimitiveType::Triangles && call.primitive != PrimitiveType::TriangleStrip &&
++            call.primitive != PrimitiveType::TriangleFan) {
++            return nullptr;
++        }
++        const std::size_t stride = vertex_layout_stride(want_layout);
++        const std::size_t vbytes = static_cast<std::size_t>(vcount) * stride;
++        if (call.compact_vertices.size() < vbytes) return nullptr;
++
++        const std::size_t count = call.indices.empty() ? vcount : call.indices.size();
++        const std::uint16_t *idx_ptr = nullptr;
++        std::size_t idx_count = 0u;
++        if (call.primitive == PrimitiveType::Triangles && !call.indices.empty() && call.indices_trusted) {
++            idx_count = (count / 3u) * 3u;
++            idx_ptr = call.indices.data();
++        } else {
++            if (!triangle_indices(call.primitive, count, call.indices, vcount, static_idx_scratch_, call.indices_trusted)) {
++                return nullptr;
++            }
++            idx_count = static_idx_scratch_.size();
++            idx_ptr = static_idx_scratch_.data();
++        }
++        if (idx_count == 0u) return nullptr;
++        const std::size_t ibytes = idx_count * sizeof(std::uint16_t);
++        const std::size_t total_bytes = vbytes + ibytes;
++        if (!evict_static_vbo_for(total_bytes)) return nullptr;
++
++        void *vbo_ptr = glp::alloc_static_gpu(vbytes);
++        void *ibo_ptr = vbo_ptr != nullptr ? glp::alloc_static_gpu(ibytes) : nullptr;
++        GLuint vbo_id = 0u, ibo_id = 0u;
++        if (vbo_ptr != nullptr && ibo_ptr != nullptr) {
++            std::memcpy(vbo_ptr, call.compact_vertices.data(), vbytes);
++            std::memcpy(ibo_ptr, idx_ptr, ibytes);
++        } else {
++            if (vbo_ptr != nullptr) { glp::free_static_gpu(vbo_ptr); vbo_ptr = nullptr; }
++            if (ibo_ptr != nullptr) { glp::free_static_gpu(ibo_ptr); ibo_ptr = nullptr; }
++            if (glp::has_vao()) return nullptr;
++            glGenBuffers(1, &vbo_id);
++            glGenBuffers(1, &ibo_id);
++            if (vbo_id == 0u || ibo_id == 0u) {
++                if (vbo_id != 0u) glDeleteBuffers(1, &vbo_id);
++                if (ibo_id != 0u) glDeleteBuffers(1, &ibo_id);
++                return nullptr;
++            }
++            client_arrays();
++            glBindBuffer(GL_ARRAY_BUFFER, vbo_id);
++            glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(vbytes), call.compact_vertices.data(), GL_STATIC_DRAW);
++            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo_id);
++            glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(ibytes), idx_ptr, GL_STATIC_DRAW);
++            glBindBuffer(GL_ARRAY_BUFFER, 0u);
++            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0u);
++        }
++
++        slot.key = call.static_mesh_key;
++        slot.last_used_frame = frames;
++        slot.last_used_list = list_serial;
++        slot.vbo_ptr = vbo_ptr;
++        slot.ibo_ptr = ibo_ptr;
++        slot.vbo_id = vbo_id;
++        slot.ibo_id = ibo_id;
++        slot.vertex_count = vcount;
++        slot.index_count = static_cast<std::uint32_t>(idx_count);
++        slot.bytes = static_cast<std::uint32_t>(total_bytes);
++        slot.layout = want_layout;
++        static_vbo_bytes_ += total_bytes;
++        ++st().static_vbo_uploads;
++        static_vbo_dir_.resident_key[slot_idx].store(call.static_mesh_key, std::memory_order_release);
++        return &slot;
++    }
++
++    void draw_static_vbo(const DrawState &state, const StaticVboEntry &entry, Target &target) {
++        if (!apply_state(state)) {
++            ++st().skipped_draws;
++            return;
++        }
++        if (entry.vbo_ptr != nullptr && glp::has_vao()) {
++            if (static_vbo == 0u) {
++                glGenBuffers(1, &static_vbo);
++                glGenBuffers(1, &static_ibo);
++            }
++            const std::size_t slot = static_cast<std::size_t>(entry.layout);
++            if (static_vao[slot] == 0u) {
++                static_vao[slot] = glp::gen_vao();
++                glp::bind_vao(static_vao[slot]);
++                bound_vao = static_vao[slot];
++                glEnableVertexAttribArray(0u);
++                glEnableVertexAttribArray(1u);
++                glEnableVertexAttribArray(2u);
++                glEnableVertexAttribArray(3u);
++                glBindBuffer(GL_ARRAY_BUFFER, static_vbo);
++                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, static_ibo);
++                bind_layout_attributes(entry.layout, nullptr, true);
++                scratch_bound = false;
++            } else {
++                const bool need_vao = bound_vao != static_vao[slot];
++                if (need_vao) {
++                    glp::bind_vao(static_vao[slot]);
++                    bound_vao = static_vao[slot];
++                }
++                if (need_vao || scratch_bound) {
++                    glBindBuffer(GL_ARRAY_BUFFER, static_vbo);
++                    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, static_ibo);
++                    scratch_bound = false;
++                }
++            }
++            glp::buffer_use_mapped(GL_ARRAY_BUFFER, entry.vbo_ptr);
++            glp::buffer_use_mapped(GL_ELEMENT_ARRAY_BUFFER, entry.ibo_ptr);
++            if (!settings.null_draw) {
++                timed_draw([&] {
++                    glDrawElements(state.mode, static_cast<GLsizei>(entry.index_count), GL_UNSIGNED_SHORT, nullptr);
++                });
++            }
++        } else if (entry.vbo_id != 0u) {
++            client_arrays();
++            glBindBuffer(GL_ARRAY_BUFFER, entry.vbo_id);
++            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, entry.ibo_id);
++            bind_layout_attributes(entry.layout, nullptr, true);
++            scratch_layout_ = VertexLayoutKind::Count;
++            if (!settings.null_draw) {
++                timed_draw([&] {
++                    glDrawElements(state.mode, static_cast<GLsizei>(entry.index_count), GL_UNSIGNED_SHORT, nullptr);
++                });
++            }
++            glBindBuffer(GL_ARRAY_BUFFER, 0u);
++            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0u);
++        }
++        ++st().static_vbo_hits;
++        ++st().gl_draws;
++        const std::uint64_t tris = entry.index_count / 3u;
++        st().triangles += tris;
++        if (state.cull != 0u) {
++            ++st().cull_draws;
++            st().cull_triangles += tris;
++        }
++        ++target.draw_serial;
++        ++target.draws;
++        check("static draw");
+     }
+ 
+     void draw_batch(const DrawState &state) {
+@@ -2409,34 +2914,14 @@ struct GlRenderer::Impl {
+         const bool scratch = batch_vertices.in_scratch() && batch_indices.in_scratch() && !settings.null_draw;
+         const std::uint8_t *base = reinterpret_cast<const std::uint8_t *>(batch_vertices.data());
+         const void *indices = batch_indices.data();
+-        const bool compact = batch_stride != sizeof(Vertex);
+-        const auto attributes = [compact, stride = batch_stride](const std::uint8_t *at) {
+-            const auto field = [at](std::size_t offset) -> const void * {
+-                return at != nullptr ? static_cast<const void *>(at + offset) : reinterpret_cast<const void *>(offset);
+-            };
+-            if (!compact) {
+-                glVertexAttribPointer(0u, 4, GL_FLOAT, GL_FALSE, sizeof(Vertex), field(offsetof(Vertex, position)));
+-                glVertexAttribPointer(1u, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), field(offsetof(Vertex, normal)));
+-                glVertexAttribPointer(2u, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), field(offsetof(Vertex, texcoord)));
+-                glVertexAttribPointer(3u, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(Vertex), field(offsetof(Vertex, color)));
+-            } else {
+-                // The position is three floats (the shader reads x, y and z). An unlit vertex has no normal, which its
+-                // program does not read: the attribute points at bytes inside the vertex, so that nothing it could fetch
+-                // is outside the batch.
+-                const bool lit = stride == kLitStride;
+-                glVertexAttribPointer(0u, 3, GL_FLOAT, GL_FALSE, stride, field(0u));
+-                glVertexAttribPointer(1u, 3, GL_FLOAT, GL_FALSE, stride, field(lit ? kLitNormalOffset : kUnlitTexcoordOffset));
+-                glVertexAttribPointer(2u, 2, GL_FLOAT, GL_FALSE, stride, field(lit ? kLitTexcoordOffset : kUnlitTexcoordOffset));
+-                glVertexAttribPointer(3u, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, field(stride - sizeof(std::uint32_t)));
+-            }
+-        };
++        const bool compact = batch_layout != VertexLayoutKind::Full40;
+         if (scratch) {
+             if (scratch_vbo == 0u) {
+                 glGenBuffers(1, &scratch_vbo);
+                 glGenBuffers(1, &scratch_ibo);
+             }
+             if (glp::has_vao()) {
+-                const std::size_t slot = !compact ? 0u : (batch_stride == kLitStride ? 1u : 2u);
++                const std::size_t slot = static_cast<std::size_t>(batch_layout);
+                 if (scratch_vao[slot] == 0u) {
+                     scratch_vao[slot] = glp::gen_vao();
+                     glp::bind_vao(scratch_vao[slot]);
+@@ -2447,7 +2932,7 @@ struct GlRenderer::Impl {
+                     glEnableVertexAttribArray(3u);
+                     glBindBuffer(GL_ARRAY_BUFFER, scratch_vbo);
+                     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, scratch_ibo);
+-                    attributes(nullptr);
++                    bind_layout_attributes(batch_layout, nullptr, true);
+                     scratch_bound = true;
+                 } else {
+                     if (bound_vao != scratch_vao[slot]) {
+@@ -2456,6 +2941,7 @@ struct GlRenderer::Impl {
+                     }
+                     if (!scratch_bound) {
+                         glBindBuffer(GL_ARRAY_BUFFER, scratch_vbo);
++                        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, scratch_ibo);
+                         scratch_bound = true;
+                     }
+                 }
+@@ -2463,12 +2949,12 @@ struct GlRenderer::Impl {
+                 if (!scratch_bound) {
+                     glBindBuffer(GL_ARRAY_BUFFER, scratch_vbo);
+                     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, scratch_ibo);
+-                    scratch_stride = 0u;
++                    scratch_layout_ = VertexLayoutKind::Count;
+                     scratch_bound = true;
+                 }
+-                if (scratch_stride != batch_stride) {
+-                    attributes(nullptr);
+-                    scratch_stride = batch_stride;
++                if (scratch_layout_ != batch_layout) {
++                    bind_layout_attributes(batch_layout, nullptr, true);
++                    scratch_layout_ = batch_layout;
+                 }
+             }
+             glp::buffer_use_mapped(GL_ARRAY_BUFFER, batch_vertices.data());
+@@ -2477,7 +2963,7 @@ struct GlRenderer::Impl {
+             ++st().scratch_batches;
+         } else {
+             client_arrays();
+-            attributes(base);
++            bind_layout_attributes(batch_layout, base, true);
+         }
+         if (!settings.null_draw) {
+             if (scratch_needs_dirty_mark_) {
+@@ -2495,7 +2981,9 @@ struct GlRenderer::Impl {
+         st().vertices_uploaded += batch_vertex_count;
+         if (compact) {
+             st().vertices_compact += batch_vertex_count;
+-            st().vertex_bytes_saved += batch_vertex_count * (sizeof(Vertex) - batch_stride);
++            if (batch_stride < sizeof(Vertex)) {
++                st().vertex_bytes_saved += batch_vertex_count * (sizeof(Vertex) - batch_stride);
++            }
+         }
+         st().indices_uploaded += batch_indices.size();
+         st().triangles += state.mode == GL_LINES ? batch_indices.size() / 2u : batch_indices.size() / 3u;
+@@ -2667,15 +3155,37 @@ struct GlRenderer::Impl {
+     // is nothing to draw.
+     bool append(const DrawCall &call, bool use_material_color, bool rect_clamp, const float *picture_rect = nullptr) {
+         const Span timing_append(*this, &GlTimes::append_us);
+-        const std::size_t vertex_total = call.vertices.size();
++        const bool has_compact = !call.compact_vertices.empty() && call.vertex_count != 0u;
++        const std::size_t vertex_total = has_compact ? call.vertex_count : call.vertices.size();
+         const std::size_t count = call.indices.empty() ? vertex_total : call.indices.size();
+         const bool through = call.through;
+-        const bool stage_through = through && (picture_rect != nullptr || rect_clamp);
++        const bool stage_through = through && !has_compact && (picture_rect != nullptr || rect_clamp);
+         index_scratch.clear();
+-        // The batch's layout comes from its program (batch_state is this draw's: every draw of a batch has the same flags).
+-        batch_stride = vertex_stride_for(batch_state.program_flags);
++        // The batch's layout comes from its state (batch_state is this draw's: every draw of a batch has the same layout).
++        batch_layout = static_cast<VertexLayoutKind>(batch_state.vertex_layout);
++        batch_stride = vertex_layout_stride(batch_layout);
+         const std::size_t first_vertex = batch_vertex_count;
+         std::size_t added = 0u;
++        const auto emit_rebased = [](std::uint16_t *out, const std::uint16_t *in, std::size_t n, std::uint16_t base) {
++            if (base == 0u) {
++                std::memcpy(out, in, n * sizeof(std::uint16_t));
++                return;
++            }
++            std::size_t i = 0u;
++#if defined(__ARM_NEON) && defined(__arm__)
++            const uint16x8_t vbase = vdupq_n_u16(base);
++            for (; i + 16u <= n; i += 16u) {
++                const uint16x8_t v0 = vld1q_u16(in + i);
++                const uint16x8_t v1 = vld1q_u16(in + i + 8u);
++                vst1q_u16(out + i, vaddq_u16(v0, vbase));
++                vst1q_u16(out + i + 8u, vaddq_u16(v1, vbase));
++            }
++            for (; i + 8u <= n; i += 8u) {
++                vst1q_u16(out + i, vaddq_u16(vld1q_u16(in + i), vbase));
++            }
++#endif
++            for (; i < n; ++i) out[i] = static_cast<std::uint16_t>(base + in[i]);
++        };
+         switch (call.primitive) {
+         case PrimitiveType::Triangles:
+         case PrimitiveType::TriangleStrip:
+@@ -2701,7 +3211,9 @@ struct GlRenderer::Impl {
+                         batch_open = true;
+                         return append(call, use_material_color, rect_clamp, picture_rect);
+                     }
+-                    if (stage_through) {
++                    if (has_compact) {
++                        add_compact_vertices(call, use_material_color, call.material_color);
++                    } else if (stage_through) {
+                         stage_through_vertices(call.vertices.data(), call.vertices.size(), use_material_color,
+                                                call.material_color, picture_rect);
+                         add_vertices(through_stage_.data(), through_stage_.size());
+@@ -2712,26 +3224,31 @@ struct GlRenderer::Impl {
+                     const auto base = static_cast<std::uint32_t>(first_vertex);
+                     const auto last = static_cast<std::uint32_t>(vertex_total - 1u);
+                     const std::uint16_t *in = call.indices.empty() ? nullptr : call.indices.data();
++                    const bool trusted = call.indices_trusted;
+                     const auto map = [&](std::size_t i) {
+                         const std::uint32_t mapped = in != nullptr ? in[i] : static_cast<std::uint32_t>(i);
+-                        return static_cast<std::uint16_t>(base + std::min(mapped, last));
++                        return static_cast<std::uint16_t>(base + (trusted ? mapped : std::min(mapped, last)));
+                     };
+                     if (call.primitive == PrimitiveType::Triangles) {
+                         // The common case, in 16-bit lanes (base + last fits: first_vertex + added <= 65535 was checked above).
+                         const auto base16 = static_cast<std::uint16_t>(base);
+                         const auto last16 = static_cast<std::uint16_t>(last);
+                         if (in != nullptr) {
+-                            std::size_t i = 0u;
++                            if (trusted) {
++                                emit_rebased(out, in, index_total, base16);
++                            } else {
++                                std::size_t i = 0u;
+ #if defined(__ARM_NEON) && defined(__arm__)
+-                            const uint16x8_t vbase = vdupq_n_u16(base16);
+-                            const uint16x8_t vlast = vdupq_n_u16(last16);
+-                            for (; i + 8u <= index_total; i += 8u) {
+-                                const uint16x8_t v = vld1q_u16(in + i);
+-                                vst1q_u16(out + i, vaddq_u16(vminq_u16(v, vlast), vbase));
+-                            }
++                                const uint16x8_t vbase = vdupq_n_u16(base16);
++                                const uint16x8_t vlast = vdupq_n_u16(last16);
++                                for (; i + 8u <= index_total; i += 8u) {
++                                    const uint16x8_t v = vld1q_u16(in + i);
++                                    vst1q_u16(out + i, vaddq_u16(vminq_u16(v, vlast), vbase));
++                                }
+ #endif
+-                            for (; i < index_total; ++i)
+-                                out[i] = static_cast<std::uint16_t>(base16 + std::min(in[i], last16));
++                                for (; i < index_total; ++i)
++                                    out[i] = static_cast<std::uint16_t>(base16 + std::min(in[i], last16));
++                            }
+                         } else {
+                             std::size_t i = 0u;
+ #if defined(__ARM_NEON) && defined(__arm__)
+@@ -2746,6 +3263,11 @@ struct GlRenderer::Impl {
+                             for (; i < index_total; ++i)  // i < count == vertex_total: never past last
+                                 out[i] = static_cast<std::uint16_t>(base16 + static_cast<std::uint16_t>(i));
+                         }
++                    } else if (in == nullptr && count <= kLutMaxVerts && count <= vertex_total) {
++                        const CanonicalLuts &luts = canonical_luts();
++                        const std::uint16_t *lut = call.primitive == PrimitiveType::TriangleStrip ? luts.strip.data()
++                                                                                                : luts.fan.data();
++                        emit_rebased(out, lut, index_total, static_cast<std::uint16_t>(base));
+                     } else if (call.primitive == PrimitiveType::TriangleStrip) {
+                         // Two triangles per step, (a b c) and (b d c) for the strip a b c d, each index read once and
+                         // the six written as three words (most of a mission frame is strips).
+@@ -2783,56 +3305,79 @@ struct GlRenderer::Impl {
+                     break;
+                 }
+             }
+-            triangle_indices(call.primitive, count, call.indices, vertex_total, index_scratch);
++            if (vertex_total == 0u) return false;
++            triangle_indices(call.primitive, count, call.indices, vertex_total, index_scratch, call.indices_trusted);
+             if (index_scratch.empty()) return false;
+             // A draw naming a few vertices of a large range writes only those.
+             const bool compact = vertex_total > 2u * index_scratch.size() + 32u;
+             if (compact) {
+                 compact_map.assign(vertex_total, 0xFFFFu);
+-                compact_vertices.clear();
+-                for (std::uint16_t &index : index_scratch) {
+-                    std::uint16_t &slot = compact_map[index];
+-                    if (slot == 0xFFFFu) {
+-                        slot = static_cast<std::uint16_t>(compact_vertices.size());
+-                        compact_vertices.push_back(call.vertices[index]);
++                if (has_compact) {
++                    const std::size_t src_stride = vertex_layout_stride(call.vertex_layout);
++                    compact_bytes_scratch_.clear();
++                    std::uint16_t next_slot = 0u;
++                    for (std::uint16_t &index : index_scratch) {
++                        std::uint16_t &slot = compact_map[index];
++                        if (slot == 0xFFFFu) {
++                            slot = next_slot++;
++                            const std::uint8_t *src = call.compact_vertices.data() + static_cast<std::size_t>(index) * src_stride;
++                            const std::size_t off = compact_bytes_scratch_.size();
++                            compact_bytes_scratch_.resize(off + src_stride);
++                            std::memcpy(compact_bytes_scratch_.data() + off, src, src_stride);
++                        }
++                        index = slot;
+                     }
+-                    index = slot;
++                    added = next_slot;
++                } else {
++                    compact_vertices.clear();
++                    for (std::uint16_t &index : index_scratch) {
++                        std::uint16_t &slot = compact_map[index];
++                        if (slot == 0xFFFFu) {
++                            slot = static_cast<std::uint16_t>(compact_vertices.size());
++                            compact_vertices.push_back(call.vertices[index]);
++                        }
++                        index = slot;
++                    }
++                    added = compact_vertices.size();
+                 }
++            } else {
++                added = vertex_total;
+             }
+-            const VertexList &source = compact ? compact_vertices : call.vertices;
+-            added = source.size();
+             if (first_vertex + added > 65535u) {
+                 flush();
+                 batch_open = true;
+                 return append(call, use_material_color, rect_clamp, picture_rect);
+             }
+-            if (stage_through) {
+-                stage_through_vertices(source.data(), source.size(), use_material_color, call.material_color, picture_rect);
+-                if (picture_rect == nullptr && rect_clamp &&
+-                    (call.primitive == PrimitiveType::TriangleStrip || call.primitive == PrimitiveType::TriangleFan) &&
+-                    count == 4u && index_scratch.size() == 6u) {
+-                    clamp_through_quad(through_stage_.data(), index_scratch.data(),
+-                                       static_cast<float>(call.texture.width), static_cast<float>(call.texture.height));
++            if (has_compact) {
++                if (compact) {
++                    add_compact_bytes(compact_bytes_scratch_.data(), added, call.vertex_layout,
++                                      use_material_color, call.material_color);
++                } else {
++                    add_compact_vertices(call, use_material_color, call.material_color);
+                 }
+-                add_vertices(through_stage_.data(), through_stage_.size());
+             } else {
+-                add_vertices(source.data(), source.size(), use_material_color, call.material_color);
++                const VertexList &source = compact ? compact_vertices : call.vertices;
++                if (stage_through) {
++                    stage_through_vertices(source.data(), source.size(), use_material_color, call.material_color, picture_rect);
++                    if (picture_rect == nullptr && rect_clamp &&
++                        (call.primitive == PrimitiveType::TriangleStrip || call.primitive == PrimitiveType::TriangleFan) &&
++                        count == 4u && index_scratch.size() == 6u) {
++                        clamp_through_quad(through_stage_.data(), index_scratch.data(),
++                                           static_cast<float>(call.texture.width), static_cast<float>(call.texture.height));
++                    }
++                    add_vertices(through_stage_.data(), through_stage_.size());
++                } else {
++                    add_vertices(source.data(), source.size(), use_material_color, call.material_color);
++                }
+             }
+             const auto base = static_cast<std::uint16_t>(first_vertex);
+             const std::size_t scratch_n = index_scratch.size();
+             std::uint16_t *out = batch_indices.extend(scratch_n);
+-            const std::uint16_t *in = index_scratch.data();
+-            std::size_t i = 0u;
+-#if defined(__ARM_NEON) && defined(__arm__)
+-            const uint16x8_t vbase = vdupq_n_u16(base);
+-            for (; i + 8u <= scratch_n; i += 8u) {
+-                vst1q_u16(out + i, vaddq_u16(vld1q_u16(in + i), vbase));
+-            }
+-#endif
+-            for (; i < scratch_n; ++i) out[i] = static_cast<std::uint16_t>(base + in[i]);
++            emit_rebased(out, index_scratch.data(), scratch_n, base);
+             break;
+         }
+         case PrimitiveType::Sprites: {
++            if (call.vertices.empty()) return false;
+             const std::size_t sprites = count / 2u;
+             if (sprites == 0u) return false;
+             added = sprites * 4u;
+@@ -2912,14 +3457,16 @@ struct GlRenderer::Impl {
+         }
+         case PrimitiveType::Lines:
+         case PrimitiveType::LineStrip: {
+-            if (vertex_total > 65535u || count < 2u) return false;
++            if (vertex_total == 0u || vertex_total > 65535u || count < 2u) return false;
+             added = vertex_total;
+             if (first_vertex + added > 65535u) {
+                 flush();
+                 batch_open = true;
+                 return append(call, use_material_color, rect_clamp, picture_rect);
+             }
+-            if (stage_through) {
++            if (has_compact) {
++                add_compact_vertices(call, use_material_color, call.material_color);
++            } else if (stage_through) {
+                 stage_through_vertices(call.vertices.data(), call.vertices.size(), use_material_color,
+                                        call.material_color, picture_rect);
+                 add_vertices(through_stage_.data(), through_stage_.size());
+@@ -2958,15 +3505,16 @@ struct GlRenderer::Impl {
+ 
+     // The lowest and highest alpha of the vertex colours (0..255). prepare_draw() has classified all-opaque and all-zero draws.
+     static alpha_test::Range vertex_alpha_range(const DrawCall &call) {
++        if (call.vertex_alpha_known) return {call.vertex_alpha_min, call.vertex_alpha_max};
+         if (call.prepared_vertex_alpha == 1u) return {255u, 255u};
+         if (call.prepared_vertex_alpha == 3u) return {0u, 0u};
++        if (call.vertices.empty()) return {0u, 255u};
+         std::uint32_t low = 255u, high = 0u;
+         for (const Vertex &vertex : call.vertices) {
+             const std::uint32_t alpha = vertex.color >> 24u;
+             low = std::min(low, alpha);
+             high = std::max(high, alpha);
+         }
+-        if (call.vertices.empty()) return {0u, 255u};
+         return {low, high};
+     }
+ 
+@@ -2982,26 +3530,32 @@ struct GlRenderer::Impl {
+         return entry.traits_known && entry.traits.transparent == 0u && entry.traits.translucent == 0u;
+     }
+ 
++    bool ensure_alpha_facts(const DrawCall &call, const TextureBinding &binding, bool textured, bool lit,
++                            const GuestMemory &memory, alpha_test::Facts &facts, bool &facts_ready) {
++        if (facts_ready) return true;
++        facts.texel = alpha_test::texel_alpha_use(textured, call.texture.alpha_from_texture, call.texture.function);
++        if (facts.texel != alpha_test::TexelAlpha::Replace) {
++            if (!colour_alpha_range(call, lit, facts.colour)) return false;
++        }
++        if (facts.texel != alpha_test::TexelAlpha::Unused) facts.texel_opaque = texel_alpha_is_255(call, binding, memory);
++        facts_ready = true;
++        return true;
++    }
++
+     // Every fragment of the draw passes its alpha test (so the program can leave it out). The shader's alpha is the vertex
+     // colour's (the material's without vertex colours; with lighting, the ambient alpha times the vertex's or the material's),
+     // times the texel's when the texture function uses it.
+     bool alpha_test_cannot_fail(const DrawCall &call, const TextureBinding &binding, bool textured, bool lit,
+-                                const GuestMemory &memory) {
++                                const GuestMemory &memory, alpha_test::Facts &facts, bool &facts_ready) {
+         const std::uint32_t function = call.alpha_test.function, reference = call.alpha_test.reference;
+         if (!settings.alpha_elide_range) {
+             // The first version's rule: every fragment has alpha 255.
+             if (!alpha_test::cannot_fail_at_255(function, reference)) return false;
+-            alpha_test::Facts facts;
+-            if (!colour_alpha_range(call, lit, facts.colour) || facts.colour.low != 255u) return false;
+-            facts.texel = alpha_test::texel_alpha_use(textured, call.texture.alpha_from_texture, call.texture.function);
+-            return facts.texel == alpha_test::TexelAlpha::Unused || texel_alpha_is_255(call, binding, memory);
++            if (!ensure_alpha_facts(call, binding, textured, lit, memory, facts, facts_ready)) return false;
++            if (facts.texel == alpha_test::TexelAlpha::Replace) return facts.texel_opaque;
++            return facts.colour.low == 255u && (facts.texel == alpha_test::TexelAlpha::Unused || facts.texel_opaque);
+         }
+-        alpha_test::Facts facts;
+-        facts.texel = alpha_test::texel_alpha_use(textured, call.texture.alpha_from_texture, call.texture.function);
+-        if (facts.texel != alpha_test::TexelAlpha::Replace) {
+-            if (!colour_alpha_range(call, lit, facts.colour)) return false;
+-        }
+-        if (facts.texel != alpha_test::TexelAlpha::Unused) facts.texel_opaque = texel_alpha_is_255(call, binding, memory);
++        if (!ensure_alpha_facts(call, binding, textured, lit, memory, facts, facts_ready)) return false;
+         return alpha_test::cannot_fail(function, reference, facts);
+     }
+ 
+@@ -3048,22 +3602,17 @@ struct GlRenderer::Impl {
+ 
+     // The blend of this draw leaves every fragment's colour as the shader wrote it.
+     bool blend_cannot_change_source(const DrawCall &call, const BlendPlan &plan, const TextureBinding &binding, bool textured,
+-                                    bool lit, const GuestMemory &memory) {
++                                    bool lit, const GuestMemory &memory, alpha_test::Facts &facts, bool &facts_ready) {
+         // The fix-up that overrides the source alpha for the destination factor (a fixed colour on both sides) is not "the
+         // fragment's alpha": leave it alone.
+-        if (plan.shader[0] > 3.5f) return false;
++        if (plan.shader_mode >= 4u) return false;
+         const blend_elide::Equation equation = elide_equation(plan.equation);
+         const blend_elide::Factor source = elide_factor(plan.source), destination = elide_factor(plan.destination);
+         // Cheap test first: could any alpha make this a source-only blend? (Then the facts, which may scan a texture, are worth it.)
+         if (!blend_elide::yields_source(equation, source, destination, {255u, 255u}) &&
+             !blend_elide::yields_source(equation, source, destination, {0u, 0u}))
+             return false;
+-        alpha_test::Facts facts;
+-        facts.texel = alpha_test::texel_alpha_use(textured, call.texture.alpha_from_texture, call.texture.function);
+-        if (facts.texel != alpha_test::TexelAlpha::Replace) {
+-            if (!colour_alpha_range(call, lit, facts.colour)) return false;
+-        }
+-        if (facts.texel != alpha_test::TexelAlpha::Unused) facts.texel_opaque = texel_alpha_is_255(call, binding, memory);
++        if (!ensure_alpha_facts(call, binding, textured, lit, memory, facts, facts_ready)) return false;
+         return blend_elide::yields_source(equation, source, destination, alpha_test::fragment_range(facts));
+     }
+ 
+@@ -3156,6 +3705,7 @@ struct GlRenderer::Impl {
+         if (call.texture.enabled && call.texture.alpha_from_texture && call.texture.function == 3u) return false;
+         const bool use_material = !call.has_vertex_color && !call.lighting_enabled;
+         if (use_material) return (call.material_color >> 24u) == 0u;
++        if (call.vertex_alpha_known) return call.vertex_alpha_max == 0u;
+         return call.prepared_vertex_alpha == 3u;   // prepare_draw() saw every vertex alpha at 0 (raw vertices: not known)
+     }
+ 
+@@ -3312,10 +3862,11 @@ struct GlRenderer::Impl {
+ 
+     // Resolves the texture of a draw: the target it lies in, or a decoded and cached one.
+     // Returns false when the draw cannot be drawn.
+-    bool resolve_texture(const DrawCall &call, const GuestMemory &memory, Target &drawn, TextureBinding &out) {
++    bool resolve_texture(const DrawCall &call, const GuestMemory &memory, Target &drawn, TextureBinding &out,
++                         bool target_checked, const TargetSource &cached_source) {
+         const TextureState &texture = call.texture;
+         TargetSource source;
+-        if (settings.target_textures) source = find_target_texture(memory, texture);
++        if (settings.target_textures) source = target_checked ? cached_source : find_target_texture(memory, texture);
+         if (source.target != nullptr) {
+             Target &from = *source.target;
+             resolve_picture(from);
+@@ -3417,8 +3968,31 @@ struct GlRenderer::Impl {
+                 }
+             }
+         }
+-        TextureEntry *entry = acquire_texture(memory, texture, call.through);
+-        if (entry == nullptr) return false;
++        TextureEntry *entry = nullptr;
++        const std::uint32_t tex_addr = GuestMemory::canonical(texture.address);
++        const std::uint32_t tex_size = (static_cast<std::uint32_t>(texture.width) << 16u) | texture.height;
++        const std::uint32_t tex_fmt = static_cast<std::uint32_t>(texture.format);
++        const std::uint32_t tex_clut_addr = GuestMemory::canonical(texture.clut_address);
++        if (last_tex_memo_.entry != nullptr && last_tex_memo_.list_serial == list_serial &&
++            last_tex_memo_.address == tex_addr && last_tex_memo_.size == tex_size &&
++            last_tex_memo_.buffer_width == texture.buffer_width && last_tex_memo_.format == tex_fmt &&
++            last_tex_memo_.swizzled == texture.swizzled && last_tex_memo_.clut_address == tex_clut_addr &&
++            last_tex_memo_.clut_format == texture.clut_format && last_tex_memo_.clut_shift == texture.clut_shift &&
++            last_tex_memo_.clut_mask == texture.clut_mask && last_tex_memo_.clut_offset == texture.clut_offset &&
++            last_tex_memo_.through == call.through &&
++            !last_tex_memo_.entry->hd.pending &&
++            !(last_tex_memo_.entry->ui_deferred && last_tex_memo_.entry->ui_tried != frames)) {
++            entry = last_tex_memo_.entry;
++            ++st().texture_hits;
++            entry->last_used = frames;
++            ++entry->uses;
++        } else {
++            entry = acquire_texture(memory, texture, call.through);
++            if (entry == nullptr) return false;
++            last_tex_memo_ = LastTexMemo{list_serial, tex_addr, tex_size, texture.buffer_width, tex_fmt,
++                                         texture.swizzled, tex_clut_addr, texture.clut_format, texture.clut_shift,
++                                         texture.clut_mask, texture.clut_offset, call.through, entry};
++        }
+         out.id = entry->id;
+         out.entry = entry;
+         if (!call.through && (opt.smooth || opt.mips)) note_3d_use(*entry, call, memory);
+@@ -3675,8 +4249,9 @@ struct GlRenderer::Impl {
+         ++draws;
+         ++frame_draws;
+         if (frame_draws < settings.draw_first || (settings.draw_last != 0u && frame_draws > settings.draw_last)) return;
+-        st().vertices_in += call.vertices.size();
+-        if (call.vertices.empty()) {
++        const std::size_t draw_verts = call.vertex_count != 0u ? call.vertex_count : call.vertices.size();
++        st().vertices_in += draw_verts;
++        if (draw_verts == 0u) {
+             ++st().skipped_draws;
+             return;
+         }
+@@ -3684,6 +4259,8 @@ struct GlRenderer::Impl {
+             ++st().skipped_draws;
+             return;
+         }
++        bool glow_checked_rt = false;
++        TargetSource glow_rt_source{};
+         if (settings.glow_mode != 0u) {
+             const std::uint32_t dst_addr = GuestMemory::canonical(call.target.color_address);
+             const std::uint32_t main_fb =
+@@ -3702,6 +4279,12 @@ struct GlRenderer::Impl {
+                 (tex_can_be_rt && skipped_src == nullptr && !samples_main)
+                     ? find_target_texture(memory, call.texture)
+                     : TargetSource{};
++            if (!tex_can_be_rt) {
++                glow_checked_rt = true;
++            } else if (skipped_src == nullptr && !samples_main) {
++                glow_checked_rt = true;
++                glow_rt_source = src;
++            }
+             const bool samples_rt = skipped_src != nullptr || samples_main || src.target != nullptr;
+ 
+             if (!call.through && !call.clear_mode && !samples_rt) {
+@@ -3765,7 +4348,11 @@ struct GlRenderer::Impl {
+             }
+             if (call.target.color_stride < 512u && !is_known_glow_addr(dst_addr)) clear_skipped_glow_target(call.target.color_address);
+         }
+-        if (call.target.color_stride >= 512u) scene_scale_step(call, memory);
++        if (call.target.color_stride >= 512u) {
++            const SsPhase prev_phase = ss_phase;
++            scene_scale_step(call, memory);
++            if (ss_phase != prev_phase) glow_checked_rt = false;
++        }
+         Target &target = target_for(call.target.color_address, call.target.color_stride, call.target.color_format);
+         if (target.unusable) {
+             ++st().skipped_draws;
+@@ -3780,6 +4367,7 @@ struct GlRenderer::Impl {
+         }
+         if (target.last_drawn_frame != frames || target.guest_word_count == 0u) {
+             snapshot_guest_words(memory, target);
++            glow_checked_rt = false;
+         }
+         target.last_drawn_frame = frames;
+         if (call.clear_mode) {
+@@ -3808,16 +4396,18 @@ struct GlRenderer::Impl {
+         TextureBinding binding;
+         bool textured = false;
+         if (call.texture.enabled) {
+-            textured = resolve_texture(call, memory, target, binding);
++            textured = resolve_texture(call, memory, target, binding, glow_checked_rt, glow_rt_source);
+             if (!textured) {
+                 ++st().skipped_draws;
+                 return;
+             }
+         }
++        alpha_test::Facts alpha_facts;
++        bool alpha_facts_ready = false;
+         if (alpha_test) {
+             ++st().alpha_tested;
+             perf::count_alpha_test_draw();
+-            if (settings.alpha_elide && alpha_test_cannot_fail(call, binding, textured, lit, memory)) {
++            if (settings.alpha_elide && alpha_test_cannot_fail(call, binding, textured, lit, memory, alpha_facts, alpha_facts_ready)) {
+                 alpha_test = false;
+                 ++st().alpha_elided;
+                 perf::count_alpha_test_dropped();
+@@ -3866,7 +4456,7 @@ struct GlRenderer::Impl {
+         if (blend.enable) {
+             ++st().blend_draws;
+             perf::count_gl_event(perf::GlEvent::BlendDraws);
+-            if (settings.blend_elide && blend_cannot_change_source(call, blend, binding, textured, lit, memory)) {
++            if (settings.blend_elide && blend_cannot_change_source(call, blend, binding, textured, lit, memory, alpha_facts, alpha_facts_ready)) {
+                 // Drawn as ONE / ZERO with blending off: the same colour, and the alpha written is the source's either way.
+                 blend.enable = false;
+                 blend.source = GL_ONE;
+@@ -3963,10 +4553,13 @@ struct GlRenderer::Impl {
+         // Select RECTCLAMP only when the draw truly needs sub-rect UV clamping so normal textured draws pass raw
+         // v_texcoord directly to texture2D() for SGX543 PDS hardware pre-sampling.
+         const bool rect_clamp = sharpen || (can_rect_clamp && through_needs_rect_clamp(call, binding, state));
++        const std::uint8_t skin_bones =
++            (!through && settings.gpu_skin && call.skin_bones != 0u && call.bone_rows != nullptr) ? call.skin_bones : 0u;
++        const std::uint32_t skin_flag = skin_bones == 0u ? 0u : (skin_bones <= 4u ? glsl::kSkin4 : glsl::kSkin8);
+         state.program_flags = (through ? glsl::kThrough : 0u) | (lit ? glsl::kLight : 0u) | (fogged ? glsl::kFog : 0u) |
+                               (textured ? glsl::kTexture : 0u) | (alpha_test ? glsl::kAlphaTest : 0u) |
+                               (rect_clamp ? glsl::kRectClamp : 0u) | (pixel_lit ? glsl::kPixelLight : 0u) |
+-                              (sharpen ? glsl::kSharpen : 0u);
++                              (sharpen ? glsl::kSharpen : 0u) | skin_flag;
+         if (alpha_test) {
+             const float ref = static_cast<float>(call.alpha_test.reference);
+             state.alpha[0] = static_cast<float>(call.alpha_test.function);
+@@ -3985,10 +4578,14 @@ struct GlRenderer::Impl {
+                 }
+             }
+             state.program_flags = glsl::specialize(
+-                state.program_flags, static_cast<std::uint32_t>(state.texenv[0] + 0.5f), state.texenv[1] > 0.5f,
+-                state.texenv[2] > 0.5f, static_cast<std::uint32_t>(state.alpha[0] + 0.5f),
+-                static_cast<std::uint32_t>(state.shader_blend[0] + 0.5f), light_codes);
+-        }
++                state.program_flags, textured ? call.texture.function : 0u,
++                textured && call.texture.alpha_from_texture, textured && binding.opaque,
++                alpha_test ? call.alpha_test.function : 0u, blend.shader_mode, light_codes);
++        }
++        state.bone_serial = skin_bones != 0u ? call.bone_serial : 0u;
++        const VertexLayoutKind draw_layout = vertex_layout_for(state.program_flags);
++        state.vertex_layout = static_cast<std::uint32_t>(draw_layout);
++        if (skin_bones != 0u) ++st().gpu_skin_draws;
+         // Transform.
+         if (!through) {
+             // Bit for bit (the same matrices are the same bits; the float comparison was a third of this function).
+@@ -4034,8 +4631,40 @@ struct GlRenderer::Impl {
+             state.environment_high = static_cast<std::uint32_t>(call.environment_version >> 32u);
+         }
+ 
+-        const bool merge = settings.merge_draws && batch_open && state.mode == batch_state.mode &&
+-                           same_words(&state, &batch_state, kDrawStateCompared / 4u);
++        if (settings.static_vbo && call.static_mesh_key != 0u && !through && state.mode == GL_TRIANGLES) {
++            if (const StaticVboEntry *static_entry = resolve_or_upload_static_vbo(call, draw_layout)) {
++                if (batch_open) flush();
++                if (!environment_valid || ((lit || fogged) && (call.environment_version == 0u || environment_version != call.environment_version)))
++                    if (lit || fogged) refresh_environment(call);
++                if (lit && (call.material_version == 0u || material_version != call.material_version)) refresh_material(call);
++                std::memcpy(state.transform, memo_transform.data(), sizeof(state.transform));
++                if (lit) std::memcpy(state.world, call.world.data(), sizeof(state.world));
++                if (skin_bones != 0u) {
++                    std::memcpy(state.bones, call.bone_rows, (skin_bones <= 4u ? 48u : 96u) * sizeof(float));
++                }
++                draw_static_vbo(state, *static_entry, target);
++                if (blend_elided) {
++                    ++st().blend_elided;
++                    perf::count_gl_event(perf::GlEvent::BlendElided);
++                }
++                if (settings.trace) {
++                    std::uint64_t signature = 1469598103934665603ull;
++                    const auto *words = reinterpret_cast<const std::uint32_t *>(&state);
++                    for (std::size_t i = 0; i < kDrawStateCompared / 4u; ++i) signature = (signature ^ words[i]) * 1099511628211ull;
++                    std::cerr << "[gl] draw " << draws << " " << glsl::describe(state.program_flags) << " prim "
++                              << static_cast<int>(call.primitive) << " vertices " << draw_verts << " target 0x"
++                              << std::hex << target.address << " tex 0x" << call.texture.address << std::dec << " gl " << state.texture
++                              << " blend " << state.blend_enable << "/" << state.blend_source << "/" << state.blend_destination
++                              << " depth " << state.depth_test << "/" << state.depth_function << "/" << state.depth_write
++                              << " sig " << std::hex << signature << std::dec << " (static)\n";
++                }
++                return;
++            }
++        }
++
++        bool merge = settings.merge_draws && batch_open && state.mode == batch_state.mode &&
++                     same_words(&state, &batch_state, kDrawStateCompared / 4u);
++        if (merge && skin_bones != 0u && state.bone_serial == 0u) merge = false;
+         if (batch_open && !merge) {
+             if (settings.merge_break_stats) count_merge_break(state);
+             flush();
+@@ -4047,9 +4676,13 @@ struct GlRenderer::Impl {
+         const bool use_material_color = !call.has_vertex_color && !call.lighting_enabled;
+         const bool was_open = batch_open;
+         if (!merge) {
+-            if (!through) std::memcpy(state.transform, memo_transform.data(), sizeof(state.transform));
+-            if (lit) std::memcpy(state.world, call.world.data(), sizeof(state.world));
+-            batch_state = state;
++            std::memcpy(&batch_state, &state, kDrawStateCompared);
++            if (!through) std::memcpy(batch_state.transform, memo_transform.data(), sizeof(batch_state.transform));
++            if (lit) std::memcpy(batch_state.world, call.world.data(), sizeof(batch_state.world));
++            if (fogged) std::memcpy(batch_state.view_z, state.view_z, sizeof(batch_state.view_z));
++            if (skin_bones != 0u) {
++                std::memcpy(batch_state.bones, call.bone_rows, (skin_bones <= 4u ? 48u : 96u) * sizeof(float));
++            }
+         }
+         batch_open = true;
+         const std::size_t before_indices = batch_indices.size();
+@@ -4087,7 +4720,7 @@ struct GlRenderer::Impl {
+             const auto *words = reinterpret_cast<const std::uint32_t *>(&state);
+             for (std::size_t i = 0; i < kDrawStateCompared / 4u; ++i) signature = (signature ^ words[i]) * 1099511628211ull;
+             std::cerr << "[gl] draw " << draws << " " << glsl::describe(state.program_flags) << " prim "
+-                      << static_cast<int>(call.primitive) << " vertices " << call.vertices.size() << " target 0x"
++                      << static_cast<int>(call.primitive) << " vertices " << draw_verts << " target 0x"
+                       << std::hex << target.address << " tex 0x" << call.texture.address << std::dec << " gl " << state.texture
+                       << " blend " << state.blend_enable << "/" << state.blend_source << "/" << state.blend_destination
+                       << " depth " << state.depth_test << "/" << state.depth_function << "/" << state.depth_write
+@@ -4286,6 +4919,7 @@ struct GlRenderer::Impl {
+         if (settings.timing != 0u) gt.present_us += micros_since(present_start);
+         report_times();
+         ++frames;
++        drain_deferred_static_frees(false);
+         evict_textures();
+         release_stale_hd();
+         release_idle_hd_movie();
+@@ -4403,6 +5037,9 @@ bool apply_gl_setting(GlSettings &settings, const std::string &name, const std::
+     else if (name == "prewarm") settings.prewarm = flag;
+     else if (name == "variant_dir") settings.variant_dir = value;
+     else if (name == "compact_vertices") settings.compact_vertices = flag;
++    else if (name == "gpu_skin") settings.gpu_skin = flag;
++    else if (name == "static_vbo") settings.static_vbo = flag;
++    else if (name == "static_vbo_budget_mb") settings.static_vbo_budget_mb = u32;
+     else if (name == "ui_upscale_budget_us") settings.ui_upscale_budget_us = u32;
+     else if (name == "ui_upscale_max_us") settings.ui_upscale_max_us = u32;
+     else if (name == "vgl_skip_redundant") settings.vgl_skip_redundant = flag;
+@@ -4442,7 +5079,7 @@ bool apply_gl_setting(GlSettings &settings, const std::string &name, const std::
+ const std::vector<std::string> &gl_setting_names() {
+     static const std::vector<std::string> names = {
+         "display_scale", "display_scale_percent", "offscreen_scale", "no_blend_color", "through_depth", "texture_check_interval",
+-        "writeback", "texture_budget_mb", "stats_every", "timing", "gpu_timing", "scratch_buffers", "texture_always_validate", "merge", "null_draw", "fill_test", "specialize", "alpha_elide", "alpha_elide_range", "blend_elide", "alpha_census", "target_precreate", "warm_check", "vgl_gc_pause_ms", "scene_depth_trim", "scene_mask_skip", "fxaa_quality", "aa_auto", "scene_scale", "scene_scale_percent", "scene_scale_retry_s", "scene_scale_need_idle_us", "aa_auto_retry_s", "aa_auto_need_idle_us", "aa_auto_budget_ms", "aa_auto_min_frames", "test_slow_ms", "test_slow_from", "test_slow_frames", "skip_invisible", "ui_upscale", "ui_upscale_budget_us", "ui_upscale_max_us", "prewarm", "variant_dir", "compact_vertices", "vgl_skip_redundant", "depth_bits", "target_textures",
++        "writeback", "texture_budget_mb", "stats_every", "timing", "gpu_timing", "scratch_buffers", "texture_always_validate", "merge", "null_draw", "fill_test", "specialize", "alpha_elide", "alpha_elide_range", "blend_elide", "alpha_census", "target_precreate", "warm_check", "vgl_gc_pause_ms", "scene_depth_trim", "scene_mask_skip", "fxaa_quality", "aa_auto", "scene_scale", "scene_scale_percent", "scene_scale_retry_s", "scene_scale_need_idle_us", "aa_auto_retry_s", "aa_auto_need_idle_us", "aa_auto_budget_ms", "aa_auto_min_frames", "test_slow_ms", "test_slow_from", "test_slow_frames", "skip_invisible", "ui_upscale", "ui_upscale_budget_us", "ui_upscale_max_us", "prewarm", "variant_dir", "compact_vertices", "gpu_skin", "static_vbo", "static_vbo_budget_mb", "vgl_skip_redundant", "depth_bits", "target_textures",
+         "use_glclear", "quad_clear", "rect_clamp", "cull", "lighting", "fog", "alpha_test", "blend", "depth_test", "flip_winding",
+         "trace", "trace_targets", "draw_first", "draw_last", "direct_display", "direct_fbo0", "auto_prefer_msaa", "trilinear", "shader_fp16",
+         "lod_bias", "msaa_override", "glow_mode"};
+@@ -4492,6 +5129,7 @@ bool GlRenderer::initialize(const RendererConfig &, std::string &error) {
+         std::cout << "[gl] speed features: specialize=" << g.specialize << " alpha_elide=" << g.alpha_elide << "/" << g.alpha_elide_range
+                   << " blend_elide=" << g.blend_elide << " alpha_census=" << g.alpha_census << " target_precreate=" << g.target_precreate
+                   << " warm_check=" << g.warm_check << " skip_invisible=" << g.skip_invisible << " compact_vertices=" << g.compact_vertices
++                  << " gpu_skin=" << g.gpu_skin << " static_vbo=" << g.static_vbo
+                   << " vgl_skip_redundant=" << g.vgl_skip_redundant << " scratch_buffers=" << g.scratch_buffers
+                   << " merge=" << g.merge_draws << " ui_upscale=" << g.ui_upscale << " prewarm=" << g.prewarm
+                   << " direct_display=" << g.direct_display << " direct_fbo0=" << g.direct_fbo0 << " auto_prefer_msaa=" << g.auto_prefer_msaa
+@@ -4530,11 +5168,48 @@ void GlRenderer::shutdown() {
+     if (!impl.ready) return;
+     impl.ready = false;
+     impl.known_glow_count_ = 0u;
++    impl.last_target_ptr_ = nullptr;
++    impl.last_tex_memo_.entry = nullptr;
+     impl.client_arrays();
+     for (GLuint &v : impl.scratch_vao) {
+         glp::delete_vao(v);
+         v = 0u;
+     }
++    for (GLuint &v : impl.static_vao) {
++        glp::delete_vao(v);
++        v = 0u;
++    }
++    if (impl.scratch_vbo != 0u) {
++        glDeleteBuffers(1, &impl.scratch_vbo);
++        impl.scratch_vbo = 0u;
++    }
++    if (impl.scratch_ibo != 0u) {
++        glDeleteBuffers(1, &impl.scratch_ibo);
++        impl.scratch_ibo = 0u;
++    }
++    if (impl.static_vbo != 0u) {
++        glDeleteBuffers(1, &impl.static_vbo);
++        impl.static_vbo = 0u;
++    }
++    if (impl.static_ibo != 0u) {
++        glDeleteBuffers(1, &impl.static_ibo);
++        impl.static_ibo = 0u;
++    }
++    {
++        const GlStats &s = impl.total_stats;
++        const GlStats &f = impl.frame_stats;
++        const std::uint64_t sh = s.static_vbo_hits + f.static_vbo_hits;
++        const std::uint64_t su = s.static_vbo_uploads + f.static_vbo_uploads;
++        const std::uint64_t se = s.static_vbo_evictions + f.static_vbo_evictions;
++        const std::uint64_t gs = s.gpu_skin_draws + f.gpu_skin_draws;
++        const std::uint64_t sub = s.submits + f.submits;
++        if (sh != 0u || su != 0u || gs != 0u) {
++            std::cerr << "[gl] geometry: submits=" << sub << " gpu_skin=" << gs
++                      << " static_vbo hits=" << sh << " uploads=" << su << " evict=" << se
++                      << " ram=" << (impl.static_vbo_bytes_ >> 10u) << " KiB\n";
++        }
++    }
++    impl.clear_static_vbos();
+     if (impl.quad_vao != 0u) {
+         glp::delete_vao(impl.quad_vao);
+         impl.quad_vao = 0u;
+@@ -4565,36 +5240,64 @@ void GlRenderer::begin_display_list() {
+                       << h.resident_textures << " tex " << (h.resident_bytes >> 10u) << " KiB (peak " << (h.peak_bytes >> 10u)
+                       << " KiB of " << (impl.hd.budget_bytes() >> 20u) << " MB), hits " << h.hits << ", misses " << h.misses << ", over budget " << h.skipped_budget
+                       << ", failed " << h.upload_failed << ", read " << (h.blob_bytes >> 10u) << " KiB" << std::endl;
++            const GlStats &ts = impl.total_stats;
++            const GlStats &fs = impl.frame_stats;
++            const std::uint64_t sh = ts.static_vbo_hits + fs.static_vbo_hits;
++            const std::uint64_t su = ts.static_vbo_uploads + fs.static_vbo_uploads;
++            const std::uint64_t se = ts.static_vbo_evictions + fs.static_vbo_evictions;
++            const std::uint64_t gs = ts.gpu_skin_draws + fs.gpu_skin_draws;
++            const std::uint64_t sub = ts.submits + fs.submits;
++            if (sh != 0u || su != 0u || gs != 0u) {
++                std::cout << "[gl] geometry: submits=" << sub << " gpu_skin=" << gs
++                          << " static_vbo hits=" << sh << " uploads=" << su << " evict=" << se
++                          << " resident=" << (impl.static_vbo_bytes_ >> 10u) << " KiB/"
++                          << impl.settings.static_vbo_budget_mb << " MB" << std::endl;
++            }
+         }
+     }
+     ++impl.list_serial;
++    impl.last_tex_memo_.entry = nullptr;
+     impl.target_verdict_count_ = 0u;
+     impl.target_verdict_cursor_ = 0u;
+ }
+ 
++bool GlRenderer::compact_decode() const noexcept {
++    return impl_->settings.compact_vertices && impl_->settings.lighting && !impl_->settings.alpha_census;
++}
++
++bool GlRenderer::gpu_skinning() const noexcept {
++    return impl_->settings.gpu_skin && compact_decode();
++}
++
++const StaticVboDirectory *GlRenderer::static_vbo_directory() const noexcept {
++    return (impl_->settings.static_vbo && compact_decode()) ? &impl_->static_vbo_dir_ : nullptr;
++}
++
+ void GlRenderer::submit(const DrawCall &call, const GuestMemory &memory) { impl_->submit(call, memory); }
+ 
+ void GlRenderer::prepare_draw(DrawCall &call) const {
++    if (call.static_mesh_key != 0u && !call.static_mesh_upload) return;
+     // Whether every vertex is opaque (for the alpha-test elision of submit()).
+     // decode_vertices() already computes this in-register on the fast path; only scan if unset.
+-    if (call.prepared_vertex_alpha == 0u) {
++    if (!call.vertex_alpha_known && call.prepared_vertex_alpha == 0u && !call.vertices.empty()) {
+         std::uint32_t all = 0xFFFFFFFFu, any = 0u;
+         for (const Vertex &vertex : call.vertices) {
+             all &= vertex.color;
+             any |= vertex.color;
+         }
+         // 1: all opaque, 3: all at alpha 0 (an invisible draw, see skip_invisible), 2: neither.
+-        call.prepared_vertex_alpha = (all >> 24u) == 0xFFu ? 1u : ((any >> 24u) == 0u && !call.vertices.empty() ? 3u : 2u);
++        call.prepared_vertex_alpha = (all >> 24u) == 0xFFu ? 1u : ((any >> 24u) == 0u ? 3u : 2u);
+     }
+     // Only transformed draws: through-mode strips keep their shape for the sprite and picture clamps of submit().
+     if (call.through || (call.primitive != PrimitiveType::TriangleStrip && call.primitive != PrimitiveType::TriangleFan))
+         return;
+-    const std::size_t vertex_total = call.vertices.size();
++    const std::size_t vertex_total = call.vertex_count != 0u ? call.vertex_count : call.vertices.size();
+     const std::size_t count = call.indices.empty() ? vertex_total : call.indices.size();
+     if (vertex_total == 0u || vertex_total > 65535u || count < 3u) return;
++    if (call.indices.empty() && vertex_total <= kLutMaxVerts && call.static_mesh_key == 0u) return;
+     std::vector<std::uint16_t> &list = impl_->prepare_line.indices;
+     // GeState::draw_primitive() guarantees rebased indices < vertex_count and unindexed count == vertex_count.
+-    const bool trusted = call.indices.empty() ? (count <= vertex_total) : (call.index_address != 0u);
++    const bool trusted = call.indices_trusted || (call.indices.empty() ? (count <= vertex_total) : (call.index_address != 0u));
+     if (!triangle_indices(call.primitive, count, call.indices, vertex_total, list, trusted) || list.empty()) return;
+     call.indices.swap(list);
+     call.primitive = PrimitiveType::Triangles;
+@@ -4891,6 +5594,7 @@ void GlRenderer::clear_texture_cache() {
+     Impl &impl = *impl_;
+     if (!impl.ready) return;
+     impl.flush();
++    impl.last_tex_memo_.entry = nullptr;
+     for (auto &entry : impl.textures) impl.destroy_texture(*entry.second);
+     impl.textures.clear();
+     impl.release_idle_cpu_pictures(true);
+diff --git a/host/gpu/gl/gl_renderer.hpp b/host/gpu/gl/gl_renderer.hpp
+index 3aa193f..a047e32 100644
+--- a/host/gpu/gl/gl_renderer.hpp
++++ b/host/gpu/gl/gl_renderer.hpp
+@@ -151,6 +151,15 @@ struct GlSettings {
+     // well (24). The picture is the same; the renderer thread copies, and the GPU fetches, fewer vertex bytes (about
+     // 15 % fewer in a mission, where three quarters of the vertices are lit). 2D draws keep the whole vertex.
+     bool compact_vertices{false};
++#if defined(__vita__)
++    bool gpu_skin{true};
++    bool static_vbo{true};
++    std::uint32_t static_vbo_budget_mb{16u};
++#else
++    bool gpu_skin{false};
++    bool static_vbo{false};
++    std::uint32_t static_vbo_budget_mb{16u};
++#endif
+     // Of ui_upscale: the most time (microseconds) the passes of one frame may take once the first has run; a texture
+     // over it is drawn as the original and done at a later frame. 0 = no limit.
+     std::uint32_t ui_upscale_budget_us{1500};
+@@ -316,6 +325,10 @@ struct GlStats {
+     std::uint64_t late_targets{};       // targets and extra textures made after the first frame of play
+     std::uint64_t post_textures{};      // FXAA second textures made (at the display target's creation, or when the options asked for FXAA)
+     std::uint64_t target_failures{};    // allocations of a target that failed (logged once each)
++    std::uint64_t static_vbo_hits{};
++    std::uint64_t static_vbo_uploads{};
++    std::uint64_t static_vbo_evictions{};
++    std::uint64_t gpu_skin_draws{};
+     // Why a draw could not join the batch in flight: the state group that differed first
+     // (a draw can differ in several; it is counted once, under the first of these in order).
+     enum MergeBreak : std::size_t {
+@@ -340,6 +353,9 @@ public:
+     [[nodiscard]] bool available() const noexcept override;
+ 
+     void begin_display_list() override;
++    [[nodiscard]] bool compact_decode() const noexcept override;
++    [[nodiscard]] bool gpu_skinning() const noexcept override;
++    [[nodiscard]] const StaticVboDirectory *static_vbo_directory() const noexcept override;
+     void submit(const DrawCall &call, const GuestMemory &memory) override;
+     // Turns a transformed triangle strip or fan into the triangle list submit() would make of it (indices in the
+     // order of triangle_indices()), so that the GL thread only rebases them.
+diff --git a/host/gpu/gl/gl_shaders.cpp b/host/gpu/gl/gl_shaders.cpp
+index 03fa0b1..0721e47 100644
+--- a/host/gpu/gl/gl_shaders.cpp
++++ b/host/gpu/gl/gl_shaders.cpp
+@@ -12,6 +12,7 @@ const char *const kUniformNames[kUniformCount] = {
+     "u_material_diffuse", "u_material_specular", "u_ambient", "u_light_position", "u_light_direction",
+     "u_light_attenuation", "u_light_spot", "u_light_ambient", "u_light_diffuse", "u_light_specular",
+     "u_texture",   "u_texenv",        "u_alpha",        "u_blend",     "u_inv_size",
++    "u_bones",
+ };
+ 
+ std::string fp16_defines(bool fp16) {
+@@ -31,7 +32,8 @@ std::string fp16_defines(bool fp16) {
+ 
+ std::string defines(std::uint32_t flags) {
+     std::string out;
+-    if ((flags & kThrough) != 0u) out += "#define THROUGH 1\n";
++    const bool through = (flags & kThrough) != 0u;
++    if (through) out += "#define THROUGH 1\n";
+     if ((flags & kLight) != 0u) {
+         out += "#define LIGHT 1\n";
+         // One macro per place the lighting runs, so the sources test a single name (the translator to Cg
+@@ -41,8 +43,13 @@ std::string defines(std::uint32_t flags) {
+     if ((flags & kFog) != 0u) out += "#define FOG 1\n";
+     if ((flags & kTexture) != 0u) out += "#define TEXTURE 1\n";
+     if ((flags & kAlphaTest) != 0u) out += "#define ALPHATEST 1\n";
+-    if ((flags & kRectClamp) != 0u) out += "#define RECTCLAMP 1\n";
+-    if ((flags & kSharpen) != 0u) out += "#define SHARPEN 1\n";
++    if (through) {
++        if ((flags & kRectClamp) != 0u) out += "#define RECTCLAMP 1\n";
++        if ((flags & kSharpen) != 0u) out += "#define SHARPEN 1\n";
++    } else {
++        if ((flags & kSkin4) != 0u) out += "#define SKIN4 1\n";
++        else if ((flags & kSkin8) != 0u) out += "#define SKIN8 1\n";
++    }
+     return out;
+ }
+ 
+@@ -261,6 +268,119 @@ void main() {
+ }
+ )GLSL";
+ 
++// Separate skinned vertex templates so unskinned programs keep byte-identical GLSL and cached .gxp hashes.
++const char *const kVertexHeadSkin = R"GLSL(
++precision highp float;
++attribute vec4 a_position;
++attribute vec3 a_normal;
++attribute vec2 a_texcoord;
++attribute vec4 a_color;
++#ifdef SKIN4
++attribute vec4 a_weights0;
++uniform vec4 u_bones[12];
++#endif
++#ifdef SKIN8
++attribute vec4 a_weights0;
++attribute vec4 a_weights1;
++uniform vec4 u_bones[24];
++#endif
++uniform vec4 u_uv;
++varying vec2 v_texcoord;
++varying HVEC4 v_color;
++#ifdef RECTCLAMP
++varying vec4 v_rect;
++#endif
++#ifdef LIGHT_VERTEX
++varying HVEC3 v_specular;
++#endif
++#ifdef LIGHT_PIXEL
++varying vec3 v_world;
++varying vec3 v_normal;
++#endif
++#ifdef FOG
++varying HFLOAT v_fog;
++#endif
++uniform vec2 u_flip;
++#ifdef THROUGH
++uniform vec2 u_screen;
++#else
++uniform mat4 u_transform;
++#endif
++#ifdef LIGHT
++uniform mat4 u_world;
++#endif
++)GLSL";
++
++const char *const kVertexBodySkin = R"GLSL(
++#ifdef FOG
++uniform vec4 u_view_z;
++uniform vec4 u_fog;
++#endif
++
++void main() {
++    v_texcoord = a_texcoord * u_uv.xy + u_uv.zw;
++    v_color = HVEC4(a_color);
++#ifdef THROUGH
++#ifdef RECTCLAMP
++    // Through-mode quads carry the texels they may sample in the normal and w.
++    v_rect = vec4(a_normal.xy, a_normal.z, a_position.w);
++    v_rect = vec4(v_rect.xy * u_uv.xy + u_uv.zw, v_rect.zw * u_uv.xy + u_uv.zw);
++#endif
++    gl_Position = vec4((a_position.x / u_screen.x * 2.0 - 1.0) * u_flip.x,
++                       (a_position.y / u_screen.y * 2.0 - 1.0) * u_flip.y,
++                       clamp(a_position.z / 65535.0, 0.0, 1.0) * 2.0 - 1.0, 1.0);
++#else
++#if defined(SKIN4) || defined(SKIN8)
++    vec4 raw_pos = vec4(a_position.xyz, 1.0);
++    vec4 r0 = u_bones[0] * a_weights0.x + u_bones[3] * a_weights0.y + u_bones[6] * a_weights0.z + u_bones[9] * a_weights0.w;
++    vec4 r1 = u_bones[1] * a_weights0.x + u_bones[4] * a_weights0.y + u_bones[7] * a_weights0.z + u_bones[10] * a_weights0.w;
++    vec4 r2 = u_bones[2] * a_weights0.x + u_bones[5] * a_weights0.y + u_bones[8] * a_weights0.z + u_bones[11] * a_weights0.w;
++#ifdef SKIN8
++    r0 += u_bones[12] * a_weights1.x + u_bones[15] * a_weights1.y + u_bones[18] * a_weights1.z + u_bones[21] * a_weights1.w;
++    r1 += u_bones[13] * a_weights1.x + u_bones[16] * a_weights1.y + u_bones[19] * a_weights1.z + u_bones[22] * a_weights1.w;
++    r2 += u_bones[14] * a_weights1.x + u_bones[17] * a_weights1.y + u_bones[20] * a_weights1.z + u_bones[23] * a_weights1.w;
++#endif
++    vec3 skin_pos = vec3(dot(r0, raw_pos), dot(r1, raw_pos), dot(r2, raw_pos));
++#ifdef LIGHT
++    vec3 skin_nrm = vec3(dot(r0.xyz, a_normal), dot(r1.xyz, a_normal), dot(r2.xyz, a_normal));
++#endif
++#else
++    vec3 skin_pos = a_position.xyz;
++#ifdef LIGHT
++    vec3 skin_nrm = a_normal;
++#endif
++#endif
++#ifdef LIGHT
++    vec3 world_position = (u_world * vec4(skin_pos, 1.0)).xyz;
++    // Skinned normals come out of the bone matrices far from unit length, so
++    // the GE's normalisation after the transform matters.
++    vec3 world_normal = (u_world * vec4(skin_nrm, 0.0)).xyz;
++    float length_squared = dot(world_normal, world_normal);
++    world_normal = length_squared > 0.0 ? world_normal * inversesqrt(length_squared) : vec3(0.0, 0.0, 1.0);
++#ifdef LIGHT_VERTEX
++    vec4 lit_color;
++    vec3 lit_specular;
++    light_eval(world_position, world_normal, a_color, lit_color, lit_specular);
++    v_color = HVEC4(lit_color);
++    v_specular = HVEC3(lit_specular);
++#else
++    v_world = world_position;
++    v_normal = world_normal;
++#endif
++#endif
++#ifdef FOG
++    // Fog runs linearly from 1 (clear) to 0 (fogged) with view-space z,
++    // which is negative in front of the camera: (z + end) * scale.
++    // Clamped to [-256, 256] so large triangles crossing the fog plane stay linear across [0, 1] without FP16 overflow.
++    v_fog = HFLOAT(clamp((dot(u_view_z, vec4(skin_pos, 1.0)) + u_fog.x) * u_fog.y, -256.0, 256.0));
++#endif
++    vec4 clip_position = u_transform * vec4(skin_pos, 1.0);
++    clip_position.xy *= u_flip;
++    gl_Position = clip_position;
++#endif
++}
++)GLSL";
++
+ const char *const kFragmentHead = R"GLSL(
+ #ifdef GL_FRAGMENT_PRECISION_HIGH
+ precision highp float;
+@@ -607,22 +727,25 @@ std::string light_function_source(std::uint32_t flags = 0u) {
+ // The lighting code and its uniforms are in the vertex shader (the GE's own way) or in the fragment shader
+ // (gfx.pixel_lighting), never in both: a uniform declared in both stages would have to agree in precision.
+ std::string vertex_source(std::uint32_t flags, bool fp16) {
+-    std::string out = "#version 100\n" + fp16_defines(fp16) + defines(flags) + kVertexHead;
++    const bool skinned = (flags & kThrough) == 0u && (flags & (kSkin4 | kSkin8)) != 0u;
++    std::string out = "#version 100\n" + fp16_defines(fp16) + defines(flags) + (skinned ? kVertexHeadSkin : kVertexHead);
+     if ((flags & kLight) != 0u && (flags & kPixelLight) == 0u) {
+         out += kLightUniforms;
+         out += light_function_source(flags);
+     }
+-    out += kVertexBody;
++    out += skinned ? kVertexBodySkin : kVertexBody;
+     return out;
+ }
+ 
+ std::string fragment_source(std::uint32_t flags, bool fp16) {
+-    std::string out = "#version 100\n" + fp16_defines(fp16) + defines(flags) + specialization_defines(flags) + kFragmentHead;
+-    if ((flags & kLight) != 0u && (flags & kPixelLight) != 0u) {
++    // Strip vertex-only skinning bits on !kThrough so skinned draws reuse unskinned fragment shaders and .gxp hashes.
++    const std::uint32_t frag_flags = ((flags & kThrough) == 0u) ? (flags & ~(kSkin4 | kSkin8)) : flags;
++    std::string out = "#version 100\n" + fp16_defines(fp16) + defines(frag_flags) + specialization_defines(frag_flags) + kFragmentHead;
++    if ((frag_flags & kLight) != 0u && (frag_flags & kPixelLight) != 0u) {
+         out += kLightUniforms;
+-        out += light_function_source(flags);
++        out += light_function_source(frag_flags);
+     }
+-    if ((flags & kSharpen) != 0u) {
++    if ((flags & kThrough) != 0u && (flags & kSharpen) != 0u) {
+         out += kPictureTapRect;
+         out += kBicubicFunction;
+     }
+@@ -635,10 +758,13 @@ std::vector<std::uint32_t> valid_program_flags() {
+     for (std::uint32_t flags = 0; flags < (1u << kProgramFlagBits); ++flags) {
+         const bool through = (flags & kThrough) != 0u;
+         if (through && (flags & (kLight | kFog | kPixelLight)) != 0u) continue;
+-        if (!through && (flags & kRectClamp) != 0u) continue;
+-        if ((flags & kRectClamp) != 0u && (flags & kTexture) == 0u) continue;
++        if (through) {
++            if ((flags & kRectClamp) != 0u && (flags & kTexture) == 0u) continue;
++            if ((flags & kSharpen) != 0u && ((flags & kTexture) == 0u || (flags & kRectClamp) == 0u)) continue;
++        } else {
++            if ((flags & kSkin4) != 0u && (flags & kSkin8) != 0u) continue;
++        }
+         if ((flags & kPixelLight) != 0u && (flags & kLight) == 0u) continue;
+-        if ((flags & kSharpen) != 0u && (!through || (flags & kTexture) == 0u || (flags & kRectClamp) == 0u)) continue;
+         out.push_back(flags);
+     }
+     return out;
+@@ -685,13 +811,19 @@ std::vector<std::uint32_t> specialized_lint_flags() {
+ }
+ 
+ std::string describe(std::uint32_t flags) {
+-    std::string out = (flags & kThrough) != 0u ? "through" : "transform";
++    const bool through = (flags & kThrough) != 0u;
++    std::string out = through ? "through" : "transform";
+     if ((flags & kLight) != 0u) out += (flags & kPixelLight) != 0u ? "+light(pixel)" : "+light";
+     if ((flags & kFog) != 0u) out += "+fog";
+     if ((flags & kTexture) != 0u) out += "+tex";
+     if ((flags & kAlphaTest) != 0u) out += "+alpha";
+-    if ((flags & kRectClamp) != 0u) out += "+rect";
+-    if ((flags & kSharpen) != 0u) out += "+sharp";
++    if (through) {
++        if ((flags & kRectClamp) != 0u) out += "+rect";
++        if ((flags & kSharpen) != 0u) out += "+sharp";
++    } else {
++        if ((flags & kSkin4) != 0u) out += "+skin4";
++        if ((flags & kSkin8) != 0u) out += "+skin8";
++    }
+     if ((flags & kSpecialized) != 0u) {
+         static const char *const kTexEnv[8] = {"mod", "decal", "blend", "replace", "add", "add", "add", "add"};
+         static const char *const kAlpha[8] = {"never", "always", "eq", "ne", "lt", "le", "gt", "ge"};
+diff --git a/host/gpu/gl/gl_shaders.hpp b/host/gpu/gl/gl_shaders.hpp
+index ed5c4f0..0db88b9 100644
+--- a/host/gpu/gl/gl_shaders.hpp
++++ b/host/gpu/gl/gl_shaders.hpp
+@@ -17,8 +17,10 @@ enum ProgramFlag : std::uint32_t {
+     kTexture = 1u << 3,  // a texture is sampled
+     kAlphaTest = 1u << 4,// the fragment may be discarded by the alpha test
+     kRectClamp = 1u << 5,// through-mode quads clamp their texture coordinates to a rectangle
++    kSkin4 = kRectClamp,  // with !kThrough: GPU hardware skinning, 1..4 bones (a_weights0, u_bones[12])
+     kPixelLight = 1u << 6,// with kLight: the lighting is evaluated per fragment, not per vertex (gfx.pixel_lighting)
+     kSharpen = 1u << 7,   // with kThrough, kTexture and kRectClamp: the texture is enlarged bicubically (gfx.movie_filter)
++    kSkin8 = kSharpen,    // with !kThrough: GPU hardware skinning, 5..8 bones (a_weights0 + a_weights1, u_bones[24])
+     kProgramFlagBits = 8,
+     // A specialised program (GL_SPECIALIZE, on by default): the fragment stage's texture function, alpha comparison and
+     // blend fix-up are compiled in instead of being chosen per fragment from u_texenv, u_alpha.x and u_blend.x. On the
+@@ -64,6 +66,7 @@ enum Uniform : std::uint32_t {
+     kUAlpha,          // vec4: x function (0..7), y reference (0..255)
+     kUBlend,          // vec4: x mode (0 none, 1 double source alpha, 2 one minus that, 3 fixed colour, 4 fixed colour and its complement), yzw colour
+     kUInvSize,        // vec4: one over the sampled texture's size (xy) and the size (zw); the post passes
++    kUBones,          // vec4[12] (kSkin4) or vec4[24] (kSkin8): 3 vec4 rows per bone (x, y, z rows of affine 3x4)
+     kUniformCount,
+ };
+ 
+diff --git a/host/gpu/renderer.hpp b/host/gpu/renderer.hpp
+index 2b0fdcb..3e45fdd 100644
+--- a/host/gpu/renderer.hpp
++++ b/host/gpu/renderer.hpp
+@@ -96,6 +96,9 @@ public:
+     // for <prefix>_CHECK_GPU_DECODE.
+     [[nodiscard]] virtual bool gpu_decode() const { return false; }
+     [[nodiscard]] virtual bool check_gpu_decode() const { return false; }
++    [[nodiscard]] virtual bool compact_decode() const noexcept { return false; }
++    [[nodiscard]] virtual bool gpu_skinning() const noexcept { return false; }
++    [[nodiscard]] virtual const StaticVboDirectory *static_vbo_directory() const noexcept { return nullptr; }
+     [[nodiscard]] virtual bool skipping_frame() const noexcept { return false; }
+     virtual void submit(const DrawCall &call, const GuestMemory &memory) = 0;
+     // submit() for a caller that does not need `call` afterwards: a renderer that keeps the draw (SplitRenderer queues
+diff --git a/host/gpu/split_renderer.cpp b/host/gpu/split_renderer.cpp
+index 3b18860..71d2564 100644
+--- a/host/gpu/split_renderer.cpp
++++ b/host/gpu/split_renderer.cpp
+@@ -93,8 +93,9 @@ constexpr std::uint32_t kPresentsAhead = 1u;
+ // The storage a draw slot keeps between draws (see submit_taking): enough for most draws of a frame; a larger draw
+ // allocates its own. A large one is given back to the heap instead.
+ constexpr std::size_t kKeptVertices = 768u;
+-constexpr std::size_t kKeptIndices = 3072u;
++constexpr std::size_t kKeptIndices = 1024u;
+ constexpr std::size_t kKeptRawBytes = 16384u;
++constexpr std::size_t kKeptCompactBytes = 4096u;
+ 
+ void warn_foreign_thread(const char *what) {
+     static bool said = false;
+@@ -600,8 +601,8 @@ void SplitRenderer::begin_display_list() {
+ namespace {
+ // Copies only the active state fields of `src` into `dst` (skipping unused 316-byte LightingState on unlit draws,
+ // 192-byte matrices on through draws, unchanged view/projection/lighting snapshots across consecutive draws, and
+-// disabled blend/texture/alpha/stencil/fog blocks). Leaves `vertices` and `indices` untouched so the caller can swap
+-// storage without freeing capacity.
++// disabled blend/texture/alpha/stencil/fog blocks). Leaves `compact_vertices`, `vertices` and `indices` untouched so
++// the caller can swap storage without freeing capacity.
+ void copy_draw_state(DrawCall &dst, const DrawCall &src, std::uint64_t &last_matrix_ver,
+                      std::uint64_t &last_env_ver, std::uint64_t &last_mat_ver) {
+     dst.primitive = src.primitive;
+@@ -675,9 +676,34 @@ void copy_draw_state(DrawCall &dst, const DrawCall &src, std::uint64_t &last_mat
+     dst.bone_matrices = src.bone_matrices;
+     dst.bone_columns = src.bone_columns;
+     dst.raw_skin_normals = src.raw_skin_normals;
++    dst.vertex_count = src.vertex_count;
++    dst.vertex_layout = src.vertex_layout;
++    dst.skin_bones = src.skin_bones;
++    dst.vertex_alpha_min = src.vertex_alpha_min;
++    dst.vertex_alpha_max = src.vertex_alpha_max;
++    dst.vertex_alpha_known = src.vertex_alpha_known;
++    dst.indices_trusted = src.indices_trusted;
++    dst.static_mesh_upload = src.static_mesh_upload;
++    dst.has_uv_bounds = src.has_uv_bounds;
++    dst.bone_serial = src.bone_serial;
++    dst.bone_rows = nullptr;
++    dst.static_mesh_key = src.static_mesh_key;
++    if (src.has_uv_bounds) {
++        std::memcpy(dst.static_uv_bounds, src.static_uv_bounds, sizeof(dst.static_uv_bounds));
++    }
+ }
+ } // namespace
+ 
++void SplitRenderer::stage_gpu_skin_bones(DrawSlot &slot, const DrawCall &src) noexcept {
++    if (src.skin_bones != 0u && src.bone_rows != nullptr) {
++        const std::size_t floats = src.skin_bones <= 4u ? 48u : 96u;
++        std::memcpy(slot.bone_rows, src.bone_rows, floats * sizeof(float));
++        slot.call.bone_rows = slot.bone_rows;
++    } else {
++        slot.call.bone_rows = nullptr;
++    }
++}
++
+ void SplitRenderer::stage_deferred_raw(DrawSlot &slot, const DrawCall &draw) {
+     const std::size_t raw_bytes = static_cast<std::size_t>(draw.raw_count) * draw.raw_stride;
+     if (slot.raw_buf.capacity() > kKeptRawBytes && raw_bytes <= kKeptRawBytes) {
+@@ -734,11 +760,22 @@ void SplitRenderer::submit(const DrawCall &draw, const GuestMemory &memory) {
+             }
+             slot.call.vertices = draw.vertices;
+         }
++        if (!draw.compact_vertices.empty()) {
++            if (slot.call.compact_vertices.capacity() > kKeptCompactBytes &&
++                draw.compact_vertices.size() <= kKeptCompactBytes) {
++                CompactVertexBytes().swap(slot.call.compact_vertices);
++            }
++            slot.call.compact_vertices = draw.compact_vertices;
++        } else {
++            slot.call.compact_vertices.clear();
++        }
++        stage_gpu_skin_bones(slot, draw);
+         post_draw();
+         return;
+     }
+     slot.has_deferred_raw = false;
+     slot.call = draw;   // the vertex vector keeps its capacity: after a few frames this copies, it does not allocate
++    stage_gpu_skin_bones(slot, draw);
+     last_matrix_version_ = 0u;
+     last_env_version_ = 0u;
+     last_mat_version_ = 0u;
+@@ -758,9 +795,11 @@ void SplitRenderer::submit_taking(DrawCall &draw, const GuestMemory &memory) {
+     // a measurable part of the walker's frame): the slot takes the draw's, the draw gets the slot's old ones (emptied,
+     // with their capacity) for the walker's next draw. Only active state fields are copied.
+     const bool pipe = decode_pipe_active();
+-    if (!pipe) inner_->prepare_draw(draw);
++    const bool static_hit = (draw.static_mesh_key != 0u && !draw.static_mesh_upload);
++    if (!pipe && !static_hit) inner_->prepare_draw(draw);
+     DrawSlot &slot = claim_slot(memory);
+     copy_draw_state(slot.call, draw, last_matrix_version_, last_env_version_, last_mat_version_);
++    stage_gpu_skin_bones(slot, draw);
+     // When Core 3 decode is active, Core 2 owns slot.raw_indices and Core 3 owns slot.call.indices
+     // (which swaps with inner_->prepare_line.indices), eliminating cross-core frees.
+     (pipe ? slot.raw_indices : slot.call.indices).swap(draw.indices);
+@@ -769,6 +808,7 @@ void SplitRenderer::submit_taking(DrawCall &draw, const GuestMemory &memory) {
+     if (pipe && draw.raw_vertices != nullptr && draw.raw_count != 0u) {
+         // Leave slot.call.vertices owned by Core 3 (allocated from Core 3's slab arena) to avoid cross-core frees.
+         stage_deferred_raw(slot, draw);
++        slot.call.compact_vertices.clear();
+         post_draw();
+         return;
+     }
+@@ -782,6 +822,9 @@ void SplitRenderer::submit_taking(DrawCall &draw, const GuestMemory &memory) {
+     // vector would end up as large as the largest draw it ever carried, times the ring: on the Vita the heap grew by
+     // some 50 MiB in two minutes. A large one is given back to the heap instead.
+     if (draw.vertices.capacity() > kKeptVertices) VertexList().swap(draw.vertices);
++    slot.call.compact_vertices.swap(draw.compact_vertices);
++    draw.compact_vertices.clear();
++    if (draw.compact_vertices.capacity() > kKeptCompactBytes) CompactVertexBytes().swap(draw.compact_vertices);
+     post_draw();
+ }
+ 
+@@ -851,7 +894,9 @@ void SplitRenderer::run_decode(std::uint64_t sequence) {
+         std::vector<std::uint16_t>().swap(slot.call.indices);
+     }
+     slot.call.indices.assign(slot.raw_indices.begin(), slot.raw_indices.end());
+-    inner_->prepare_draw(slot.call);
++    if (!(slot.call.static_mesh_key != 0u && !slot.call.static_mesh_upload)) {
++        inner_->prepare_draw(slot.call);
++    }
+     queue_.post_fast_deferred_wake(&SplitRenderer::run_draw_thunk, this, sequence);
+     if ((sequence & 15u) == 0u) queue_.flush_wake();
+ }
+diff --git a/host/gpu/split_renderer.hpp b/host/gpu/split_renderer.hpp
+index ecf06fb..c3eb9eb 100644
+--- a/host/gpu/split_renderer.hpp
++++ b/host/gpu/split_renderer.hpp
+@@ -96,6 +96,9 @@ public:
+     void begin_display_list() override;
+     [[nodiscard]] bool gpu_decode() const override { return inner_->gpu_decode(); }
+     [[nodiscard]] bool check_gpu_decode() const override { return inner_->check_gpu_decode(); }
++    [[nodiscard]] bool compact_decode() const noexcept override { return inner_->compact_decode(); }
++    [[nodiscard]] bool gpu_skinning() const noexcept override { return inner_->gpu_skinning(); }
++    [[nodiscard]] const StaticVboDirectory *static_vbo_directory() const noexcept override { return inner_->static_vbo_directory(); }
+     [[nodiscard]] bool skipping_frame() const noexcept override {
+         return forwarding() && is_walker_thread() && skip_frame_;
+     }
+@@ -135,6 +138,7 @@ private:
+         std::vector<std::uint16_t> raw_indices;
+         alignas(16) float bone_columns[128]{};
+         float bone_matrices[8 * 12]{};
++        alignas(16) float bone_rows[96]{};
+         std::uint32_t raw_count{};
+         bool has_deferred_raw{};
+         bool has_bone_columns{};
+@@ -152,6 +156,7 @@ private:
+     static void run_pending_job_thunk(void *ctx, std::uint64_t sequence);
+     static void walker_main_entry(void *pointer);
+     void stage_deferred_raw(DrawSlot &slot, const DrawCall &draw);
++    static void stage_gpu_skin_bones(DrawSlot &slot, const DrawCall &src) noexcept;
+     void stop_decode_worker() noexcept;
+ #if defined(__vita__)
+ public:
+-- 
+2.54.0
+
