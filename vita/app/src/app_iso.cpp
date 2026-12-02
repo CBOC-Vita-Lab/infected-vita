@@ -20,11 +20,13 @@ namespace app {
 IsoCheck iso_check(const char* rel_path) {
     IsoCheck r;
     char full[256];
-    plat::path_resolve(plat::Root::Data, rel_path, full, sizeof(full));
-    r.size = (uint64_t)(plat::file_size_of(plat::Root::Data, rel_path) < 0 ? 0 : plat::file_size_of(plat::Root::Data, rel_path));
-    if (!plat::file_exists(plat::Root::Data, rel_path)) {
+    plat::path_resolve_data_fallback(rel_path, full, sizeof(full));
+    std::error_code ec;
+    const bool found = std::filesystem::exists(full, ec);
+    r.size = found ? (uint64_t)std::filesystem::file_size(full, ec) : 0ull;
+    if (!found || ec) {
         r.status = IsoStatus::Missing;
-        r.message = "No disc image found.\nCopy your own Infected ISO (US version ULUS-10054, 1.02) into ux0:data/infected/ and start again.\nAny file name ending in .iso will do.";
+        r.message = "No disc image found.\nCopy your own Infected ISO (US version ULUS-10054, 1.02) into ux0:data/infected/ (or uma0:data/infected/) and start again.\nAny file name ending in .iso will do.";
         return r;
     }
     if (r.size < 64ull * 1024 * 1024) {
@@ -75,7 +77,7 @@ IsoCheck iso_check(const char* rel_path) {
     boot_art::refresh_from_disc(full);   // the right disc: its own PIC1/ICON0 behind the screen from here on
 
     if (cfg_bool("verify_iso", false)) {
-        plat::File* f = plat::file_open(plat::Root::Data, rel_path, plat::FileMode::Read, 0);
+        FILE* f = fopen(full, "rb");
         if (!f) {
             r.status = IsoStatus::Unreadable;
             r.message = std::string("Cannot open ") + full + " for the hash check.";
@@ -86,7 +88,7 @@ IsoCheck iso_check(const char* rel_path) {
         uint64_t done = 0;
         const uint64_t t0 = plat::now_us();
         for (;;) {
-            size_t n = plat::file_read(f, chunk.data(), chunk.size());
+            size_t n = fread(chunk.data(), 1, chunk.size(), f);
             if (!n) break;
             sha.update(chunk.data(), n);
             done += n;
@@ -98,7 +100,7 @@ IsoCheck iso_check(const char* rel_path) {
             }
             if (n < chunk.size()) break;
         }
-        plat::file_close(f);
+        fclose(f);
         ui::boot_progress(-1.0f, "");
         r.image_sha256 = sha.hex_digest();
         plat::logf("iso: image sha256 %s (%llu bytes in %u s)", r.image_sha256.c_str(), (unsigned long long)done, (unsigned)((plat::now_us() - t0) / 1000000));

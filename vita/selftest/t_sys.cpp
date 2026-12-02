@@ -116,11 +116,11 @@ void t2_memory() {
             log_mem("T2", "after-failed-arena");
             return;
         }
-        pass("T2", "arena-alloc", "66 MiB at %p (raw %p, raw size %zu KiB, uid %d) in %llu us", g_arena.base, g_arena.raw_base, g_arena.raw_size / 1024, g_arena.uid,
+        pass("T2", "arena-alloc", "66 MiB at %p (raw %p, raw size %lu KiB, uid %d) in %llu us", g_arena.base, g_arena.raw_base, (unsigned long)(g_arena.raw_size / 1024), g_arena.uid,
              (unsigned long long)d);
     }
     uint64_t touch = plat::mem_touch_pages(g_arena.base, g_arena.size);
-    info("T2", "arena-touch", "touching %zu pages took %llu us (%.1f MiB/s of page faults)", g_arena.size / 4096, (unsigned long long)touch,
+    info("T2", "arena-touch", "touching %lu pages took %llu us (%.1f MiB/s of page faults)", (unsigned long)(g_arena.size / 4096), (unsigned long long)touch,
          mib_s(g_arena.size, touch));
     log_mem("T2", "after-arena");
 
@@ -134,7 +134,7 @@ void t2_memory() {
         bool ok = true;
         for (auto& p : probes) {
             size_t off = p.guest & 0x05FFFFFFu;
-            if (off >= g_arena.size) { ok = false; info("T2", "arena-map", "guest %08X (%s) -> offset %zu is OUTSIDE the arena", p.guest, p.what, off); continue; }
+            if (off >= g_arena.size) { ok = false; info("T2", "arena-map", "guest %08X (%s) -> offset %lu is OUTSIDE the arena", p.guest, p.what, (unsigned long)off); continue; }
             base[off] = (uint8_t)(p.guest >> 3);
         }
         for (auto& p : probes) {
@@ -177,7 +177,7 @@ void t2_memory() {
                 void* q = malloc(s);
                 if (q) { best = s; free(q); break; }
             }
-            fail("T2", "newlib-96MiB", "malloc(96 MiB) returned NULL; largest block found: %zu MiB (the newlib heap is _newlib_heap_size_user = 144 MiB in this build; the arena above is NOT part of it)", best / MiB);
+            fail("T2", "newlib-96MiB", "malloc(96 MiB) returned NULL; largest block found: %lu MiB (the newlib heap is _newlib_heap_size_user = 144 MiB in this build; the arena above is NOT part of it)", (unsigned long)(best / MiB));
             log_mem("T2", "after-failed-malloc");
         } else {
             uint64_t tt = plat::mem_touch_pages(p, kBig);
@@ -186,8 +186,8 @@ void t2_memory() {
             size_t bad = 0;
             for (size_t off = 0; off < kBig; off += 4096)
                 if (*(uint32_t*)(p + off) != (uint32_t)(off >> 12) * 2654435761u) bad++;
-            check(bad == 0, "T2", "newlib-96MiB", "malloc(96 MiB) = %p in %llu us, touch %llu us, %zu pages verified, %zu bad", (void*)p, (unsigned long long)d,
-                  (unsigned long long)tt, kBig / 4096, bad);
+            check(bad == 0, "T2", "newlib-96MiB", "malloc(96 MiB) = %p in %llu us, touch %llu us, %lu pages verified, %lu bad", (void*)p, (unsigned long long)d,
+                  (unsigned long long)tt, (unsigned long)(kBig / 4096), (unsigned long)bad);
             log_mem("T2", "after-malloc-96MiB");
             // what is left in the newlib heap while the big block is live?
             void* q = malloc(32 * MiB);
@@ -406,7 +406,7 @@ void t10_file_io() {
         void* data = nullptr;
         size_t size = 0;
         if (plat::file_read_all(plat::Root::App, "sce_sys/param.sfo", &data, &size)) {
-            pass("T10", "app-root", "read app0:sce_sys/param.sfo (%zu bytes, magic %02X %02X %02X %02X)", size, ((uint8_t*)data)[0], ((uint8_t*)data)[1], ((uint8_t*)data)[2], ((uint8_t*)data)[3]);
+            pass("T10", "app-root", "read app0:sce_sys/param.sfo (%lu bytes, magic %02X %02X %02X %02X)", (unsigned long)size, ((uint8_t*)data)[0], ((uint8_t*)data)[1], ((uint8_t*)data)[2], ((uint8_t*)data)[3]);
             free(data);
         } else {
             limit("T10", "app-root", "app0:sce_sys/param.sfo not readable on this platform (%s); expected on Vita and in Vita3K", plat::name());
@@ -424,11 +424,11 @@ void t10_file_io() {
         for (size_t off = 0; off < kTotal; off += 1 * MiB) {
             for (size_t i = 0; i < 1 * MiB / 4; i++) ((uint32_t*)buf)[i] = (uint32_t)((off / 4 + i) * 2654435761u);
             crc_w = crc32_update(crc_w, buf, 1 * MiB);
-            if (plat::file_write(f, buf, 1 * MiB) != 1 * MiB) { fail("T10", "write", "short write at %zu", off); break; }
+            if (plat::file_write(f, buf, 1 * MiB) != 1 * MiB) { fail("T10", "write", "short write at %lu", (unsigned long)off); break; }
         }
         plat::file_close(f);
         uint64_t d = plat::now_us() - a;
-        info("T10", "write", "wrote %zu MiB in 1 MiB chunks: %.1f MiB/s (includes generating and CRC-ing the data)", kTotal / MiB, mib_s(kTotal, d));
+        info("T10", "write", "wrote %lu MiB in 1 MiB chunks: %.1f MiB/s (includes generating and CRC-ing the data)", (unsigned long)(kTotal / MiB), mib_s(kTotal, d));
     }
     poll_abort("T10");
 
@@ -459,7 +459,7 @@ void t10_file_io() {
         double r = mib_s(total, d);
         if (r > best) best = r;
         bool ok = total == kTotal && crc == crc_w;
-        check(ok, "T10", "read", "%s: %.1f MiB/s (%zu bytes, crc %08X%s)", c.label, r, total, crc, crc == crc_w ? "" : " MISMATCH");
+        check(ok, "T10", "read", "%s: %.1f MiB/s (%lu bytes, crc %08X%s)", c.label, r, (unsigned long)total, crc, crc == crc_w ? "" : " MISMATCH");
         poll_abort("T10");
     }
     info("T10", "summary", "best sequential read %.1f MiB/s; advice: >= 64 KiB reads, 64-byte aligned buffer; note ux0: reads right after a write may be served from the OS cache and look faster than a cold read", best);

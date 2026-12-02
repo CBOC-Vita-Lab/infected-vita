@@ -61,7 +61,7 @@ static Result run(double freq, int mode, int periods = 300) {
                 pos += step;
             }
         }
-        if (got != grain) { printf("  short period %zu of %u (mode %d, f=%.0f)\n", got, grain, mode, freq); exit(2); }
+        if (got != grain) { printf("  short period %lu of %u (mode %d, f=%.0f)\n", (unsigned long)got, grain, mode, freq); exit(2); }
         uint32_t consumed = pos >> 16;
         memmove(stg.data(), stg.data() + 2 * consumed, (size_t)(stg_n - consumed) * 4);
         stg_n -= consumed;

@@ -63,7 +63,7 @@ void run_one(const Run& run, double seconds) {
             }
             size_t w = plat::audio_write(chunk, n);
             produced += w;
-            if (w != n) { info("T5", run.label, "short write %zu of %zu", w, n); }
+            if (w != n) { info("T5", run.label, "short write %lu of %lu", (unsigned long)w, (unsigned long)n); }
         } else {
             plat::sleep_us(2000);
         }

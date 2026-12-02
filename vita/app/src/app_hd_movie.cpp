@@ -550,7 +550,7 @@ private:
         if (sample < 0 || !mp4_.read_annex_b(static_cast<size_t>(sample), unit_)) return false;
         if (unit_.size() > kEsBytes) {
             if (errors_logged_++ < 8)
-                plat::logf("hdmovie: Annex-B sample %d (%zu bytes) exceeds ES buffer (%u bytes)", (int)sample, unit_.size(), (unsigned)kEsBytes);
+                plat::logf("hdmovie: Annex-B sample %d (%lu bytes) exceeds ES buffer (%u bytes)", (int)sample, (unsigned long)unit_.size(), (unsigned)kEsBytes);
             return false;
         }
         Device& device = Device::get();

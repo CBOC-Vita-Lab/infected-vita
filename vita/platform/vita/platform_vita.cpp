@@ -5,6 +5,7 @@
 #include "../file_replace.h"
 #include "../log_queue.h"
 #include "../retry.h"
+#include "../tb_spinlock.h"
 
 #include <atomic>
 #include <malloc.h>
@@ -14,6 +15,7 @@
 #include <string.h>
 
 #include <psp2/appmgr.h>
+#include <psp2/apputil.h>
 #include <psp2/ctrl.h>
 #include <psp2/io/dirent.h>
 #include <psp2/io/fcntl.h>
@@ -27,12 +29,13 @@
 #include <psp2/kernel/modulemgr.h>
 #include <taihen.h>
 #include <psp2/power.h>
-#include <psp2/kernel/threadmgr.h>
+#include <psp2/system_param.h>
 #include <psp2/touch.h>
 
 namespace plat {
 
 static const char kDataRoot[] = "ux0:data/infected/";
+static const char kUmaDataRoot[] = "uma0:data/infected/";
 static const char kAppRoot[] = "app0:";
 
 // ------------------------------------------------------------------------------------------------ small helpers
@@ -48,15 +51,36 @@ static SceUID g_core3_module = -1;        // infected_core3.skprx while this app
 static bool g_core3_wrote_pending = false;
 static int core_mask(int core);
 
-// Starts a thread on the CPU 3 mask and reads back where it ran: the plugin lifting the restriction lets the call through, without
-// it the kernel refuses the mask (or places the thread elsewhere, which counts as no).
-static volatile int g_probe_cpu = -1;
+// Starts a thread on the CPU 3 mask and reads back where it ran plus a ~10 ms busy-spin share check to verify Core 3
+// actually executes work rather than getting scheduled once and starved by the system.
+static std::atomic<int> g_probe_cpu{-1};
+static std::atomic<uint64_t> g_probe_rate_per_ms{0};
+
+static uint64_t spin_chunk_rate_per_ms(uint32_t duration_us) {
+    const uint64_t t0 = now_us();
+    uint64_t iters = 0;
+    uint64_t now = t0;
+    do {
+        uint32_t n = 100000;
+        asm volatile(".balign 8\n1: subs %0, %0, #1\n\tbne 1b" : "+r"(n) : : "cc");
+        iters += 100000;
+        now = now_us();
+    } while (now - t0 < duration_us);
+    const uint64_t dt = now - t0;
+    return dt > 0 ? (iters * 1000ull) / dt : 0;
+}
+
 static int core3_probe_main(SceSize, void*) {
-    g_probe_cpu = (int)sceKernelGetCpuId();
+    const int cpu = (int)sceKernelGetCpuId();
+    g_probe_cpu.store(cpu, std::memory_order_release);
+    if (cpu == 3) {
+        g_probe_rate_per_ms.store(spin_chunk_rate_per_ms(10000), std::memory_order_release);
+    }
     return 0;
 }
 static bool core3_probe_once() {
-    g_probe_cpu = -1;
+    g_probe_cpu.store(-1, std::memory_order_relaxed);
+    g_probe_rate_per_ms.store(0, std::memory_order_relaxed);
     SceUID id = sceKernelCreateThread("core3-probe", core3_probe_main, prio_abs(0), 0x4000, 0, kCpu3Mask, nullptr);
     if (id < 0) {
         logf("core3: a thread on the CPU 3 mask is refused (0x%08X): the fourth core is reserved for the system here", (unsigned)id);
@@ -69,10 +93,20 @@ static bool core3_probe_once() {
         SceUInt timeout = 500000;
         if (sceKernelWaitThreadEnd(id, &stat, &timeout) >= 0) ok = 1;
     }
+    // Always migrate affinity off Core 3 before deleting the probe thread (even on timeout).
+    sceKernelChangeThreadCpuAffinityMask(id, SCE_KERNEL_CPU_MASK_USER_2);
     sceKernelDeleteThread(id);
-    const bool usable = ok && g_probe_cpu == 3;
-    logf("core3: probe thread ran on CPU %d (start rc=0x%08X): %s", g_probe_cpu, (unsigned)rc,
-         usable ? "the fourth core is usable" : "not usable, helper threads stay on core 2");
+    const int cpu = g_probe_cpu.load(std::memory_order_acquire);
+    int spin_share_permille = 0;
+    if (ok && cpu == 3) {
+        const uint64_t base_rate = spin_chunk_rate_per_ms(2000);
+        const uint64_t probe_rate = g_probe_rate_per_ms.load(std::memory_order_acquire);
+        spin_share_permille = base_rate > 0 ? (int)((probe_rate * 1000ull + base_rate / 2) / base_rate) : 1000;
+        if (spin_share_permille > 1000) spin_share_permille = 1000;
+    }
+    const bool usable = ok && cpu == 3 && spin_share_permille >= 200;
+    logf("core3: probe thread ran on CPU %d (start rc=0x%08X, spin_share=%d/1000): %s", cpu, (unsigned)rc,
+         spin_share_permille, usable ? "the fourth core is usable" : "not usable, helper threads stay on core 2");
     return usable;
 }
 
@@ -214,7 +248,43 @@ static int core_mask(int core) {
 Kind kind() { return Kind::Vita; }
 const char* name() { return "vita"; }
 
-uint64_t now_us() { return sceKernelGetProcessTimeWide(); }
+// Fast monotonic clock: sceKernelGetProcessTimeLow() with lock-free atomic 64-bit extension,
+// synced from sceKernelGetProcessTimeWide() on init() and resume.
+static std::atomic<uint64_t> g_clock_last{0};
+
+static uint64_t clock_sync_wide() {
+    const uint64_t wide = sceKernelGetProcessTimeWide();
+    uint64_t prev = g_clock_last.load(std::memory_order_relaxed);
+    while (wide > prev &&
+           !g_clock_last.compare_exchange_weak(prev, wide, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+    }
+    return wide > prev ? wide : prev;
+}
+
+uint64_t now_us() {
+    const uint64_t last = g_clock_last.load(std::memory_order_acquire);
+    if (__builtin_expect(last == 0, 0)) {
+        return clock_sync_wide();
+    }
+    const uint32_t low = sceKernelGetProcessTimeLow();
+    const uint32_t diff = low - (uint32_t)last;
+    if (__builtin_expect(diff == 0, 0)) {
+        return last;
+    }
+    if (__builtin_expect(diff < 0x80000000u, 1)) {
+        const uint64_t cand = last + diff;
+        uint64_t prev = last;
+        while (cand > prev &&
+               !g_clock_last.compare_exchange_weak(prev, cand, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+        }
+        return cand > prev ? cand : prev;
+    }
+    const uint32_t behind = (uint32_t)last - low;
+    if (__builtin_expect(behind < 0x10000000u, 1)) {
+        return last;
+    }
+    return clock_sync_wide();
+}
 void sleep_us(uint32_t us) { sceKernelDelayThread(us); }
 void yield() { sceKernelDelayThread(1); }  // UNVERIFIED: whether DelayThread(0) yields on Vita; 1 us is the safe spelling
 
@@ -475,6 +545,22 @@ bool path_resolve(Root r, const char* rel, char* out, size_t out_size) {
     while (*rel == '/') rel++;
     int n = snprintf(out, out_size, "%s%s", base, rel);
     return n >= 0 && (size_t)n < out_size;
+}
+
+bool path_resolve_data_fallback(const char* rel, char* out, size_t out_cap) {
+    if (!path_resolve(Root::Data, rel, out, out_cap)) return false;
+    SceIoStat st;
+    if (sceIoGetstat(out, &st) >= 0) return true;
+    const char* clean = rel ? rel : "";
+    while (*clean == '/') clean++;
+    char uma[256];
+    const int n = snprintf(uma, sizeof(uma), "%s%s", kUmaDataRoot, clean);
+    if (n >= 0 && (size_t)n < sizeof(uma) && sceIoGetstat(uma, &st) >= 0) {
+        if ((size_t)n >= out_cap) return false;
+        memcpy(out, uma, (size_t)n + 1);
+        return true;
+    }
+    return true;
 }
 
 static bool mkdir_full(const char* full) {
@@ -769,8 +855,8 @@ int clock_measure_mhz() {
     for (int run = 0; run < 3; ++run) {
         uint32_t n = 2000000;
         const uint64_t t0 = now_us();
-        // Align the 2x16-bit Thumb loop to a 4-byte fetch boundary so Cortex-A9 fetches and folds it in 1 cycle/iter.
-        asm volatile(".balign 4\n1: subs %0, %0, #1\n\tbne 1b" : "+r"(n) : : "cc");
+        // Align the 2x16-bit Thumb loop to an 8-byte fetch boundary so Cortex-A9 dual-issue fetches and folds it in 1 cycle/iter.
+        asm volatile(".balign 8\n1: subs %0, %0, #1\n\tbne 1b" : "+r"(n) : : "cc");
         const uint64_t dt = now_us() - t0;
         if (dt == 0) continue;
         const int mhz = (int)((2000000ull + dt / 2) / dt);
@@ -787,11 +873,17 @@ static int g_xbar_requested = 0;
 ClockReport clocks_set_max() {
     ClockReport c;
     c.req_arm = 444; c.req_bus = 222; c.req_gpu = 222; c.req_xbar = 166;
+    const int cur_arm = scePowerGetArmClockFrequency();
+    if (cur_arm > 444) {
+        c.req_arm = cur_arm;
+        c.rc_arm = 0;
+    } else {
+        c.rc_arm = scePowerSetArmClockFrequency(c.req_arm);
+    }
     g_arm_requested = c.req_arm;
     g_bus_requested = c.req_bus;
     g_gpu_requested = c.req_gpu;
     g_xbar_requested = c.req_xbar;
-    c.rc_arm = scePowerSetArmClockFrequency(c.req_arm);
     c.rc_bus = scePowerSetBusClockFrequency(c.req_bus);
     c.rc_gpu = scePowerSetGpuClockFrequency(c.req_gpu);
     c.rc_xbar = scePowerSetGpuXbarClockFrequency(c.req_xbar);
@@ -887,7 +979,13 @@ struct Thread {
     void* arg = nullptr;
 };
 
+extern "C" void infected_vfp_enable_ftz(void) __attribute__((weak));
+
 static int thread_tramp(SceSize args, void* argp) {
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Waddress"
+    if (infected_vfp_enable_ftz != nullptr) infected_vfp_enable_ftz();
+#pragma GCC diagnostic pop
     Thread* t = args >= sizeof(Thread*) ? *(Thread**)argp : nullptr;
     if (t && t->fn) t->fn(t->arg);
     return 0;
@@ -1019,13 +1117,99 @@ void event_destroy(Event* e) {
 }
 
 // ------------------------------------------------------------------------------------------------ pad
+namespace {
+constexpr uint64_t kHwPollCacheUs = 2000ull;      // 2 ms cache for sceCtrlPeekBufferPositive2 & sceTouchPeek
+constexpr uint64_t kPortInfoCacheUs = 500000ull;  // 500 ms TTL for sceCtrlGetControllerPortInfo
+
+TbSpinLock g_pad_lock;
+SceCtrlPortInfo g_port_info{};
+uint64_t g_port_info_us = 0;
+bool g_port_info_ok = false;
+
+struct HwPadCache {
+    uint64_t stamp_us = 0;
+    PadState state{};
+    bool valid = false;
+} g_pad_cache;
+
+TbSpinLock g_touch_lock;
+bool g_touch_started = false;
+bool g_touch_down_before = false;
+uint64_t g_touch_stamp_us = 0;
+SceTouchData g_touch_data{};
+int g_touch_rc = 0;
+bool g_touch_valid = false;
+
+void refresh_port_info_locked(uint64_t now) {
+    if (g_port_info_ok && (now - g_port_info_us) < kPortInfoCacheUs) return;
+    SceCtrlPortInfo info{};
+    if (sceCtrlGetControllerPortInfo(&info) >= 0) {
+        g_port_info = info;
+        g_port_info_ok = true;
+    } else {
+        g_port_info_ok = false;
+    }
+    g_port_info_us = now;
+}
+}  // namespace
+
 bool pad_poll(PadState* out) {
     *out = PadState();
+    TbSpinGuard guard(g_pad_lock);
+    const uint64_t now = now_us();
+    if (g_pad_cache.valid && (now - g_pad_cache.stamp_us) < kHwPollCacheUs) {
+        *out = g_pad_cache.state;
+        out->time_us = now;
+        return true;
+    }
+
+    refresh_port_info_locked(now);
+
+    int cands[5] = {0, 0, 0, 0, 0};
+    int cand_count = 0;
+    auto push_cand = [&](int port) {
+        for (int i = 0; i < cand_count; ++i)
+            if (cands[i] == port) return;
+        if (cand_count < 5) cands[cand_count++] = port;
+    };
+
+    if (g_port_info_ok) {
+        // Auto-select real port 0 or 1..4 across handheld Vita, PSTV, MiniVitaTV, ds4vita, and reVita.
+        if (g_port_info.port[0] == SCE_CTRL_TYPE_PHY) push_cand(0);
+        for (int i = 1; i <= 4; ++i)
+            if (g_port_info.port[i] == SCE_CTRL_TYPE_DS3 || g_port_info.port[i] == SCE_CTRL_TYPE_DS4) push_cand(i);
+        for (int i = 1; i <= 4; ++i)
+            if (g_port_info.port[i] == SCE_CTRL_TYPE_PHY) push_cand(i);
+        if (g_port_info.port[0] == SCE_CTRL_TYPE_DS3 || g_port_info.port[0] == SCE_CTRL_TYPE_DS4) push_cand(0);
+        for (int i = 1; i <= 4; ++i)
+            if (g_port_info.port[i] != SCE_CTRL_TYPE_UNPAIRED && g_port_info.port[i] != SCE_CTRL_TYPE_VIRT) push_cand(i);
+        push_cand(0);
+    } else {
+        cands[0] = 0;
+        cand_count = 1;
+    }
+
     SceCtrlData d;
     memset(&d, 0, sizeof(d));
-    int n = sceCtrlPeekBufferPositive2(0, &d, 1);
-    out->time_us = now_us();
-    if (n < 1) return false;
+    bool got = false;
+    for (int i = 0; i < cand_count; ++i) {
+        if (sceCtrlPeekBufferPositive2(cands[i], &d, 1) > 0) {
+            got = true;
+            break;
+        }
+    }
+    if (!got) {
+        g_port_info_ok = false;  // refresh port table next poll in case a controller connected/disconnected
+        memset(&d, 0, sizeof(d));
+        if (sceCtrlPeekBufferPositive(0, &d, 1) > 0) got = true;
+    }
+
+    const uint64_t poll_us = now_us();
+    out->time_us = poll_us;
+    if (!got) {
+        g_pad_cache.valid = false;
+        return false;
+    }
     out->raw_buttons = d.buttons;
     uint32_t b = d.buttons & (PAD_SELECT | PAD_START | PAD_UP | PAD_RIGHT | PAD_DOWN | PAD_LEFT | PAD_LTRIGGER | PAD_RTRIGGER |
                               PAD_TRIANGLE | PAD_CIRCLE | PAD_CROSS | PAD_SQUARE);
@@ -1038,26 +1222,58 @@ bool pad_poll(PadState* out) {
     out->ly = dz(d.ly);
     out->rx = dz(d.rx);
     out->ry = dz(d.ry);
+    g_pad_cache.state = *out;
+    g_pad_cache.stamp_us = poll_us;
+    g_pad_cache.valid = true;
     return true;
 }
 
 // Touch screen: the top-right corner is a button (the settings menu). The panel reports 1920 x 1088.
 bool touch_corner_tap() {
-    static bool started = false;
-    static bool down_before = false;
-    if (!started) {
-        started = true;
+    TbSpinGuard guard(g_touch_lock);
+    if (!g_touch_started) {
+        g_touch_started = true;
         sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);
     }
-    SceTouchData t;
-    memset(&t, 0, sizeof(t));
-    if (sceTouchPeek(SCE_TOUCH_PORT_FRONT, &t, 1) < 1) return false;
+    const uint64_t now = now_us();
+    if (!g_touch_valid || (now - g_touch_stamp_us) >= kHwPollCacheUs) {
+        memset(&g_touch_data, 0, sizeof(g_touch_data));
+        g_touch_rc = sceTouchPeek(SCE_TOUCH_PORT_FRONT, &g_touch_data, 1);
+        g_touch_stamp_us = now;
+        g_touch_valid = (g_touch_rc >= 0);
+    }
+    if (g_touch_rc < 1) return false;
     bool in_corner = false;
-    for (unsigned i = 0; i < t.reportNum && i < SCE_TOUCH_MAX_REPORT; ++i)
-        if (t.report[i].x >= 1920 - 310 && t.report[i].y < 220) in_corner = true;
-    const bool tap = in_corner && !down_before;
-    down_before = in_corner;
+    for (unsigned i = 0; i < g_touch_data.reportNum && i < SCE_TOUCH_MAX_REPORT; ++i)
+        if (g_touch_data.report[i].x >= 1920 - 310 && g_touch_data.report[i].y < 220) in_corner = true;
+    const bool tap = in_corner && !g_touch_down_before;
+    g_touch_down_before = in_corner;
     return tap;
+}
+
+bool enter_is_circle() {
+    static std::atomic<int> s_cached{-1};
+    int cached = s_cached.load(std::memory_order_acquire);
+    if (cached >= 0) return cached != 0;
+
+    static TbSpinLock s_lock;
+    TbSpinGuard guard(s_lock);
+    cached = s_cached.load(std::memory_order_relaxed);
+    if (cached >= 0) return cached != 0;
+
+    int val = SCE_SYSTEM_PARAM_ENTER_BUTTON_CROSS;
+    int rc = sceAppUtilSystemParamGetInt(SCE_SYSTEM_PARAM_ID_ENTER_BUTTON, &val);
+    if (rc == (int)SCE_APPUTIL_ERROR_NOT_INITIALIZED) {
+        SceAppUtilInitParam init_param;
+        SceAppUtilBootParam boot_param;
+        memset(&init_param, 0, sizeof(init_param));
+        memset(&boot_param, 0, sizeof(boot_param));
+        (void)sceAppUtilInit(&init_param, &boot_param);
+        rc = sceAppUtilSystemParamGetInt(SCE_SYSTEM_PARAM_ID_ENTER_BUTTON, &val);
+    }
+    const bool is_circle = (rc >= 0 && val == SCE_SYSTEM_PARAM_ENTER_BUTTON_CIRCLE);
+    s_cached.store(is_circle ? 1 : 0, std::memory_order_release);
+    return is_circle;
 }
 
 // ---- 500 MHz through PSVshellPlus: a profile for this title that the game keeps in place (vita/psvshell/INFC00001 is the 500 variant).
@@ -1139,13 +1355,17 @@ int clock_set_arm(int mhz, int* applied_mhz) {
 }
 
 // ------------------------------------------------------------------------------------------------ power
-static bool g_power_tick_on = true;
+static std::atomic<bool> g_power_tick_on{true};
+static std::atomic<KeepAwakeMode> g_keep_awake_mode{KeepAwakeMode::Active};
 static std::atomic<uint64_t> g_power_ticks{0};
 static std::atomic<uint64_t> g_power_last_us{0};
-void power_tick_set(bool on) { g_power_tick_on = on; }
+static std::atomic<uint64_t> g_heartbeat_last_us{0};
+void power_tick_set(bool on) { g_power_tick_on.store(on, std::memory_order_release); }
+void power_set_keep_awake_mode(KeepAwakeMode mode) { g_keep_awake_mode.store(mode, std::memory_order_release); }
 uint64_t power_tick_count() { return g_power_ticks.load(); }
 void power_tick(uint32_t min_interval_ms) {
-    if (!g_power_tick_on) return;
+    if (!g_power_tick_on.load(std::memory_order_relaxed)) return;
+    if (g_keep_awake_mode.load(std::memory_order_relaxed) != KeepAwakeMode::Active) return;
     const uint64_t now = now_us();
     const uint64_t last = g_power_last_us.load(std::memory_order_relaxed);
     if (last != 0 && now - last < (uint64_t)min_interval_ms * 1000u) return;
@@ -1161,6 +1381,12 @@ static ResumeHandler g_resume_handlers[kMaxResumeHandlers];
 static std::atomic<uint32_t> g_suspends{0}, g_resumes{0};
 static std::atomic<int> g_mhz_after_resume{0};
 static std::atomic<uint64_t> g_last_resume_us{0};
+static std::atomic<bool> g_pending_suspend{false};
+static std::atomic<bool> g_pending_resume{false};
+static std::atomic<uint32_t> g_pending_suspend_bits{0};
+static std::atomic<uint32_t> g_pending_resume_bits{0};
+static std::atomic<int> g_power_poll_lock{0};
+
 void resume_handler_add(ResumeHandler h) {
     for (int i = 0; i < kMaxResumeHandlers; i++)
         if (!g_resume_handlers[i]) { g_resume_handlers[i] = h; return; }
@@ -1182,10 +1408,11 @@ static const unsigned kPowerResumeBits = SCE_POWER_CB_SYSTEM_RESUME | SCE_POWER_
 static void do_resume() {
     const uint32_t n = ++g_resumes;
     sceKernelDelayThread(300000);   // let the system settle: the pad, the card and the audio device wake up
+    clock_sync_wide();
     logf("resume %u: the console is back; re-checking the clock, core 3, the audio port and the disc image", (unsigned)n);
     if (g_arm_requested > 0) {
         const int before = scePowerGetArmClockFrequency();
-        if (before != g_arm_requested) {
+        if (before != g_arm_requested && before <= 444) {
             const int rc = scePowerSetArmClockFrequency(g_arm_requested);
             logf("resume %u: the ARM clock was %d MHz, asked for %d again (rc=0x%08X), now %d MHz", (unsigned)n, before,
                  g_arm_requested, (unsigned)rc, scePowerGetArmClockFrequency());
@@ -1203,23 +1430,44 @@ static void do_resume() {
         if (g_resume_handlers[i]) g_resume_handlers[i]();
 }
 
+// Completely lock-free: ONLY sets atomic pending flags inside Sony's power callback.
 static int power_callback(int, int, int arg, void*) {
     const unsigned bits = (unsigned)arg;
     if (bits & kPowerSuspendBits) {
-        const uint32_t n = ++g_suspends;
-        logf("suspend %u: power callback 0x%08X", (unsigned)n, bits);
+        g_pending_suspend_bits.store(bits, std::memory_order_relaxed);
+        g_pending_suspend.store(true, std::memory_order_release);
     }
     if (bits & kPowerResumeBits) {
+        g_pending_resume_bits.store(bits, std::memory_order_relaxed);
+        g_pending_resume.store(true, std::memory_order_release);
+    }
+    return 0;
+}
+
+void power_poll_events() {
+    if (!g_pending_suspend.load(std::memory_order_acquire) &&
+        !g_pending_resume.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (g_power_poll_lock.exchange(1, std::memory_order_acquire) != 0) return;
+    if (g_pending_suspend.exchange(false, std::memory_order_acq_rel)) {
+        const uint32_t bits = g_pending_suspend_bits.load(std::memory_order_relaxed);
+        const uint32_t n = ++g_suspends;
+        logf("suspend %u: power callback 0x%08X", (unsigned)n, (unsigned)bits);
+    }
+    if (g_pending_resume.exchange(false, std::memory_order_acq_rel)) {
+        const uint32_t bits = g_pending_resume_bits.load(std::memory_order_relaxed);
+        clock_sync_wide();
         // SYSTEM_RESUMING, SYSTEM_RESUME and APP_RESUME arrive within a moment of each other: one resume.
         const uint64_t now = now_us();
-        const uint64_t last = g_last_resume_us.load();
+        const uint64_t last = g_last_resume_us.load(std::memory_order_relaxed);
         if (last == 0 || now - last > 3000000u) {
-            g_last_resume_us = now;
-            logf("resume: power callback 0x%08X", bits);
+            g_last_resume_us.store(now, std::memory_order_relaxed);
+            logf("resume: power callback 0x%08X", (unsigned)bits);
             do_resume();
         }
     }
-    return 0;
+    g_power_poll_lock.store(0, std::memory_order_release);
 }
 
 static int power_thread_main(SceSize, void*) {
@@ -1230,7 +1478,22 @@ static int power_thread_main(SceSize, void*) {
     }
     const int rc = scePowerRegisterCallback(cb);
     logf("power: callback registered (rc=0x%08X): a resume re-checks the clock, core 3, the audio port and the disc image", (unsigned)rc);
-    for (;;) sceKernelDelayThreadCB(250000);   // callbacks run inside a callback-aware wait of the thread that made them
+    for (;;) {
+        sceKernelDelayThreadCB(100000);   // callbacks run inside a callback-aware wait of the thread that made them
+        power_poll_events();
+        if (g_power_tick_on.load(std::memory_order_relaxed) &&
+            g_keep_awake_mode.load(std::memory_order_relaxed) == KeepAwakeMode::Active) {
+            const uint64_t now = now_us();
+            const uint64_t last_tick = g_power_last_us.load(std::memory_order_relaxed);
+            const uint64_t last_hb = g_heartbeat_last_us.load(std::memory_order_relaxed);
+            if ((last_tick == 0 || now - last_tick >= 4000000ull) &&
+                (last_hb == 0 || now - last_hb >= 4000000ull)) {
+                g_heartbeat_last_us.store(now, std::memory_order_relaxed);
+                sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND);
+                g_power_ticks++;
+            }
+        }
+    }
     return 0;
 }
 
@@ -1238,12 +1501,14 @@ void power_callbacks_start() {
     static bool started = false;
     if (started) return;
     started = true;
-    const SceUID id = sceKernelCreateThread("plat-power", power_thread_main, prio_abs(20), 0x10000, 0, SCE_KERNEL_CPU_MASK_USER_2, nullptr);
+    const SceInt32 affinity = helper_core() == 3 ? 0x80000 : SCE_KERNEL_CPU_MASK_USER_2;
+    const SceUID id = sceKernelCreateThread("plat-power", power_thread_main, prio_abs(20), 0x10000, 0, affinity, nullptr);
     if (id < 0 || sceKernelStartThread(id, 0, nullptr) < 0) logf("power: the callback thread did not start (0x%08X)", (unsigned)id);
 }
 
 // ------------------------------------------------------------------------------------------------ lifecycle
 bool init(const InitParams& p) {
+    clock_sync_wide();
     g_t0 = now_us();
     if (sceKernelCreateLwMutex(&g_log_mtx, "plat-log", 0, 0, nullptr) >= 0) g_log_mtx_ok = true;
     if (sceKernelCreateLwMutex(&g_drain_mtx, "plat-log-drain", 0, 0, nullptr) >= 0) g_drain_mtx_ok = true;
@@ -1260,7 +1525,10 @@ bool init(const InitParams& p) {
          (int)g_log_fd, (int)p.log_flush_each_line);
     if (!ok) logf("WARNING: could not create %s", kDataRoot);
     if (p.set_max_clocks) clocks_set_max();
-    if (p.init_pad) sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG);
+    if (p.init_pad) {
+        sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
+        sceCtrlSetSamplingModeExt(SCE_CTRL_MODE_ANALOG_WIDE);
+    }
     return ok;
 }
 

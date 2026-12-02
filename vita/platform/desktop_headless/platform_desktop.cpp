@@ -108,6 +108,9 @@ bool path_resolve(Root r, const char* rel, char* out, size_t out_size) {
     int n = snprintf(out, out_size, "%s%s", base, rel);
     return n >= 0 && (size_t)n < out_size;
 }
+bool path_resolve_data_fallback(const char* rel, char* out, size_t out_cap) {
+    return path_resolve(Root::Data, rel, out, out_cap);
+}
 static bool mkdir_p(const char* full) {
     char tmp[512];
     size_t len = strlen(full);
@@ -383,6 +386,8 @@ LogStats log_stats() { return LogStats(); }
 void power_tick_set(bool) {}
 void power_tick(uint32_t) {}
 uint64_t power_tick_count() { return 0; }
+void power_set_keep_awake_mode(KeepAwakeMode) {}
+void power_poll_events() {}
 void resume_handler_add(ResumeHandler) {}
 void power_callbacks_start() {}
 PowerStats power_stats() { return PowerStats(); }
@@ -445,6 +450,7 @@ void event_destroy(Event* e) { if (e) { pthread_mutex_destroy(&e->m); pthread_co
 
 // ---------------------------------------------------------------- pad (neutral)
 bool touch_corner_tap() { return false; }
+bool enter_is_circle() { return false; }
 
 bool pad_poll(PadState* out) {
     *out = PadState();

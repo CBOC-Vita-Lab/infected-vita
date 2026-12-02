@@ -43,7 +43,7 @@ struct InitParams {
     bool log_flush_each_line = true;       // true: every plat::logf line reaches the filesystem layer before logf returns
     bool log_sync_each_line = false;       // true: additionally sceIoSyncByFd per line (slow; for crash hunting only)
     bool set_max_clocks = true;            // Vita: scePowerSet*ClockFrequency(444/222/222/166), results logged
-    bool init_pad = true;                  // Vita: sceCtrlSetSamplingMode(ANALOG)
+    bool init_pad = true;                  // Vita: sceCtrlSetSamplingMode(ANALOG_WIDE)
 };
 
 // Creates the data root, opens the log, optionally raises the clocks. Safe to call once. Returns false only if the data
@@ -77,7 +77,8 @@ struct LogStats {
 LogStats log_stats();
 
 // ============================================================================================ clock
-// Monotonic microseconds since process start. Vita: sceKernelGetProcessTimeWide (64 bit, no wrap). Never goes backwards.
+// Monotonic microseconds since process start. Vita: sceKernelGetProcessTimeLow() with lock-free atomic 64-bit extension
+// synced from sceKernelGetProcessTimeWide() on init() and resume. Never goes backwards.
 uint64_t now_us();
 void sleep_us(uint32_t us);                    // Vita: sceKernelDelayThread; granularity ~ 1 ms is NOT guaranteed (T4 measures it)
 void yield();
@@ -117,6 +118,12 @@ int clock_measure_mhz();
 void power_tick_set(bool on);
 void power_tick(uint32_t min_interval_ms);
 uint64_t power_tick_count();
+// OLED-safe state-aware keep-awake mode. Active: keeps console awake (including 4 s background heartbeat during cold boot /
+// shader compilation). Idle (Settings menu, pause, fatal screen): stops ticking so Vita OLED can dim and sleep normally.
+enum class KeepAwakeMode { Active, Idle };
+void power_set_keep_awake_mode(KeepAwakeMode mode);
+// Processes any pending suspend/resume events signalled by the lock-free power callback. Also pumped by the plat-power thread.
+void power_poll_events();
 // Suspend and resume. power_callbacks_start() registers a power callback (scePowerRegisterCallback) handled on a thread of its
 // own. On a resume it re-probes core 3 (core3_reprobe), puts the ARM clock back and measures it (logged), tells the audio pump to
 // check its port, and then calls every handler added with resume_handler_add (on that thread; keep them short).
@@ -240,6 +247,9 @@ enum class FileMode { Read, WriteTruncate, Append };
 
 // Resolves to a full path in out (NUL terminated). Returns false if it does not fit.
 bool path_resolve(Root r, const char* rel, char* out, size_t out_size);
+// Checks Data root (ux0:data/infected/<rel>) first; if absent on Vita, checks secondary storage (uma0:data/infected/<rel>).
+// Desktop: falls back to path_resolve(Root::Data, rel, out, out_cap).
+bool path_resolve_data_fallback(const char* rel, char* out, size_t out_cap);
 bool dir_make(Root r, const char* rel);                       // mkdir -p
 bool file_exists(Root r, const char* rel);
 bool file_remove(Root r, const char* rel);
@@ -295,6 +305,9 @@ bool pad_poll(PadState* out);
 // right 16 % of the width and the top 20 % of the height of the 1920 x 1088 panel). Edge triggered: a finger that stays down
 // does not repeat. Call from the thread that polls the pad. Desktop: always false.
 bool touch_corner_tap();
+// Queries SCE_SYSTEM_PARAM_ID_ENTER_BUTTON via sceAppUtilSystemParamGetInt (true = Circle confirms, false = Cross confirms).
+// Desktop: always false.
+bool enter_is_circle();
 
 // ============================================================================================ audio out
 // One stereo s16 stream at `sample_rate` (44100 for the PSP game). A pump thread (core 2 by default) pulls fixed-size

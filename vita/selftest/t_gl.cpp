@@ -1189,8 +1189,8 @@ void t8_draw_cost() {
     plat::gl_set_vsync(cfg_int("t8.vsync", 0) != 0);   // swap time then shows queueing/GPU back-pressure, not the vblank wait
     t8_build_data(c);
     if (!t8_setup(c, fbo_switch)) { plat::gl_set_overlay(overlay_cb); plat::gl_set_vsync(vsync_was); return; }
-    info("T8", "config", "frames %d (+%d warm-up), %d draws/frame, %d vertices per strip (%zu bytes/strip, %zu KiB vertex data/frame), program switch every %d draws, texture bind + %s per draw, FBO switch %s, depth test + alpha blend on, vsync %s",
-         c.frames, c.warmup, c.draws, c.verts, c.verts * sizeof(Vtx), c.vbytes / 1024, c.period, "one vec4 uniform update (when enabled)", fbo_switch ? "once per frame (480x272 + depth, consumed by a final fullscreen quad)" : "off",
+    info("T8", "config", "frames %d (+%d warm-up), %d draws/frame, %d vertices per strip (%lu bytes/strip, %lu KiB vertex data/frame), program switch every %d draws, texture bind + %s per draw, FBO switch %s, depth test + alpha blend on, vsync %s",
+         c.frames, c.warmup, c.draws, c.verts, (unsigned long)(c.verts * sizeof(Vtx)), (unsigned long)(c.vbytes / 1024), c.period, "one vec4 uniform update (when enabled)", fbo_switch ? "once per frame (480x272 + depth, consumed by a final fullscreen quad)" : "off",
          cfg_int("t8.vsync", 0) ? "on" : "off");
 
 #ifdef ST_VGL_FAST

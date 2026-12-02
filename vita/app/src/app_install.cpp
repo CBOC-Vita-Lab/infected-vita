@@ -72,32 +72,41 @@ bool copy_file(const char* src, const char* dst) {
 
 std::string find_disc_name() {
     static const char* kDefault = "Infected.iso";
-    if (plat::file_exists(plat::Root::Data, kDefault)) return kDefault;
-    char dir[256];
-    if (!plat::path_resolve(plat::Root::Data, "", dir, sizeof(dir))) return kDefault;
-    const SceUID d = sceIoDopen(dir);
-    if (d < 0) return kDefault;
-    struct Candidate { std::string name; int rank; };
-    std::vector<Candidate> found;
-    SceIoDirent e;
-    memset(&e, 0, sizeof(e));
-    while (sceIoDread(d, &e) > 0) {
-        const std::string name = e.d_name;
-        const std::string low = lower(name);
-        if (SCE_S_ISREG(e.d_stat.st_mode) && ends_with(low, ".iso") && (int64_t)e.d_stat.st_size >= kMinDiscBytes) {
-            const bool named = low.find("infected") != std::string::npos || low.find("10054") != std::string::npos;
-            found.push_back({name, named ? 0 : 1});
-        }
+    char probed[256];
+    if (plat::path_resolve_data_fallback(kDefault, probed, sizeof(probed)) && exists(probed)) return kDefault;
+    auto scan_dir = [](const char* dir) -> std::string {
+        const SceUID d = sceIoDopen(dir);
+        if (d < 0) return {};
+        struct Candidate { std::string name; int rank; };
+        std::vector<Candidate> found;
+        SceIoDirent e;
         memset(&e, 0, sizeof(e));
+        while (sceIoDread(d, &e) > 0) {
+            const std::string name = e.d_name;
+            const std::string low = lower(name);
+            if (SCE_S_ISREG(e.d_stat.st_mode) && ends_with(low, ".iso") && (int64_t)e.d_stat.st_size >= kMinDiscBytes) {
+                const bool named = low.find("infected") != std::string::npos || low.find("10054") != std::string::npos;
+                found.push_back({name, named ? 0 : 1});
+            }
+            memset(&e, 0, sizeof(e));
+        }
+        sceIoDclose(d);
+        if (found.empty()) return {};
+        std::sort(found.begin(), found.end(), [](const Candidate& a, const Candidate& b) {
+            return a.rank != b.rank ? a.rank < b.rank : a.name < b.name;
+        });
+        plat::logf("disc image: %s is not there, using %s from %s (%u .iso file%s of 64 MiB or more)", kDefault, found[0].name.c_str(), dir,
+                   (unsigned)found.size(), found.size() == 1 ? "" : "s");
+        return found[0].name;
+    };
+    char dir[256];
+    if (plat::path_resolve(plat::Root::Data, "", dir, sizeof(dir))) {
+        std::string hit = scan_dir(dir);
+        if (!hit.empty()) return hit;
     }
-    sceIoDclose(d);
-    if (found.empty()) return kDefault;
-    std::sort(found.begin(), found.end(), [](const Candidate& a, const Candidate& b) {
-        return a.rank != b.rank ? a.rank < b.rank : a.name < b.name;
-    });
-    plat::logf("disc image: %s is not there, using %s (%u .iso file%s of 64 MiB or more in the folder)", kDefault, found[0].name.c_str(),
-               (unsigned)found.size(), found.size() == 1 ? "" : "s");
-    return found[0].name;
+    std::string uma_hit = scan_dir("uma0:data/infected/");
+    if (!uma_hit.empty()) return uma_hit;
+    return kDefault;
 }
 
 void install_retroflow_art() {

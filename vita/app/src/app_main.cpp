@@ -18,12 +18,15 @@
 #include <stdexcept>
 #include <string>
 
+#include "app_adhoc_vita.h"
 #include "app_bench.h"
+#include "app_boot_art.h"
+#include "app_boot_guard.h"
 #include "app_config.h"
 #include "app_fatal.h"
 #include "app_install.h"
 #include "app_iso.h"
-#include "app_boot_art.h"
+#include "app_livearea_sync.h"
 #include "app_log.h"
 #include "app_memory.h"
 #include "app_pad_script.h"
@@ -33,8 +36,13 @@
 #include "app_status.h"
 #include "app_ui.h"
 #include "platform.h"
+#include "vita_diag_tstat.h"
+#include "vita_fasttls.h"
+#include "vita_rend_arena.h"
+#include "vita_runtime_fixes.h"
 
 #include "kernel/kernel.hpp"
+#include "overlay/overlay_host.hpp"
 #include "perf/bringup_stats.hpp"
 #include "profile.hpp"
 #include "system.hpp"
@@ -52,6 +60,7 @@ extern psprecomp::AllegrexContext g_cpu;   // exec.cpp: the one live register fi
 
 // Provided by the lean library's table (reads LEAN_NO_HOOKS: "memcpy,memset,strcmp" or "all" switches its native replacements off).
 extern "C" void lean_init_hooks_from_env(void) __attribute__((weak));
+extern "C" void infected_pgo_shutdown(void) __attribute__((weak));
 
 namespace {
 
@@ -82,22 +91,23 @@ void apply_config_defaults() {
         app::config_default("GL_MSAA_OVERRIDE", msaa);
 }
 
-plat::GlParams gl_params_from_config() {
+plat::GlParams gl_params_from_config(bool safe_mode) {
     plat::GlParams p;
     p.width = 960;
     p.height = 544;
-    p.msaa = app::settings::msaa_samples();     // gl_msaa= in config.txt, else gfx.antialiasing
+    p.msaa = safe_mode ? 0 : app::settings::msaa_samples();     // gl_msaa= in config.txt, else gfx.antialiasing
     p.selective_msaa = app::cfg_bool("gl_selective_msaa", true);
     p.vsync = app::settings::vsync();           // gl_vsync= in config.txt, else perf.frame_cap (off = not synchronised)
     p.display_buffers = (int)app::cfg_int("gl_buffers", 3);
     p.ram_pool_mib = (int)app::cfg_int("gl_ram_pool_mib", 40);
     p.cdram_pool_mib = (int)app::cfg_int("gl_cdram_pool_mib", -1);
     p.circular_pool_mib = (int)app::cfg_int("gl_circular_pool_mib", 16);
-    p.vdm_ring_kib = (int)app::cfg_int("gl_vdm_kib", 0);
-    p.vertex_ring_kib = (int)app::cfg_int("gl_vertex_kib", 0);
-    p.fragment_ring_kib = (int)app::cfg_int("gl_fragment_kib", 0);
-    p.usse_ring_kib = (int)app::cfg_int("gl_usse_kib", 0);
-    p.shark_opt_level = (int)app::cfg_int("gl_shark_opt", 3);
+    p.vdm_ring_kib = (int)app::cfg_int("gl_vdm_kib", 256);
+    p.vertex_ring_kib = (int)app::cfg_int("gl_vertex_kib", 2048);
+    p.fragment_ring_kib = (int)app::cfg_int("gl_fragment_kib", 1024);
+    p.usse_ring_kib = (int)app::cfg_int("gl_usse_kib", 64);
+    p.scratch_for_stream = !safe_mode && app::cfg_bool("gl_cached_stream", true);
+    p.shark_opt_level = safe_mode ? 1 : (int)app::cfg_int("gl_shark_opt", 3);
     p.shark_fastmath = app::cfg_bool("gl_shark_fastmath", true);
     p.shark_fastprecision = app::cfg_bool("gl_shark_fastprecision", true);
     p.shark_fastint = app::cfg_bool("gl_shark_fastint", true);
@@ -121,6 +131,7 @@ struct GuestRun {
 };
 // The guest executor: the kernel's scheduler on its own thread (core 0). An exception ends the run; main() reports it.
 void guest_thread_main(void* arg) {
+    infected_vfp_enable_ftz();
     GuestRun* run = static_cast<GuestRun*>(arg);
     try {
         portablekit::kernel().run_main();
@@ -166,22 +177,47 @@ void log_platform_costs() {
 }  // namespace
 
 int main(int, char**) {
+    infected_vfp_enable_ftz();
     plat::InitParams ip;
     ip.set_max_clocks = false;      // after config.txt was read
     plat::init(ip);
+    plat::power_set_keep_awake_mode(plat::KeepAwakeMode::Active);   // guard cold boot & shader compile against 15.2s auto-suspend
     plat::logf("Infected for PS Vita | built " __DATE__ " " __TIME__ " | title %s | newlib heap %u MiB", INFECTED_VITA_TITLEID,
                (unsigned)NEWLIB_HEAP_MIB);
 
     app::config_load("config.txt");
     apply_config_defaults();
+    if (!app::cfg_bool("vfp_ftz", true)) infected_vfp_set_ftz_enabled(0);
+    if (!app::cfg_bool("fast_tls", true)) infected_fast_tls_set_enabled(0);
+    plat::logf("fasttls: status=%d delta=%+d emutls=%d%s%s | vfp_ftz=%d",
+               infected_fast_tls_status(), infected_fast_tls_delta(), infected_fast_tls_emutls_on(),
+               infected_fast_tls_reason()[0] ? " reason=" : "", infected_fast_tls_reason(),
+               infected_vfp_ftz_enabled());
     if (app::cfg_bool("log_sync", false)) plat::log_set_sync(true);
     // One lock around the C stdio writes and around fopen/fclose (newlib's FILE is not safe for two threads); config.txt stdio_lock=0 / fopen_lock=0.
-    app::stdio_lock_configure(app::cfg_bool("stdio_lock", true), app::cfg_bool("fopen_lock", true));
-    plat::logf("stdio: writes %s, fopen/fclose %s", app::cfg_bool("stdio_lock", true) ? "under one lock" : "unlocked (stdio_lock=0)",
-               app::cfg_bool("fopen_lock", true) ? "under one lock" : "unlocked (fopen_lock=0)");
+    app::stdio_lock_configure(app::cfg_bool("stdio_lock", true), app::cfg_bool("fopen_lock", true), app::cfg_bool("stdio_timing", false));
+    plat::logf("stdio: writes %s, fopen/fclose %s (timing %s)", app::cfg_bool("stdio_lock", true) ? "under one lock" : "unlocked (stdio_lock=0)",
+               app::cfg_bool("fopen_lock", true) ? "under one lock" : "unlocked (fopen_lock=0)",
+               app::cfg_bool("stdio_timing", false) ? "on" : "off");
     app::log_redirect_streams();
     app::install_terminate_handler();
     plat::logf("config:\n%s", app::config_dump().c_str());
+
+    app::BootGuardState boot_guard{};
+    const bool safe_mode = app::cfg_bool("boot_guard", true) && app::boot_guard_begin(&boot_guard);
+    if (safe_mode) {
+        plat::logf("boot_guard: SAFE MODE after %u consecutive unfinished boots (disabling core3, msaa, cached stream, rend arena)",
+                   (unsigned)boot_guard.attempts);
+    }
+
+    if (!safe_mode && app::cfg_bool("rend_arena", true)) {
+        const size_t walker_bytes = (size_t)app::cfg_int("rend_arena_walker_kib", 8192) * 1024u;
+        const size_t gl_bytes = (size_t)app::cfg_int("rend_arena_gl_kib", 4096) * 1024u;
+        const int ok = infected_rend_arena_init(walker_bytes, gl_bytes);
+        plat::logf("rend_arena: %s (walker %u KiB, gl %u KiB)", ok ? "on" : "failed",
+                   (unsigned)(walker_bytes / 1024u), (unsigned)(gl_bytes / 1024u));
+    }
+
     app::settings::init();   // settings.txt (the in-game menu's file) before vitaGL: the multisampling is read from it
     // The fourth core, when a plugin lets the application have it: the helper threads (audio pump, movie decoder, GC thread of vitaGL,
     // watchdog) go there and leave core 2 to the display-list walker. config.txt core3=0 keeps them where they were.
@@ -189,13 +225,18 @@ int main(int, char**) {
     plat::core3_watch_set(app::cfg_bool("core3_watchdog", true));
     plat::power_tick_set(app::cfg_bool("power_tick", true));
     plat::audio_policy_set(app::cfg_bool("audio_fade", true), app::cfg_bool("audio_retry", true));
-    plat::core3_allow(app::cfg_bool("core3", true));
-    plat::core3_unlock_allow(app::cfg_bool("core3_unlock", true));
-    plat::logf("cores: helper threads on core %d (core 3 %s)", plat::helper_core(), plat::core3_usable() ? "usable" : "not available");
-    // The log is written by a thread of its own from here on (core 2, lowest priority); config.txt log_async=0 or log_sync=1 write in the caller.
-    if (app::cfg_bool("log_async", true) && !app::cfg_bool("log_sync", false)) plat::log_async_start(2);
+    plat::core3_allow(!safe_mode && app::cfg_bool("core3", true));
+    plat::core3_unlock_allow(!safe_mode && app::cfg_bool("core3_unlock", true));
+    const bool c3_ok = plat::core3_usable();
+    infected_pthread_set_helper_mask(c3_ok ? (0x00040000 | 0x00080000) : 0x00040000);   // keep std::thread helpers off Core 0 & Core 1
+    plat::logf("cores: helper threads on core %d (core 3 %s)", plat::helper_core(), c3_ok ? "usable" : "not available");
+    // The log is written by a thread of its own from here on (helper core, lowest priority); config.txt log_async=0 or log_sync=1 write in the caller.
+    if (app::cfg_bool("log_async", true) && !app::cfg_bool("log_sync", false)) plat::log_async_start(plat::helper_core());
     // Suspend and resume: the power callback re-checks the clock, core 3, the audio port and the disc image after the console slept.
     if (app::cfg_bool("resume_handling", true)) plat::power_callbacks_start();
+    app::diag::init();   // opt-in tstat=1 / sampler=1 (zero threads when off)
+    app::livearea_sync::sync();
+    if (app::adhoc::enabled()) app::adhoc::init();
     plat::logf("power: sceKernelPowerTick %s (config.txt power_tick); audio fade %s, port retry %s (audio_fade, audio_retry); core-3 watchdog %s, %d probe tries",
                app::cfg_bool("power_tick", true) ? "keeps the screen awake" : "off", app::cfg_bool("audio_fade", true) ? "on" : "off",
                app::cfg_bool("audio_retry", true) ? "on" : "off", app::cfg_bool("core3_watchdog", true) ? "on" : "off", (int)app::cfg_int("core3_retries", 6));
@@ -203,9 +244,15 @@ int main(int, char**) {
     if (app::cfg_bool("clocks", true)) plat::clocks_set_max();
     if (app::cfg_bool("cost_probe", true)) log_platform_costs();
     {
-        // Compiled shaders shipped in the VPK (app0:shader_cache) are copied beside the ones this device compiled; none is overwritten.
-        const int shipped = plat::dir_copy_tree("shader_cache", "shader_cache", false);
-        plat::logf("shader cache: %d shipped file(s) copied to the data folder", shipped < 0 ? 0 : shipped);
+        // If a single-file VGXPACK1 shader pack is shipped in app0:shader_cache/shaders.vgxpack, vitaGL loads it directly
+        // into RAM with zero SD churn; only copy loose shipped .gxp files when no shader pack is present.
+        const bool has_pack = plat::file_exists(plat::Root::App, "shader_cache/shaders.vgxpack");
+        if (!has_pack) {
+            const int shipped = plat::dir_copy_tree("shader_cache", "shader_cache", false);
+            plat::logf("shader cache: %d shipped file(s) copied to the data folder", shipped < 0 ? 0 : shipped);
+        } else {
+            plat::logf("shader cache: using in-memory app0:shader_cache/shaders.vgxpack (skipping loose copy)");
+        }
         // The shipped list of shader programs is the package's own: a newer package's list replaces an older one (the programs
         // this console linked are in shader_variants.txt beside it, which the renderer reads as well).
         void* list = nullptr;
@@ -219,7 +266,7 @@ int main(int, char**) {
     plat::logf("%s", app::memory_line().c_str());
 
     // ---- the screen first, so every later failure can be shown
-    const bool gl_ok = plat::gl_init(gl_params_from_config());
+    const bool gl_ok = plat::gl_init(gl_params_from_config(safe_mode));
     if (!gl_ok) plat::logf("vitaGL did not start; nothing can be shown on screen");
     app::ui::init();
     app::ui::boot_title("Infected  (PS Vita port)");
@@ -294,7 +341,7 @@ int main(int, char**) {
         plat::dir_make(plat::Root::Data, "ms0");
         portablekit::ProfilePaths paths;
         char disc[256];
-        plat::path_resolve(plat::Root::Data, disc_name.c_str(), disc, sizeof(disc));
+        plat::path_resolve_data_fallback(disc_name.c_str(), disc, sizeof(disc));
         paths.disc_image = disc;
         char ms0[256];
         plat::path_resolve(plat::Root::Data, "ms0", ms0, sizeof(ms0));
@@ -310,14 +357,19 @@ int main(int, char**) {
             portablekit::kernel().add_vblank_hook([] {
                 if (!first_flip_seen && portablekit::bringup::flip_count() > 0) {
                     first_flip_seen = true;
+                    app::boot_guard_mark_healthy();
                     app::ui::boot_hide();
                     plat::logf("first guest flip at %llu ms", (unsigned long long)(plat::now_us() / 1000));
                     plat::logf("%s", app::memory_line().c_str());
                 }
             });
         }
-        // The console's screen timers: a tick about once a second while the game runs (movies and attract loops take no input).
-        portablekit::kernel().add_vblank_hook([] { plat::power_tick(1000); });
+        // OLED-safe keep-awake: keep screen awake while actively running, allow OLED dimming when the overlay settings menu is open.
+        portablekit::kernel().add_vblank_hook([] {
+            const bool menu_open = portablekit::overlay_host::menu().is_open();
+            plat::power_set_keep_awake_mode(menu_open ? plat::KeepAwakeMode::Idle : plat::KeepAwakeMode::Active);
+            if (!menu_open) plat::power_tick(1000);
+        });
         app::settings::install_appliers();   // perf.cpu_clock, display sync; the touch corner opens the menu
         app::ui::boot_line("Starting the game (%s)", portablekit::kernel().realtime() ? "realtime clock" : "virtual clock");
         plat::logf("%s", app::memory_line().c_str());
@@ -359,6 +411,21 @@ int main(int, char**) {
         app::fatal("Infected stopped", std::string("exception: ") + e.what(), true, g_cpu.pc);
     }
 
+    {
+        struct InfectedArenaStats as{};
+        infected_rend_arena_stats(&as);
+        if (as.enabled) {
+            plat::logf("rend_arena: walker allocs=%u peak=%u KiB remote=%u fallback=%u | gl allocs=%u peak=%u KiB remote=%u fallback=%u",
+                       (unsigned)as.walker_allocs, (unsigned)(as.walker_peak_bytes / 1024u), (unsigned)as.walker_remote_frees, (unsigned)as.walker_fallbacks,
+                       (unsigned)as.gl_allocs, (unsigned)(as.gl_peak_bytes / 1024u), (unsigned)as.gl_remote_frees, (unsigned)as.gl_fallbacks);
+        }
+    }
+    app::diag::shutdown();
+    app::adhoc::shutdown();
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Waddress"
+    if (infected_pgo_shutdown != nullptr) infected_pgo_shutdown();
+#pragma GCC diagnostic pop
     plat::logf("clean exit");
     plat::shutdown();
     plat::exit_process(0);
