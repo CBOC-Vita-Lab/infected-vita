@@ -1,0 +1,951 @@
+From d2efe1beefaf16c59e41e3ba1baa326e9d944370 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 01:32:06 -0500
+Subject: [PATCH 92/93] gpu: NEON border-padded MMPX 2x and fused 16-bit/CLUT
+ texture decoders
+
+---
+ host/gpu/mmpx.cpp           | 459 ++++++++++++++++++++++++++++--------
+ host/gpu/texture_decode.cpp | 308 +++++++++++++++++++++---
+ 2 files changed, 631 insertions(+), 136 deletions(-)
+
+diff --git a/host/gpu/mmpx.cpp b/host/gpu/mmpx.cpp
+index 7e7ae27..1f331de 100644
+--- a/host/gpu/mmpx.cpp
++++ b/host/gpu/mmpx.cpp
+@@ -5,111 +5,376 @@
+ #include "gpu/mmpx.hpp"
+ 
+ #include <algorithm>
++#include <cstdint>
++#include <cstring>
++
++#if defined(__ARM_NEON) || defined(__ARM_NEON__)
++#include <arm_neon.h>
++#define PK_MMPX_NEON 1
++#endif
+ 
+ namespace portablekit::gpu {
++namespace {
+ 
+-void mmpx_2x(const std::uint32_t *in, std::uint32_t width, std::uint32_t height, std::vector<std::uint32_t> &out) {
+-    out.assign(static_cast<std::size_t>(width) * height * 4u, 0u);
+-    const auto src = [&](std::int64_t x, std::int64_t y) {
+-        x = std::clamp<std::int64_t>(x, 0, static_cast<std::int64_t>(width) - 1);
+-        y = std::clamp<std::int64_t>(y, 0, static_cast<std::int64_t>(height) - 1);
+-        return in[static_cast<std::size_t>(y) * width + static_cast<std::size_t>(x)];
+-    };
+-    // Dark or opaque colours count as the foreground where a rule has to
+-    // choose: the sum of the channels plus one, times 256 minus alpha.
+-    const auto luma = [](std::uint32_t c) {
+-        return ((c & 0xFFu) + ((c >> 8u) & 0xFFu) + ((c >> 16u) & 0xFFu) + 1u) * (256u - (c >> 24u));
+-    };
+-    const auto all_eq2 = [](std::uint32_t b, std::uint32_t a0, std::uint32_t a1) { return b == a0 && b == a1; };
+-    const auto all_eq3 = [](std::uint32_t b, std::uint32_t a0, std::uint32_t a1, std::uint32_t a2) {
+-        return b == a0 && b == a1 && b == a2;
+-    };
+-    const auto all_eq4 = [](std::uint32_t b, std::uint32_t a0, std::uint32_t a1, std::uint32_t a2, std::uint32_t a3) {
+-        return b == a0 && b == a1 && b == a2 && b == a3;
+-    };
+-    const auto any_eq3 = [](std::uint32_t b, std::uint32_t a0, std::uint32_t a1, std::uint32_t a2) {
+-        return b == a0 || b == a1 || b == a2;
+-    };
+-    const auto none_eq2 = [](std::uint32_t b, std::uint32_t a0, std::uint32_t a1) { return b != a0 && b != a1; };
+-    const auto none_eq4 = [](std::uint32_t b, std::uint32_t a0, std::uint32_t a1, std::uint32_t a2, std::uint32_t a3) {
+-        return b != a0 && b != a1 && b != a2 && b != a3;
+-    };
+-    const std::size_t out_width = static_cast<std::size_t>(width) * 2u;
+-    for (std::int64_t y = 0; y < static_cast<std::int64_t>(height); ++y) {
+-        for (std::int64_t x = 0; x < static_cast<std::int64_t>(width); ++x) {
+-            //       P
+-            //     A B C
+-            //   Q D E F R
+-            //     G H I
+-            //       S
+-            const std::uint32_t A = src(x - 1, y - 1), B = src(x, y - 1), C = src(x + 1, y - 1);
+-            const std::uint32_t D = src(x - 1, y), E = src(x, y), F = src(x + 1, y);
+-            const std::uint32_t G = src(x - 1, y + 1), H = src(x, y + 1), I = src(x + 1, y + 1);
+-            // The four pixels E becomes: J K on top, L M below.
+-            std::uint32_t J = E, K = E, L = E, M = E;
+-            // Where all eight neighbours are E there is nothing to shape.
+-            if (!(A == E && B == E && C == E && D == E && F == E && G == E && H == E && I == E)) {
+-                const std::uint32_t P = src(x, y - 2), S = src(x, y + 2);
+-                const std::uint32_t Q = src(x - 2, y), R = src(x + 2, y);
+-                const std::uint32_t Bl = luma(B), Dl = luma(D), El = luma(E), Fl = luma(F), Hl = luma(H);
+-
+-                // Edges at 45 degrees: fill the corner along the edge, on the
+-                // darker or more opaque side only, keeping sharp corners and
+-                // single-pixel bumps.
+-                if ((D == B && D != H && D != F) && (El >= Dl || E == A) && any_eq3(E, A, C, G) &&
+-                    (El < Dl || A != D || E != P || E != Q))
+-                    J = D;
+-                if ((B == F && B != D && B != H) && (El >= Bl || E == C) && any_eq3(E, A, C, I) &&
+-                    (El < Bl || C != B || E != P || E != R))
+-                    K = B;
+-                if ((H == D && H != F && H != B) && (El >= Hl || E == G) && any_eq3(E, A, G, I) &&
+-                    (El < Hl || G != H || E != S || E != Q))
+-                    L = H;
+-                if ((F == H && F != B && F != D) && (El >= Fl || E == I) && any_eq3(E, C, G, I) &&
+-                    (El < Fl || I != H || E != R || E != S))
+-                    M = F;
+-
+-                // Where two lines cross, joined unless it is the edge of a
+-                // checkerboard dither.
+-                if ((E != F && all_eq4(E, C, I, D, Q) && all_eq2(F, B, H)) && (F != src(x + 3, y))) K = M = F;
+-                if ((E != D && all_eq4(E, A, G, F, R) && all_eq2(D, B, H)) && (D != src(x - 3, y))) J = L = D;
+-                if ((E != H && all_eq4(E, G, I, B, P) && all_eq2(H, D, F)) && (H != src(x, y + 3))) L = M = H;
+-                if ((E != B && all_eq4(E, A, C, H, S) && all_eq2(B, D, F)) && (B != src(x, y - 3))) J = K = B;
+-
+-                // The tips of triangles, which the edge rules would flatten.
+-                if (Bl < El && all_eq4(E, G, H, I, S) && none_eq4(E, A, D, C, F)) J = K = B;
+-                if (Hl < El && all_eq4(E, A, B, C, P) && none_eq4(E, D, G, I, F)) L = M = H;
+-                if (Fl < El && all_eq4(E, A, D, G, Q) && none_eq4(E, B, C, I, H)) K = M = F;
+-                if (Dl < El && all_eq4(E, C, F, I, R) && none_eq4(E, B, A, G, H)) J = L = D;
+-
+-                // Edges two pixels across for one down (and the other seven
+-                // ways round): one more output pixel copied along them.
+-                if (H != B) {
+-                    if (H != A && H != E && H != C) {
+-                        if (all_eq3(H, G, F, R) && none_eq2(H, D, src(x + 2, y - 1))) L = M;
+-                        if (all_eq3(H, I, D, Q) && none_eq2(H, F, src(x - 2, y - 1))) M = L;
+-                    }
+-                    if (B != I && B != G && B != E) {
+-                        if (all_eq3(B, A, F, R) && none_eq2(B, D, src(x + 2, y + 1))) J = K;
+-                        if (all_eq3(B, C, D, Q) && none_eq2(B, F, src(x - 2, y + 1))) K = J;
++constexpr int kPad = 3;
++constexpr int kBand = 8;
++constexpr int kSpan = 128;
++// Leave room past the right border for aligned 4-pixel NEON sliding-window loads without reading into the next row.
++constexpr int kBstride = (kSpan + 2 * kPad + 4 + 3) & ~3;
++
++// Dark or opaque colours count as the foreground where a rule has to choose:
++// the sum of the channels plus one, times 256 minus alpha.
++inline std::uint32_t mm_luma(std::uint32_t c) {
++    return ((c & 0xFFu) + ((c >> 8u) & 0xFFu) + ((c >> 16u) & 0xFFu) + 1u) * (256u - (c >> 24u));
++}
++
++inline bool all_eq2(std::uint32_t b, std::uint32_t a0, std::uint32_t a1) {
++    return (((b ^ a0) | (b ^ a1)) == 0u);
++}
++
++inline bool all_eq3(std::uint32_t b, std::uint32_t a0, std::uint32_t a1, std::uint32_t a2) {
++    return (((b ^ a0) | (b ^ a1) | (b ^ a2)) == 0u);
++}
++
++inline bool all_eq4(std::uint32_t b, std::uint32_t a0, std::uint32_t a1, std::uint32_t a2, std::uint32_t a3) {
++    return (((b ^ a0) | (b ^ a1) | (b ^ a2) | (b ^ a3)) == 0u);
++}
++
++inline bool any_eq3(std::uint32_t b, std::uint32_t a0, std::uint32_t a1, std::uint32_t a2) {
++    return b == a0 || b == a1 || b == a2;
++}
++
++inline bool none_eq2(std::uint32_t b, std::uint32_t a0, std::uint32_t a1) {
++    return b != a0 && b != a1;
++}
++
++inline bool none_eq4(std::uint32_t b, std::uint32_t a0, std::uint32_t a1, std::uint32_t a2, std::uint32_t a3) {
++    return b != a0 && b != a1 && b != a2 && b != a3;
++}
++
++void mmpx_pixel_scalar(const std::uint32_t *const r[7], int x, std::uint32_t &J, std::uint32_t &K,
++                       std::uint32_t &L, std::uint32_t &M) {
++    const std::uint32_t A = r[2][x - 1], B = r[2][x], C = r[2][x + 1];
++    const std::uint32_t D = r[3][x - 1], E = r[3][x], F = r[3][x + 1];
++    const std::uint32_t G = r[4][x - 1], H = r[4][x], I = r[4][x + 1];
++    const std::uint32_t P = r[1][x], S = r[5][x];
++    const std::uint32_t Q = r[3][x - 2], R = r[3][x + 2];
++    const std::uint32_t Bl = mm_luma(B), Dl = mm_luma(D), El = mm_luma(E), Fl = mm_luma(F), Hl = mm_luma(H);
++
++    J = E;
++    K = E;
++    L = E;
++    M = E;
++
++    // Edges at 45 degrees: fill the corner along the edge, on the darker or more opaque side only,
++    // keeping sharp corners and single-pixel bumps.
++    if ((D == B && D != H && D != F) && (El >= Dl || E == A) && any_eq3(E, A, C, G) &&
++        (El < Dl || A != D || E != P || E != Q))
++        J = D;
++    if ((B == F && B != D && B != H) && (El >= Bl || E == C) && any_eq3(E, A, C, I) &&
++        (El < Bl || C != B || E != P || E != R))
++        K = B;
++    if ((H == D && H != F && H != B) && (El >= Hl || E == G) && any_eq3(E, A, G, I) &&
++        (El < Hl || G != H || E != S || E != Q))
++        L = H;
++    if ((F == H && F != B && F != D) && (El >= Fl || E == I) && any_eq3(E, C, G, I) &&
++        (El < Fl || I != H || E != R || E != S))
++        M = F;
++
++    // Where two lines cross, joined unless it is the edge of a checkerboard dither.
++    if ((E != F && all_eq4(E, C, I, D, Q) && all_eq2(F, B, H)) && (F != r[3][x + 3])) K = M = F;
++    if ((E != D && all_eq4(E, A, G, F, R) && all_eq2(D, B, H)) && (D != r[3][x - 3])) J = L = D;
++    if ((E != H && all_eq4(E, G, I, B, P) && all_eq2(H, D, F)) && (H != r[6][x])) L = M = H;
++    if ((E != B && all_eq4(E, A, C, H, S) && all_eq2(B, D, F)) && (B != r[0][x])) J = K = B;
++
++    // The tips of triangles, which the edge rules would flatten.
++    if (Bl < El && all_eq4(E, G, H, I, S) && none_eq4(E, A, D, C, F)) J = K = B;
++    if (Hl < El && all_eq4(E, A, B, C, P) && none_eq4(E, D, G, I, F)) L = M = H;
++    if (Fl < El && all_eq4(E, A, D, G, Q) && none_eq4(E, B, C, I, H)) K = M = F;
++    if (Dl < El && all_eq4(E, C, F, I, R) && none_eq4(E, B, A, G, H)) J = L = D;
++
++    // Edges two pixels across for one down (and the other seven ways round):
++    // one more output pixel copied along them.
++    if (H != B) {
++        if (H != A && H != E && H != C) {
++            if (all_eq3(H, G, F, R) && none_eq2(H, D, r[2][x + 2])) L = M;
++            if (all_eq3(H, I, D, Q) && none_eq2(H, F, r[2][x - 2])) M = L;
++        }
++        if (B != I && B != G && B != E) {
++            if (all_eq3(B, A, F, R) && none_eq2(B, D, r[4][x + 2])) J = K;
++            if (all_eq3(B, C, D, Q) && none_eq2(B, F, r[4][x - 2])) K = J;
++        }
++    }
++    if (F != D) {
++        if (D != I && D != E && D != C) {
++            if (all_eq3(D, A, H, S) && none_eq2(D, B, r[5][x + 1])) J = L;
++            if (all_eq3(D, G, B, P) && none_eq2(D, H, r[1][x + 1])) L = J;
++        }
++        if (F != E && F != A && F != G) {
++            if (all_eq3(F, C, H, S) && none_eq2(F, B, r[5][x - 1])) K = M;
++            if (all_eq3(F, I, B, P) && none_eq2(F, H, r[1][x - 1])) M = K;
++        }
++    }
++}
++
++#ifdef PK_MMPX_NEON
++inline uint32x4_t mm_luma4(uint32x4_t c) {
++    const uint32x4_t mask8 = vdupq_n_u32(0xFFu);
++    const uint32x4_t r = vandq_u32(c, mask8);
++    const uint32x4_t g = vandq_u32(vshrq_n_u32(c, 8), mask8);
++    const uint32x4_t b = vandq_u32(vshrq_n_u32(c, 16), mask8);
++    const uint32x4_t a = vshrq_n_u32(c, 24);
++    const uint32x4_t sum = vaddq_u32(vaddq_u32(vaddq_u32(r, g), b), vdupq_n_u32(1u));
++    const uint32x4_t inv_a = vsubq_u32(vdupq_n_u32(256u), a);
++    return vmulq_u32(sum, inv_a);
++}
++
++inline void mm_luma_row(const std::uint32_t *src, std::uint32_t *dst, int count) {
++    for (int k = 0; k < count; k += 4) vst1q_u32(dst + k, mm_luma4(vld1q_u32(src + k)));
++}
++
++inline uint32x4_t meq(uint32x4_t a, uint32x4_t b) { return vceqq_u32(a, b); }
++inline uint32x4_t mne(uint32x4_t a, uint32x4_t b) { return vmvnq_u32(vceqq_u32(a, b)); }
++inline uint32x4_t mand(uint32x4_t a, uint32x4_t b) { return vandq_u32(a, b); }
++inline uint32x4_t mor(uint32x4_t a, uint32x4_t b) { return vorrq_u32(a, b); }
++inline uint32x4_t msel(uint32x4_t m, uint32x4_t a, uint32x4_t b) { return vbslq_u32(m, a, b); }
++inline uint32x4_t many3(uint32x4_t b, uint32x4_t a0, uint32x4_t a1, uint32x4_t a2) {
++    return mor(mor(meq(b, a0), meq(b, a1)), meq(b, a2));
++}
++inline uint32x4_t meq2(uint32x4_t b, uint32x4_t a0, uint32x4_t a1) { return mand(meq(b, a0), meq(b, a1)); }
++inline uint32x4_t meq3(uint32x4_t b, uint32x4_t a0, uint32x4_t a1, uint32x4_t a2) {
++    return mand(mand(meq(b, a0), meq(b, a1)), meq(b, a2));
++}
++inline uint32x4_t meq4(uint32x4_t b, uint32x4_t a0, uint32x4_t a1, uint32x4_t a2, uint32x4_t a3) {
++    return mand(meq3(b, a0, a1, a2), meq(b, a3));
++}
++inline uint32x4_t mnone2(uint32x4_t b, uint32x4_t a0, uint32x4_t a1) { return mand(mne(b, a0), mne(b, a1)); }
++inline uint32x4_t mnone4(uint32x4_t b, uint32x4_t a0, uint32x4_t a1, uint32x4_t a2, uint32x4_t a3) {
++    return mand(mnone2(b, a0, a1), mnone2(b, a2, a3));
++}
++
++void mmpx_pixel4(const std::uint32_t *const r[7], int x, uint32x4_t r2_c, uint32x4_t r2_n, uint32x4_t r2_p,
++                 uint32x4_t r3_c, uint32x4_t r3_n, uint32x4_t r3_p, uint32x4_t r4_c, uint32x4_t r4_n,
++                 uint32x4_t r4_p, const std::uint32_t *l2, const std::uint32_t *l3, const std::uint32_t *l4,
++                 uint32x4_t out[4]) {
++    const uint32x4_t A = vextq_u32(r2_c, r2_n, 2), B = vextq_u32(r2_c, r2_n, 3), C = r2_n;
++    const uint32x4_t D = vextq_u32(r3_c, r3_n, 2), E = vextq_u32(r3_c, r3_n, 3), F = r3_n;
++    const uint32x4_t G = vextq_u32(r4_c, r4_n, 2), H = vextq_u32(r4_c, r4_n, 3), I = r4_n;
++    const uint32x4_t Q = vextq_u32(r3_c, r3_n, 1), R = vextq_u32(r3_n, r3_p, 1);
++    const uint32x4_t r1_a = vld1q_u32(r[1] + x - 1), r1_b = vld1q_u32(r[1] + x + 3);
++    const uint32x4_t r5_a = vld1q_u32(r[5] + x - 1), r5_b = vld1q_u32(r[5] + x + 3);
++    const uint32x4_t P = vextq_u32(r1_a, r1_b, 1), S = vextq_u32(r5_a, r5_b, 1);
++    const uint32x4_t l3_a = vld1q_u32(l3 + x - 1), l3_b = vld1q_u32(l3 + x + 3);
++    const uint32x4_t Bl = vld1q_u32(l2 + x), Dl = l3_a;
++    const uint32x4_t El = vextq_u32(l3_a, l3_b, 1), Fl = vextq_u32(l3_a, l3_b, 2), Hl = vld1q_u32(l4 + x);
++    uint32x4_t J = E, K = E, L = E, M = E, c;
++
++    // 1:1 slope rules.
++    c = mand(mand(mand(meq(D, B), mne(D, H)), mne(D, F)),
++             mand(mand(mor(vcgeq_u32(El, Dl), meq(E, A)), many3(E, A, C, G)),
++                  mor(mor(mor(vcltq_u32(El, Dl), mne(A, D)), mne(E, P)), mne(E, Q))));
++    J = msel(c, D, J);
++    c = mand(mand(mand(meq(B, F), mne(B, D)), mne(B, H)),
++             mand(mand(mor(vcgeq_u32(El, Bl), meq(E, C)), many3(E, A, C, I)),
++                  mor(mor(mor(vcltq_u32(El, Bl), mne(C, B)), mne(E, P)), mne(E, R))));
++    K = msel(c, B, K);
++    c = mand(mand(mand(meq(H, D), mne(H, F)), mne(H, B)),
++             mand(mand(mor(vcgeq_u32(El, Hl), meq(E, G)), many3(E, A, G, I)),
++                  mor(mor(mor(vcltq_u32(El, Hl), mne(G, H)), mne(E, S)), mne(E, Q))));
++    L = msel(c, H, L);
++    c = mand(mand(mand(meq(F, H), mne(F, B)), mne(F, D)),
++             mand(mand(mor(vcgeq_u32(El, Fl), meq(E, I)), many3(E, C, G, I)),
++                  mor(mor(mor(vcltq_u32(El, Fl), mne(I, H)), mne(E, R)), mne(E, S))));
++    M = msel(c, F, M);
++
++    // Intersection rules.
++    c = mand(mand(mne(E, F), meq4(E, C, I, D, Q)), mand(meq2(F, B, H), mne(F, vextq_u32(r3_n, r3_p, 2))));
++    K = msel(c, F, K);
++    M = msel(c, F, M);
++    c = mand(mand(mne(E, D), meq4(E, A, G, F, R)), mand(meq2(D, B, H), mne(D, r3_c)));
++    J = msel(c, D, J);
++    L = msel(c, D, L);
++    c = mand(mand(mne(E, H), meq4(E, G, I, B, P)), mand(meq2(H, D, F), mne(H, vld1q_u32(r[6] + x))));
++    L = msel(c, H, L);
++    M = msel(c, H, M);
++    c = mand(mand(mne(E, B), meq4(E, A, C, H, S)), mand(meq2(B, D, F), mne(B, vld1q_u32(r[0] + x))));
++    J = msel(c, B, J);
++    K = msel(c, B, K);
++    c = mand(mand(vcltq_u32(Bl, El), meq4(E, G, H, I, S)), mnone4(E, A, D, C, F));
++    J = msel(c, B, J);
++    K = msel(c, B, K);
++    c = mand(mand(vcltq_u32(Hl, El), meq4(E, A, B, C, P)), mnone4(E, D, G, I, F));
++    L = msel(c, H, L);
++    M = msel(c, H, M);
++    c = mand(mand(vcltq_u32(Fl, El), meq4(E, A, D, G, Q)), mnone4(E, B, C, I, H));
++    K = msel(c, F, K);
++    M = msel(c, F, M);
++    c = mand(mand(vcltq_u32(Dl, El), meq4(E, C, F, I, R)), mnone4(E, B, A, G, H));
++    J = msel(c, D, J);
++    L = msel(c, D, L);
++
++    // 2:1 slope rules (each one reads the values the earlier ones left).
++    const uint32x4_t hb = mne(H, B), fd = mne(F, D);
++    uint32x4_t g1 = mand(hb, mand(mand(mne(H, A), mne(H, E)), mne(H, C)));
++    uint32x4_t c1 = mand(g1, mand(meq3(H, G, F, R), mnone2(H, D, vextq_u32(r2_n, r2_p, 1))));
++    L = msel(c1, M, L);
++    c1 = mand(g1, mand(meq3(H, I, D, Q), mnone2(H, F, vextq_u32(r2_c, r2_n, 1))));
++    M = msel(c1, L, M);
++    g1 = mand(hb, mand(mand(mne(B, I), mne(B, G)), mne(B, E)));
++    c1 = mand(g1, mand(meq3(B, A, F, R), mnone2(B, D, vextq_u32(r4_n, r4_p, 1))));
++    J = msel(c1, K, J);
++    c1 = mand(g1, mand(meq3(B, C, D, Q), mnone2(B, F, vextq_u32(r4_c, r4_n, 1))));
++    K = msel(c1, J, K);
++    g1 = mand(fd, mand(mand(mne(D, I), mne(D, E)), mne(D, C)));
++    c1 = mand(g1, mand(meq3(D, A, H, S), mnone2(D, B, vextq_u32(r5_a, r5_b, 2))));
++    J = msel(c1, L, J);
++    c1 = mand(g1, mand(meq3(D, G, B, P), mnone2(D, H, vextq_u32(r1_a, r1_b, 2))));
++    L = msel(c1, J, L);
++    g1 = mand(fd, mand(mand(mne(F, E), mne(F, A)), mne(F, G)));
++    c1 = mand(g1, mand(meq3(F, C, H, S), mnone2(F, B, r5_a)));
++    K = msel(c1, M, K);
++    c1 = mand(g1, mand(meq3(F, I, B, P), mnone2(F, H, r1_a)));
++    M = msel(c1, K, M);
++
++    out[0] = J;
++    out[1] = K;
++    out[2] = L;
++    out[3] = M;
++}
++#endif
++
++void mmpx_band(const std::uint32_t *src, int w, int h, std::uint32_t *out, std::size_t out_width, int ya, int yb,
++               int xa, int xb) {
++    std::uint32_t buf[(kBand + 2 * kPad) * kBstride];
++    const int bw = xb - xa + 2 * kPad;
++    const int nrows = yb - ya + 2 * kPad;
++    const int bstride = (bw + 4 + 3) & ~3;
++    const std::uint32_t *rows[kBand + 2 * kPad];
++#ifdef PK_MMPX_NEON
++    std::uint32_t luma_ring[3][kBstride];
++    int luma_id[3] = {-1, -1, -1};
++#endif
++
++    // Copy band rows with 3-pixel clamped borders on all sides.
++    for (int i = 0; i < nrows; ++i) {
++        int sy = ya - kPad + i;
++        sy = sy < 0 ? 0 : sy > h - 1 ? h - 1 : sy;
++        std::uint32_t *d = buf + static_cast<std::size_t>(bstride) * static_cast<std::size_t>(i);
++        const std::uint32_t *s = src + static_cast<std::size_t>(w) * static_cast<std::size_t>(sy);
++        const int lo = xa - kPad;
++        const int hi = xb + kPad;
++        rows[i] = d;
++        for (int k = lo; k < 0; ++k) d[k - lo] = s[0];
++        const int in0 = lo < 0 ? 0 : lo;
++        const int in1 = hi > w ? w : hi;
++        if (in1 > in0) std::memcpy(d + (in0 - lo), s + in0, static_cast<std::size_t>(in1 - in0) * sizeof(std::uint32_t));
++        for (int k = w; k < hi; ++k) d[k - lo] = s[w - 1];
++        for (int k = bw; k < bstride; ++k) d[k] = s[w - 1];
++    }
++
++    for (int y = ya; y < yb; ++y) {
++        const int by = y - ya;
++        const std::uint32_t *const *r = rows + by;
++        std::uint32_t *o = out + out_width * 2u * static_cast<std::size_t>(y) + 2u * static_cast<std::size_t>(xa);
++        int x = kPad;
++#ifdef PK_MMPX_NEON
++        if (x + 4 <= kPad + (xb - xa)) {
++            uint32x4_t r2_c = vld1q_u32(r[2] + x - 3);
++            uint32x4_t r2_n = vld1q_u32(r[2] + x + 1);
++            uint32x4_t r3_c = vld1q_u32(r[3] + x - 3);
++            uint32x4_t r3_n = vld1q_u32(r[3] + x + 1);
++            uint32x4_t r4_c = vld1q_u32(r[4] + x - 3);
++            uint32x4_t r4_n = vld1q_u32(r[4] + x + 1);
++            for (; x + 4 <= kPad + (xb - xa); x += 4, o += 8) {
++                const uint32x4_t r2_p = vld1q_u32(r[2] + x + 5);
++                const uint32x4_t r3_p = vld1q_u32(r[3] + x + 5);
++                const uint32x4_t r4_p = vld1q_u32(r[4] + x + 5);
++                const uint32x4_t e = vextq_u32(r3_c, r3_n, 3);
++                uint32x4_t f = vceqq_u32(e, vextq_u32(r2_c, r2_n, 2));
++                f = vandq_u32(f, vceqq_u32(e, vextq_u32(r2_c, r2_n, 3)));
++                f = vandq_u32(f, vceqq_u32(e, r2_n));
++                f = vandq_u32(f, vceqq_u32(e, vextq_u32(r3_c, r3_n, 2)));
++                f = vandq_u32(f, vceqq_u32(e, r3_n));
++                f = vandq_u32(f, vceqq_u32(e, vextq_u32(r4_c, r4_n, 2)));
++                f = vandq_u32(f, vceqq_u32(e, vextq_u32(r4_c, r4_n, 3)));
++                f = vandq_u32(f, vceqq_u32(e, r4_n));
++                const uint64x2_t f64 = vreinterpretq_u64_u32(f);
++                if ((vgetq_lane_u64(f64, 0) & vgetq_lane_u64(f64, 1)) == ~std::uint64_t{0}) {
++                    const uint32x4_t c = vdupq_n_u32(r[3][x]);
++                    vst1q_u32(o, c);
++                    vst1q_u32(o + 4, c);
++                    vst1q_u32(o + out_width, c);
++                    vst1q_u32(o + out_width + 4, c);
++                } else {
++                    const int r2_id = by + 2, r3_id = by + 3, r4_id = by + 4;
++                    std::uint32_t *l2 = luma_ring[r2_id % 3];
++                    std::uint32_t *l3 = luma_ring[r3_id % 3];
++                    std::uint32_t *l4 = luma_ring[r4_id % 3];
++                    if (luma_id[r2_id % 3] != r2_id) {
++                        mm_luma_row(rows[r2_id], l2, bstride);
++                        luma_id[r2_id % 3] = r2_id;
+                     }
+-                }
+-                if (F != D) {
+-                    if (D != I && D != E && D != C) {
+-                        if (all_eq3(D, A, H, S) && none_eq2(D, B, src(x + 1, y + 2))) J = L;
+-                        if (all_eq3(D, G, B, P) && none_eq2(D, H, src(x + 1, y - 2))) L = J;
++                    if (luma_id[r3_id % 3] != r3_id) {
++                        mm_luma_row(rows[r3_id], l3, bstride);
++                        luma_id[r3_id % 3] = r3_id;
+                     }
+-                    if (F != E && F != A && F != G) {
+-                        if (all_eq3(F, C, H, S) && none_eq2(F, B, src(x - 1, y + 2))) K = M;
+-                        if (all_eq3(F, I, B, P) && none_eq2(F, H, src(x - 1, y - 2))) M = K;
++                    if (luma_id[r4_id % 3] != r4_id) {
++                        mm_luma_row(rows[r4_id], l4, bstride);
++                        luma_id[r4_id % 3] = r4_id;
+                     }
++                    uint32x4_t v[4];
++                    mmpx_pixel4(r, x, r2_c, r2_n, r2_p, r3_c, r3_n, r3_p, r4_c, r4_n, r4_p, l2, l3, l4, v);
++                    const uint32x4x2_t top = {{v[0], v[1]}};
++                    const uint32x4x2_t bot = {{v[2], v[3]}};
++                    vst2q_u32(o, top);
++                    vst2q_u32(o + out_width, bot);
+                 }
++                r2_c = r2_n;
++                r2_n = r2_p;
++                r3_c = r3_n;
++                r3_n = r3_p;
++                r4_c = r4_n;
++                r4_n = r4_p;
++            }
++        }
++#endif
++        for (; x < kPad + (xb - xa); ++x, o += 2) {
++            const std::uint32_t E = r[3][x];
++            if (((r[2][x - 1] ^ E) | (r[2][x] ^ E) | (r[2][x + 1] ^ E) | (r[3][x - 1] ^ E) | (r[3][x + 1] ^ E) |
++                 (r[4][x - 1] ^ E) | (r[4][x] ^ E) | (r[4][x + 1] ^ E)) == 0u) {
++                o[0] = E;
++                o[1] = E;
++                o[out_width] = E;
++                o[out_width + 1u] = E;
++            } else {
++                std::uint32_t J, K, L, M;
++                mmpx_pixel_scalar(r, x, J, K, L, M);
++                o[0] = J;
++                o[1] = K;
++                o[out_width] = L;
++                o[out_width + 1u] = M;
+             }
+-            const std::size_t at = static_cast<std::size_t>(y) * 2u * out_width + static_cast<std::size_t>(x) * 2u;
+-            out[at] = J;
+-            out[at + 1u] = K;
+-            out[at + out_width] = L;
+-            out[at + out_width + 1u] = M;
++        }
++    }
++}
++
++} // namespace
++
++void mmpx_2x(const std::uint32_t *in, std::uint32_t width, std::uint32_t height, std::vector<std::uint32_t> &out) {
++    const std::size_t out_count = static_cast<std::size_t>(width) * height * 4u;
++    if (out_count == 0u || in == nullptr) {
++        out.assign(out_count, 0u);
++        return;
++    }
++    out.resize(out_count);
++    const std::size_t out_width = static_cast<std::size_t>(width) * 2u;
++    const int w = static_cast<int>(width);
++    const int h = static_cast<int>(height);
++    for (int ya = 0; ya < h; ya += kBand) {
++        const int yb = std::min(ya + kBand, h);
++        for (int xa = 0; xa < w; xa += kSpan) {
++            const int xb = std::min(xa + kSpan, w);
++            mmpx_band(in, w, h, out.data(), out_width, ya, yb, xa, xb);
+         }
+     }
+ }
+diff --git a/host/gpu/texture_decode.cpp b/host/gpu/texture_decode.cpp
+index a5d06ad..dcb434a 100644
+--- a/host/gpu/texture_decode.cpp
++++ b/host/gpu/texture_decode.cpp
+@@ -5,10 +5,16 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <atomic>
+ #include <cstdlib>
+ #include <cstring>
+ #include <iostream>
+ 
++#if defined(__ARM_NEON) || defined(__ARM_NEON__)
++#include <arm_neon.h>
++#define PK_TEX_NEON 1
++#endif
++
+ namespace portablekit::gpu {
+ namespace {
+ 
+@@ -45,6 +51,69 @@ std::uint32_t expand_4444(std::uint16_t value) {
+     return (a << 24u) | (b << 16u) | (g << 8u) | r;
+ }
+ 
++#if defined(PK_TEX_NEON)
++// Bit-exact 8-pixel 16-bit -> RGBA8888 expansion matching kChannel5/kChannel6 and * 17.
++// 5-bit: (v * 1053) >> 7 == (v * 255) / 31 for all v in 0..31.
++// 6-bit: (v * 259 + 3) >> 6 == (v * 255) / 63 for all v in 0..63.
++inline void expand_5650_x8(const std::uint8_t *src, std::uint32_t *dst) {
++    const uint16x8_t v = vreinterpretq_u16_u8(vld1q_u8(src));
++    const uint16x8_t mask5 = vdupq_n_u16(0x1Fu);
++    const uint16x8_t mask6 = vdupq_n_u16(0x3Fu);
++    const uint16x8_t mul5 = vdupq_n_u16(1053u);
++    const uint16x8_t mul6 = vdupq_n_u16(259u);
++    const uint16x8_t add6 = vdupq_n_u16(3u);
++    const uint16x8_t r5 = vandq_u16(v, mask5);
++    const uint16x8_t g6 = vandq_u16(vshrq_n_u16(v, 5), mask6);
++    const uint16x8_t b5 = vshrq_n_u16(v, 11);
++    uint8x8x4_t rgba;
++    rgba.val[0] = vshrn_n_u16(vmulq_u16(r5, mul5), 7);
++    rgba.val[1] = vshrn_n_u16(vmlaq_u16(add6, g6, mul6), 6);
++    rgba.val[2] = vshrn_n_u16(vmulq_u16(b5, mul5), 7);
++    rgba.val[3] = vdup_n_u8(0xFFu);
++    vst4_u8(reinterpret_cast<std::uint8_t *>(dst), rgba);
++}
++
++inline void expand_5551_x8(const std::uint8_t *src, std::uint32_t *dst) {
++    const uint16x8_t v = vreinterpretq_u16_u8(vld1q_u8(src));
++    const uint16x8_t mask5 = vdupq_n_u16(0x1Fu);
++    const uint16x8_t mul5 = vdupq_n_u16(1053u);
++    const uint16x8_t r5 = vandq_u16(v, mask5);
++    const uint16x8_t g5 = vandq_u16(vshrq_n_u16(v, 5), mask5);
++    const uint16x8_t b5 = vandq_u16(vshrq_n_u16(v, 10), mask5);
++    uint8x8x4_t rgba;
++    rgba.val[0] = vshrn_n_u16(vmulq_u16(r5, mul5), 7);
++    rgba.val[1] = vshrn_n_u16(vmulq_u16(g5, mul5), 7);
++    rgba.val[2] = vshrn_n_u16(vmulq_u16(b5, mul5), 7);
++    rgba.val[3] = vmovn_u16(vreinterpretq_u16_s16(vshrq_n_s16(vreinterpretq_s16_u16(v), 15)));
++    vst4_u8(reinterpret_cast<std::uint8_t *>(dst), rgba);
++}
++
++inline void expand_4444_x8(const std::uint8_t *src, std::uint32_t *dst) {
++    const uint8x8x2_t raw = vld2_u8(src);
++    const uint8x8_t mask4 = vdup_n_u8(0x0Fu);
++    const uint8x8_t r4 = vand_u8(raw.val[0], mask4);
++    const uint8x8_t g4 = vshr_n_u8(raw.val[0], 4);
++    const uint8x8_t b4 = vand_u8(raw.val[1], mask4);
++    const uint8x8_t a4 = vshr_n_u8(raw.val[1], 4);
++    uint8x8x4_t rgba;
++    rgba.val[0] = vorr_u8(vshl_n_u8(r4, 4), r4);
++    rgba.val[1] = vorr_u8(vshl_n_u8(g4, 4), g4);
++    rgba.val[2] = vorr_u8(vshl_n_u8(b4, 4), b4);
++    rgba.val[3] = vorr_u8(vshl_n_u8(a4, 4), a4);
++    vst4_u8(reinterpret_cast<std::uint8_t *>(dst), rgba);
++}
++#endif
++
++// Lock-free cached environment variable check, safe across concurrent decode threads.
++bool env_flag_cached(std::atomic<int> &slot, const char *name) {
++    int val = slot.load(std::memory_order_relaxed);
++    if (val < 0) {
++        val = portablekit::env(name) != nullptr ? 1 : 0;
++        slot.store(val, std::memory_order_relaxed);
++    }
++    return val != 0;
++}
++
+ // Bits per texel for the format, or 0 for the block-compressed ones.
+ std::uint32_t bits_per_texel(TextureFormat format) {
+     switch (format) {
+@@ -63,8 +132,8 @@ std::uint32_t bits_per_texel(TextureFormat format) {
+ // <prefix>_NO_BUFFER_REUSE: allocate the decoder's working buffers for every
+ // texture, as before, instead of keeping them from one texture to the next.
+ bool reuse_buffers() {
+-    static const bool no_reuse = portablekit::env("NO_BUFFER_REUSE") != nullptr;
+-    return !no_reuse && !perf::alternate_off(perf::NewPath::Reuse);
++    static std::atomic<int> no_reuse{-1};
++    return !env_flag_cached(no_reuse, "NO_BUFFER_REUSE") && !perf::alternate_off(perf::NewPath::Reuse);
+ }
+ 
+ // Swizzled textures are stored as 16-byte wide, 8-row blocks, and a texture that does not fill its last block (or is narrower than
+@@ -77,6 +146,70 @@ std::size_t swizzled_stored_bytes(std::uint32_t row_bytes, std::uint32_t rows) {
+     return static_cast<std::size_t>(swizzled_stored_row_bytes(row_bytes)) * swizzled_stored_rows(rows);
+ }
+ 
++std::uint32_t read_clut(const GuestMemory &memory, const TextureState &texture, std::uint32_t index);
++
++// The same as unswizzle(), from a run of host memory that holds every stored block (swizzled_stored_bytes()) into `destination`
++// (row_bytes * rows bytes): one pass, no copy of the source first.
++void unswizzle_blocks(const std::uint8_t *source, std::uint8_t *destination, std::uint32_t row_bytes, std::uint32_t rows) {
++    if (row_bytes == 0u || rows == 0u) return;
++    const std::uint32_t block_columns = (row_bytes + 15u) / 16u;
++    const std::uint32_t full_cols = row_bytes / 16u;
++    const std::uint32_t tail_bytes = row_bytes & 15u;
++    const std::uint32_t full_rows = rows / 8u;
++    const std::uint32_t tail_rows = rows & 7u;
++    const std::size_t src_row_stride = static_cast<std::size_t>(block_columns) * 128u;
++    const std::size_t dst_row_stride = static_cast<std::size_t>(row_bytes) * 8u;
++
++    for (std::uint32_t block_row = 0; block_row < full_rows; ++block_row) {
++        const std::uint8_t *src_base = source + static_cast<std::size_t>(block_row) * src_row_stride;
++        std::uint8_t *dst_base = destination + static_cast<std::size_t>(block_row) * dst_row_stride;
++        for (std::uint32_t block_column = 0; block_column < full_cols; ++block_column) {
++            const std::uint8_t *blk = src_base + static_cast<std::size_t>(block_column) * 128u;
++            std::uint8_t *dst = dst_base + static_cast<std::size_t>(block_column) * 16u;
++#if defined(PK_TEX_NEON)
++            vst1q_u8(dst + 0u * row_bytes, vld1q_u8(blk + 0u));
++            vst1q_u8(dst + 1u * row_bytes, vld1q_u8(blk + 16u));
++            vst1q_u8(dst + 2u * row_bytes, vld1q_u8(blk + 32u));
++            vst1q_u8(dst + 3u * row_bytes, vld1q_u8(blk + 48u));
++            vst1q_u8(dst + 4u * row_bytes, vld1q_u8(blk + 64u));
++            vst1q_u8(dst + 5u * row_bytes, vld1q_u8(blk + 80u));
++            vst1q_u8(dst + 6u * row_bytes, vld1q_u8(blk + 96u));
++            vst1q_u8(dst + 7u * row_bytes, vld1q_u8(blk + 112u));
++#else
++            for (std::uint32_t row = 0; row < 8u; ++row)
++                std::memcpy(dst + static_cast<std::size_t>(row) * row_bytes, blk + row * 16u, 16u);
++#endif
++        }
++        if (tail_bytes != 0u) {
++            const std::uint8_t *blk = src_base + static_cast<std::size_t>(full_cols) * 128u;
++            std::uint8_t *dst = dst_base + static_cast<std::size_t>(full_cols) * 16u;
++            for (std::uint32_t row = 0; row < 8u; ++row)
++                std::memcpy(dst + static_cast<std::size_t>(row) * row_bytes, blk + row * 16u, tail_bytes);
++        }
++    }
++    if (tail_rows != 0u) {
++        const std::uint8_t *src_base = source + static_cast<std::size_t>(full_rows) * src_row_stride;
++        std::uint8_t *dst_base = destination + static_cast<std::size_t>(full_rows) * dst_row_stride;
++        for (std::uint32_t block_column = 0; block_column < full_cols; ++block_column) {
++            const std::uint8_t *blk = src_base + static_cast<std::size_t>(block_column) * 128u;
++            std::uint8_t *dst = dst_base + static_cast<std::size_t>(block_column) * 16u;
++            for (std::uint32_t row = 0; row < tail_rows; ++row) {
++#if defined(PK_TEX_NEON)
++                vst1q_u8(dst + static_cast<std::size_t>(row) * row_bytes, vld1q_u8(blk + row * 16u));
++#else
++                std::memcpy(dst + static_cast<std::size_t>(row) * row_bytes, blk + row * 16u, 16u);
++#endif
++            }
++        }
++        if (tail_bytes != 0u) {
++            const std::uint8_t *blk = src_base + static_cast<std::size_t>(full_cols) * 128u;
++            std::uint8_t *dst = dst_base + static_cast<std::size_t>(full_cols) * 16u;
++            for (std::uint32_t row = 0; row < tail_rows; ++row)
++                std::memcpy(dst + static_cast<std::size_t>(row) * row_bytes, blk + row * 16u, tail_bytes);
++        }
++    }
++}
++
+ // `data` holds the stored blocks (at least swizzled_stored_bytes(), or just row_bytes * rows when the guest memory ends first: the
+ // missing bytes read as zero); it leaves holding row_bytes * rows bytes, row after row.
+ void unswizzle(std::vector<std::uint8_t> &data, std::uint32_t row_bytes, std::uint32_t rows) {
+@@ -85,6 +218,11 @@ void unswizzle(std::vector<std::uint8_t> &data, std::uint32_t row_bytes, std::ui
+     std::vector<std::uint8_t> fresh;
+     std::vector<std::uint8_t> &source = reuse_buffers() ? kept : fresh;
+     source.assign(data.begin(), data.end());
++    if (source.size() >= swizzled_stored_bytes(row_bytes, rows)) {
++        data.resize(static_cast<std::size_t>(row_bytes) * rows);
++        unswizzle_blocks(source.data(), data.data(), row_bytes, rows);
++        return;
++    }
+     const std::uint32_t block_columns = (row_bytes + 15u) / 16u;
+     const std::uint32_t block_rows = (rows + 7u) / 8u;
+     data.assign(static_cast<std::size_t>(row_bytes) * rows, 0u);
+@@ -105,25 +243,52 @@ void unswizzle(std::vector<std::uint8_t> &data, std::uint32_t row_bytes, std::ui
+     }
+ }
+ 
+-std::uint32_t read_clut(const GuestMemory &memory, const TextureState &texture, std::uint32_t index);
+-
+-// The same as unswizzle(), from a run of host memory that holds every stored block (swizzled_stored_bytes()) into `destination`
+-// (row_bytes * rows bytes): one pass, no copy of the source first.
+-void unswizzle_blocks(const std::uint8_t *source, std::uint8_t *destination, std::uint32_t row_bytes, std::uint32_t rows) {
++// A swizzled 16-bit direct colour texture (5650/5551/4444) decoded straight from guest memory blocks into RGBA8888,
++// avoiding the temporary unswizzle buffer copy and second pass.
++bool decode_16bit_swizzled_fused(const GuestMemory &memory, const TextureState &texture, std::uint32_t width,
++                                 std::uint32_t height, std::uint32_t row_bytes, std::size_t stored,
++                                 std::vector<std::uint32_t> &out) {
++    if (!texture.swizzled) return false;
++    if (texture.format != TextureFormat::Rgba5650 && texture.format != TextureFormat::Rgba5551 &&
++        texture.format != TextureFormat::Rgba4444)
++        return false;
++    if (row_bytes / 2u < width) return false;
++    if (!memory.contains(texture.address, stored)) return false;
++    const std::uint8_t *source = memory.raw_pointer(texture.address, stored);
++    if (source == nullptr) return false;
+     const std::uint32_t block_columns = (row_bytes + 15u) / 16u;
+-    const std::uint32_t block_rows = (rows + 7u) / 8u;
++    const std::uint32_t block_rows = (height + 7u) / 8u;
++    std::uint32_t *destination = out.data();
+     for (std::uint32_t block_row = 0; block_row < block_rows; ++block_row) {
++        const std::uint32_t row_limit = std::min<std::uint32_t>(8u, height - block_row * 8u);
+         for (std::uint32_t block_column = 0; block_column < block_columns; ++block_column) {
+-            const std::uint32_t column_bytes = std::min<std::uint32_t>(16u, row_bytes - block_column * 16u);
+-            const std::uint8_t *block = source + (static_cast<std::size_t>(block_row) * block_columns + block_column) * 128u;
+-            for (std::uint32_t row = 0; row < 8u; ++row) {
++            const std::uint32_t first = block_column * 8u;
++            if (first >= width) continue;
++            const std::uint8_t *block =
++                source + (static_cast<std::size_t>(block_row) * block_columns + block_column) * 128u;
++            const std::uint32_t count = std::min<std::uint32_t>(8u, width - first);
++            for (std::uint32_t row = 0; row < row_limit; ++row) {
+                 const std::uint32_t y = block_row * 8u + row;
+-                if (y >= rows) break;
+-                std::memcpy(destination + static_cast<std::size_t>(y) * row_bytes + static_cast<std::size_t>(block_column) * 16u,
+-                            block + row * 16u, column_bytes);
++                const std::uint8_t *bytes = block + row * 16u;
++                std::uint32_t *line = destination + static_cast<std::size_t>(y) * width + first;
++#if defined(PK_TEX_NEON)
++                if (count == 8u) {
++                    if (texture.format == TextureFormat::Rgba5650) expand_5650_x8(bytes, line);
++                    else if (texture.format == TextureFormat::Rgba5551) expand_5551_x8(bytes, line);
++                    else expand_4444_x8(bytes, line);
++                    continue;
++                }
++#endif
++                for (std::uint32_t x = 0; x < count; ++x) {
++                    const auto v = static_cast<std::uint16_t>(bytes[x * 2u] | (bytes[x * 2u + 1u] << 8));
++                    line[x] = texture.format == TextureFormat::Rgba5650 ? expand_5650(v)
++                            : texture.format == TextureFormat::Rgba5551 ? expand_5551(v)
++                                                                        : expand_4444(v);
++                }
+             }
+         }
+     }
++    return true;
+ }
+ 
+ // A palette texture (CLUT4 or CLUT8) read straight from host memory into RGBA: the palette is expanded once, then each texel is
+@@ -182,13 +347,31 @@ bool decode_indexed_fused(const GuestMemory &memory, const TextureState &texture
+             std::uint32_t *line = destination + static_cast<std::size_t>(y) * width;
+             if (four_bit) {
+                 std::uint32_t x = 0;
++                for (; x + 7u < width; x += 8u) {
++                    const std::uint8_t *p = row + (x >> 1u);
++                    const std::uint64_t p0 = pair_lut[p[0]];
++                    const std::uint64_t p1 = pair_lut[p[1]];
++                    const std::uint64_t p2 = pair_lut[p[2]];
++                    const std::uint64_t p3 = pair_lut[p[3]];
++                    std::memcpy(line + x, &p0, 8u);
++                    std::memcpy(line + x + 2u, &p1, 8u);
++                    std::memcpy(line + x + 4u, &p2, 8u);
++                    std::memcpy(line + x + 6u, &p3, 8u);
++                }
+                 for (; x + 1u < width; x += 2u) {
+                     const std::uint64_t pair = pair_lut[row[x >> 1u]];
+                     std::memcpy(line + x, &pair, sizeof(pair));
+                 }
+                 if (x < width) line[x] = palette[row[x >> 1u] & 0xFu];
+             } else {
+-                for (std::uint32_t x = 0; x < width; ++x) line[x] = palette[row[x]];
++                std::uint32_t x = 0;
++                for (; x + 3u < width; x += 4u) {
++                    line[x] = palette[row[x]];
++                    line[x + 1u] = palette[row[x + 1u]];
++                    line[x + 2u] = palette[row[x + 2u]];
++                    line[x + 3u] = palette[row[x + 3u]];
++                }
++                for (; x < width; ++x) line[x] = palette[row[x]];
+             }
+         }
+         return true;
+@@ -196,25 +379,43 @@ bool decode_indexed_fused(const GuestMemory &memory, const TextureState &texture
+     const std::uint32_t block_columns = (row_bytes + 15u) / 16u;
+     const std::uint32_t block_rows = (height + 7u) / 8u;
+     for (std::uint32_t block_row = 0; block_row < block_rows; ++block_row) {
++        const std::uint32_t row_limit = std::min<std::uint32_t>(8u, height - block_row * 8u);
+         for (std::uint32_t block_column = 0; block_column < block_columns; ++block_column) {
+             const std::uint8_t *block = source + (static_cast<std::size_t>(block_row) * block_columns + block_column) * 128u;
+             const std::uint32_t first = block_column * (four_bit ? 32u : 16u);   // the block's first texel in its row
+             if (first >= width) continue;
+             const std::uint32_t count = std::min<std::uint32_t>(four_bit ? 32u : 16u, width - first);
+-            for (std::uint32_t row = 0; row < 8u; ++row) {
++            for (std::uint32_t row = 0; row < row_limit; ++row) {
+                 const std::uint32_t y = block_row * 8u + row;
+-                if (y >= height) break;
+                 const std::uint8_t *bytes = block + row * 16u;
+                 std::uint32_t *line = destination + static_cast<std::size_t>(y) * width + first;
+                 if (four_bit) {
+                     std::uint32_t x = 0;
++                    for (; x + 7u < count; x += 8u) {
++                        const std::uint8_t *p = bytes + (x >> 1u);
++                        const std::uint64_t p0 = pair_lut[p[0]];
++                        const std::uint64_t p1 = pair_lut[p[1]];
++                        const std::uint64_t p2 = pair_lut[p[2]];
++                        const std::uint64_t p3 = pair_lut[p[3]];
++                        std::memcpy(line + x, &p0, 8u);
++                        std::memcpy(line + x + 2u, &p1, 8u);
++                        std::memcpy(line + x + 4u, &p2, 8u);
++                        std::memcpy(line + x + 6u, &p3, 8u);
++                    }
+                     for (; x + 1u < count; x += 2u) {
+                         const std::uint64_t pair = pair_lut[bytes[x >> 1u]];
+                         std::memcpy(line + x, &pair, sizeof(pair));
+                     }
+                     if (x < count) line[x] = palette[bytes[x >> 1u] & 0xFu];
+                 } else {
+-                    for (std::uint32_t x = 0; x < count; ++x) line[x] = palette[bytes[x]];
++                    std::uint32_t x = 0;
++                    for (; x + 3u < count; x += 4u) {
++                        line[x] = palette[bytes[x]];
++                        line[x + 1u] = palette[bytes[x + 1u]];
++                        line[x + 2u] = palette[bytes[x + 2u]];
++                        line[x + 3u] = palette[bytes[x + 3u]];
++                    }
++                    for (; x < count; ++x) line[x] = palette[bytes[x]];
+                 }
+             }
+         }
+@@ -430,19 +631,31 @@ void decode_texels(ReadClut read_entry, const TextureState &texture, std::uint32
+         switch (texture.format) {
+         case TextureFormat::Rgba5650: {
+             const std::uint32_t count = texels_in_row(row_offset, 4u);
+-            for (std::uint32_t x = 0; x < count; ++x)
++            std::uint32_t x = 0;
++#if defined(PK_TEX_NEON)
++            for (; x + 8u <= count; x += 8u) expand_5650_x8(row + x * 2u, line + x);
++#endif
++            for (; x < count; ++x)
+                 line[x] = expand_5650(static_cast<std::uint16_t>(row[x * 2u] | (row[x * 2u + 1u] << 8)));
+             break;
+         }
+         case TextureFormat::Rgba5551: {
+             const std::uint32_t count = texels_in_row(row_offset, 4u);
+-            for (std::uint32_t x = 0; x < count; ++x)
++            std::uint32_t x = 0;
++#if defined(PK_TEX_NEON)
++            for (; x + 8u <= count; x += 8u) expand_5551_x8(row + x * 2u, line + x);
++#endif
++            for (; x < count; ++x)
+                 line[x] = expand_5551(static_cast<std::uint16_t>(row[x * 2u] | (row[x * 2u + 1u] << 8)));
+             break;
+         }
+         case TextureFormat::Rgba4444: {
+             const std::uint32_t count = texels_in_row(row_offset, 4u);
+-            for (std::uint32_t x = 0; x < count; ++x)
++            std::uint32_t x = 0;
++#if defined(PK_TEX_NEON)
++            for (; x + 8u <= count; x += 8u) expand_4444_x8(row + x * 2u, line + x);
++#endif
++            for (; x < count; ++x)
+                 line[x] = expand_4444(static_cast<std::uint16_t>(row[x * 2u] | (row[x * 2u + 1u] << 8)));
+             break;
+         }
+@@ -453,15 +666,25 @@ void decode_texels(ReadClut read_entry, const TextureState &texture, std::uint32
+         }
+         case TextureFormat::Clut4: {
+             const std::uint32_t count = texels_in_row(row_offset, 1u);
+-            for (std::uint32_t x = 0; x < count; ++x) {
+-                const std::uint8_t byte = row[x / 2u];
+-                line[x] = clut((x & 1u) != 0u ? (byte >> 4u) : (byte & 0xFu));
++            std::uint32_t x = 0;
++            for (; x + 1u < count; x += 2u) {
++                const std::uint8_t byte = row[x >> 1u];
++                line[x] = clut(byte & 0xFu);
++                line[x + 1u] = clut(byte >> 4u);
+             }
++            if (x < count) line[x] = clut(row[x >> 1u] & 0xFu);
+             break;
+         }
+         case TextureFormat::Clut8: {
+             const std::uint32_t count = texels_in_row(row_offset, 2u);
+-            for (std::uint32_t x = 0; x < count; ++x) line[x] = clut(row[x]);
++            std::uint32_t x = 0;
++            for (; x + 3u < count; x += 4u) {
++                line[x] = clut(row[x]);
++                line[x + 1u] = clut(row[x + 1u]);
++                line[x + 2u] = clut(row[x + 2u]);
++                line[x + 3u] = clut(row[x + 3u]);
++            }
++            for (; x < count; ++x) line[x] = clut(row[x]);
+             break;
+         }
+         case TextureFormat::Clut16: {
+@@ -546,15 +769,20 @@ bool decode_texture(const GuestMemory &memory, const TextureState &texture, std:
+     thread_local std::vector<std::uint8_t> kept;
+     std::vector<std::uint8_t> fresh;
+     std::vector<std::uint8_t> &data = reuse_buffers() ? kept : fresh;
+-    static const bool slow = portablekit::env("NO_FAST_TEXTURE_DECODE") != nullptr;
++    static std::atomic<int> slow_flag{-1};
++    const bool slow = env_flag_cached(slow_flag, "NO_FAST_TEXTURE_DECODE");
+     // <prefix>_NO_FUSED_DECODE=1: the general path below for every texture (the fused one is for palette textures and
+     // swizzled 16-bit ones: no copy of the whole texture before the palette lookups).
+-    static const bool no_fused = portablekit::env("NO_FUSED_DECODE") != nullptr;
++    static std::atomic<int> no_fused_flag{-1};
++    const bool no_fused = env_flag_cached(no_fused_flag, "NO_FUSED_DECODE");
+     bool done = false;
+-    if (!slow && !no_fused) done = decode_indexed_fused(memory, texture, width, height, row_bytes, total, stored, out);
++    if (!slow && !no_fused) {
++        done = decode_indexed_fused(memory, texture, width, height, row_bytes, total, stored, out) ||
++               decode_16bit_swizzled_fused(memory, texture, width, height, row_bytes, stored, out);
++    }
+     if (!done) {
+         std::fill(out.begin(), out.end(), 0xFF000000u);
+-        data.assign(load, 0u);
++        data.resize(load);
+         if (slow) return decode_texels_slow(memory, texture, width, height, row_bytes, data, out);
+         // The texels as one run of host memory where they are one, else byte by byte.
+         const std::uint8_t *source = memory.raw_pointer(texture.address, load);
+@@ -576,18 +804,19 @@ bool decode_texture(const GuestMemory &memory, const TextureState &texture, std:
+                       row_bytes, data, out);
+     }
+     // <prefix>_CHECK_TEXTURE_DECODE: every texture decoded both ways, compared.
+-    static const bool check = portablekit::env("CHECK_TEXTURE_DECODE") != nullptr;
+-    if (check) {
+-        static std::uint64_t checked = 0u;
+-        static std::uint64_t differed = 0u;
++    static std::atomic<int> check_flag{-1};
++    if (env_flag_cached(check_flag, "CHECK_TEXTURE_DECODE")) {
++        static std::atomic<std::uint64_t> checked{0u};
++        static std::atomic<std::uint64_t> differed{0u};
+         std::vector<std::uint8_t> again(load, 0u);
+         std::vector<std::uint32_t> expected(out.size(), 0xFF000000u);
+         decode_texels_slow(memory, texture, width, height, row_bytes, again, expected);
+-        ++checked;
+-        if (expected != out) ++differed;
+-        if (checked % 25u == 0u || expected != out)
+-            std::cout << "[texture-check] " << checked << " textures compared, " << differed << " differed"
+-                      << std::endl;
++        const std::uint64_t c = checked.fetch_add(1u, std::memory_order_relaxed) + 1u;
++        const bool same = (expected == out);
++        const std::uint64_t d = same ? differed.load(std::memory_order_relaxed)
++                                     : (differed.fetch_add(1u, std::memory_order_relaxed) + 1u);
++        if (c % 25u == 0u || !same)
++            std::cout << "[texture-check] " << c << " textures compared, " << d << " differed" << std::endl;
+     }
+     return true;
+ }
+@@ -670,7 +899,8 @@ std::uint64_t texture_key(const GuestMemory &memory, const TextureState &texture
+     // Resolve the texture once; this runs for every textured draw.
+     if (const std::uint8_t *data = memory.raw_pointer(texture.address, static_cast<std::size_t>(size) + 3u)) {
+         // <prefix>_SAMPLED_TEXTURE_KEYS=1 samples small textures too, as before.
+-        static const bool sampled = portablekit::env("SAMPLED_TEXTURE_KEYS") != nullptr;
++        static std::atomic<int> sampled_flag{-1};
++        const bool sampled = env_flag_cached(sampled_flag, "SAMPLED_TEXTURE_KEYS");
+         if (size <= kFullKeyBytes && !sampled) {
+             // Small textures are read whole: the game's text atlas gains one
+             // glyph at a time, and a sample misses most of them. Four
+-- 
+2.54.0
+

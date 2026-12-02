@@ -328,6 +328,13 @@ func runBuild(o cliOptions, self string, stdout, stderr io.Writer) (int, string)
 			vpk, err = filepath.Abs(o.ISO)
 		} else {
 			vpk, err = b.Run(ctx)
+			if err == nil && o.ISO != "" && vpk != "" {
+				if updated, lerr := applyDiscLiveAreaToVPK(vpk, o.ISO); lerr != nil {
+					err = userErrorf("Composing LiveArea bubble art failed: %v.", lerr)
+				} else if updated {
+					rep.Note("      LiveArea bubble art composed from %s", filepath.Base(o.ISO))
+				}
+			}
 		}
 		if err == nil && (o.VitaAddr != "" || o.USBDir != "") {
 			rep.Step("Sending to your PS Vita")

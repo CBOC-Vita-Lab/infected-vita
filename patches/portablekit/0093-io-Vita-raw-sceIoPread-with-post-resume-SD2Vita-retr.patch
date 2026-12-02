@@ -1,0 +1,294 @@
+From 74ea35287fef9e297dfb18837f14b59e74025ff7 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 01:32:06 -0500
+Subject: [PATCH 93/93] io: Vita raw sceIoPread with post-resume SD2Vita retry
+ backoff
+
+---
+ host/kernel/iso_image.cpp | 168 ++++++++++++++++++++++++++++++++++++++
+ host/kernel/iso_image.hpp |  23 +++++-
+ 2 files changed, 189 insertions(+), 2 deletions(-)
+
+diff --git a/host/kernel/iso_image.cpp b/host/kernel/iso_image.cpp
+index 035caf4..d20b0ea 100644
+--- a/host/kernel/iso_image.cpp
++++ b/host/kernel/iso_image.cpp
+@@ -8,6 +8,12 @@
+ #include <cctype>
+ #include <iostream>
+ 
++#if defined(__vita__)
++#include <psp2/io/fcntl.h>
++#include <psp2/kernel/processmgr.h>
++#include <psp2/kernel/threadmgr.h>
++#endif
++
+ namespace portablekit {
+ namespace {
+ 
+@@ -21,6 +27,111 @@ std::uint32_t read_le32(const std::vector<std::uint8_t> &data, std::size_t offse
+ namespace {
+ std::atomic<const IsoReadCache *> g_cache{nullptr};
+ 
++#if defined(__vita__)
++constexpr std::uint64_t kPostResumeWindowUs = 25000000ull;  // 25 s window after resume
++constexpr std::uint64_t kRetryBudgetUs = 20000000ull;       // up to ~20 s SD2Vita backoff ladder
++std::atomic<std::uint64_t> g_last_resume_us{0};
++
++std::uint64_t vita_now_us() noexcept {
++    return static_cast<std::uint64_t>(sceKernelGetProcessTimeWide());
++}
++
++bool in_post_resume_window() noexcept {
++    const std::uint64_t last = g_last_resume_us.load(std::memory_order_acquire);
++    return last != 0u && (vita_now_us() - last) < kPostResumeWindowUs;
++}
++
++int vita_open_with_backoff(const char *path, bool allow_backoff, std::uint64_t budget_start_us = 0) noexcept {
++    int fd = sceIoOpen(path, SCE_O_RDONLY, 0);
++    if (fd >= 0 || !allow_backoff) return fd;
++    const std::uint64_t start = budget_start_us ? budget_start_us : vita_now_us();
++    std::uint32_t delay_ms = 50u;
++    int tries = 0;
++    while (fd < 0 && (vita_now_us() - start) < kRetryBudgetUs) {
++        ++tries;
++        sceKernelDelayThread(delay_ms * 1000u);
++        fd = sceIoOpen(path, SCE_O_RDONLY, 0);
++        if (delay_ms < 1000u) delay_ms = std::min<std::uint32_t>(delay_ms * 2u, 1000u);
++    }
++    if (fd >= 0 && tries > 0) {
++        std::cerr << "[iso] SD2Vita sceIoOpen recovered after " << tries << " backoff tries\n";
++    }
++    return fd;
++}
++
++bool vita_pread_all(int &fd, const char *path, std::uint64_t offset, std::uint8_t *dst, std::size_t count,
++                    std::size_t &out_read, bool allow_backoff) noexcept {
++    out_read = 0;
++    if (count == 0u) return true;
++    const std::uint64_t start = vita_now_us();
++    std::uint32_t delay_ms = 50u;
++    for (;;) {
++        if (fd < 0) {
++            if (!allow_backoff) return false;
++            fd = vita_open_with_backoff(path, true, start);
++            if (fd < 0) return false;
++        }
++        while (out_read < count) {
++            const int r = sceIoPread(fd, dst + out_read, static_cast<SceSize>(count - out_read),
++                                     static_cast<SceOff>(offset + out_read));
++            if (r > 0) {
++                out_read += static_cast<std::size_t>(r);
++                continue;
++            }
++            if (r == 0 && !allow_backoff) {
++                return true;  // genuine EOF when not recovering from resume
++            }
++            // Transient I/O error (< 0) or post-resume unexpected 0-byte read on SD2Vita.
++            if (!allow_backoff || (vita_now_us() - start) >= kRetryBudgetUs) {
++                return false;
++            }
++            sceIoClose(fd);
++            fd = -1;
++            sceKernelDelayThread(delay_ms * 1000u);
++            if (delay_ms < 1000u) delay_ms = std::min<std::uint32_t>(delay_ms * 2u, 1000u);
++            fd = vita_open_with_backoff(path, true, start);
++            if (fd < 0) return false;
++        }
++        return true;
++    }
++}
++
++// The cache's own handle on the image file: raw sceIoPread bypasses newlib's 1 KiB BUFSIZ and stays seekless/thread-safe.
++class FileSource final : public BlockSource {
++public:
++    explicit FileSource(std::filesystem::path path)
++        : path_str_(path.string()), fd_(sceIoOpen(path_str_.c_str(), SCE_O_RDONLY, 0)) {}
++    ~FileSource() override {
++        if (fd_ >= 0) {
++            sceIoClose(fd_);
++            fd_ = -1;
++        }
++    }
++    Result read(std::uint64_t offset, std::uint8_t *destination, std::size_t length) override {
++        Result result;
++        const bool post_resume = in_post_resume_window();
++        if (fd_ < 0 && !post_resume) {
++            result.error = true;
++            return result;
++        }
++        const bool ok = vita_pread_all(fd_, path_str_.c_str(), offset, destination, length, result.count, post_resume);
++        result.error = !ok;
++        return result;
++    }
++    bool reopen() override {
++        if (fd_ >= 0) {
++            sceIoClose(fd_);
++            fd_ = -1;
++        }
++        fd_ = vita_open_with_backoff(path_str_.c_str(), in_post_resume_window());
++        return fd_ >= 0;
++    }
++
++private:
++    std::string path_str_;
++    int fd_{-1};
++};
++#else
+ // The cache's own handle on the image file.
+ class FileSource final : public BlockSource {
+ public:
+@@ -50,6 +161,7 @@ private:
+     std::filesystem::path path_;
+     std::ifstream file_;
+ };
++#endif
+ } // namespace
+ 
+ bool iso_cache_stats(IsoCacheStats &out) {
+@@ -72,14 +184,33 @@ void IsoImage::prefetch(std::uint64_t offset, std::uint64_t length) {
+     if (cache_ != nullptr) cache_->hint(offset, length);
+ }
+ 
++#if defined(__vita__)
++void IsoImage::note_vita_resume() noexcept {
++    g_last_resume_us.store(vita_now_us(), std::memory_order_release);
++}
++
++void IsoImage::close_vita_fd() noexcept {
++    if (vita_fd_ >= 0) {
++        sceIoClose(vita_fd_);
++        vita_fd_ = -1;
++    }
++}
++#endif
++
+ bool IsoImage::reopen() {
+     bool ok;
+     if (cache_ != nullptr) ok = cache_->reopen();
+     else ok = true;
++#if defined(__vita__)
++    close_vita_fd();
++    vita_fd_ = vita_open_with_backoff(path_.string().c_str(), in_post_resume_window());
++    return ok && vita_fd_ >= 0;
++#else
+     file_.close();
+     file_.clear();
+     file_.open(path_, std::ios::binary);
+     return ok && file_.is_open();
++#endif
+ }
+ 
+ bool IsoImage::cache_stats(IsoCacheStats &out) const {
+@@ -88,6 +219,33 @@ bool IsoImage::cache_stats(IsoCacheStats &out) const {
+     return true;
+ }
+ 
++#if defined(__vita__)
++IsoImage::IsoImage(const std::filesystem::path &path) : path_(path), vita_fd_(sceIoOpen(path.string().c_str(), SCE_O_RDONLY, 0)) {
++    if (vita_fd_ < 0) throw psprecomp::Error("Cannot open disc image: " + path.string());
++    const SceOff end = sceIoLseek(vita_fd_, 0, SCE_SEEK_END);
++    if (end < 0) {
++        close_vita_fd();
++        throw psprecomp::Error("Cannot size disc image: " + path.string());
++    }
++    size_bytes_ = static_cast<std::uint64_t>(end);
++    std::vector<std::uint8_t> primary(kSectorSize);
++    if (read(16u * kSectorSize, primary) != primary.size() || primary[1] != 'C' || primary[2] != 'D' ||
++        primary[3] != '0' || primary[4] != '0' || primary[5] != '1') {
++        close_vita_fd();
++        throw psprecomp::Error("Not an ISO9660 image: " + path.string());
++    }
++    const std::uint32_t root_lba = read_le32(primary, 156u + 2u);
++    const std::uint32_t root_size = read_le32(primary, 156u + 10u);
++    entries_[""] = Entry{root_lba, root_size, true};
++    scan_directory(root_lba, root_size, "", 0);
++}
++
++IsoImage::~IsoImage() {
++    const IsoReadCache *mine = cache_.get();
++    g_cache.compare_exchange_strong(mine, nullptr);
++    close_vita_fd();
++}
++#else
+ IsoImage::IsoImage(const std::filesystem::path &path) : path_(path), file_(path, std::ios::binary) {
+     if (!file_) throw psprecomp::Error("Cannot open disc image: " + path.string());
+     size_bytes_ = std::filesystem::file_size(path);
+@@ -105,6 +263,7 @@ IsoImage::~IsoImage() {
+     const IsoReadCache *mine = cache_.get();
+     g_cache.compare_exchange_strong(mine, nullptr);
+ }
++#endif
+ 
+ std::string IsoImage::normalize(std::string path) {
+     std::replace(path.begin(), path.end(), '\\', '/');
+@@ -150,10 +309,19 @@ std::optional<IsoImage::Entry> IsoImage::find(std::string path) const {
+ }
+ 
+ std::size_t IsoImage::read_once(std::uint64_t offset, std::uint8_t *output, std::size_t count) {
++#if defined(__vita__)
++    std::size_t got = 0;
++    const std::string p = path_.string();
++    if (!vita_pread_all(vita_fd_, p.c_str(), offset, output, count, got, in_post_resume_window())) {
++        return got;
++    }
++    return got;
++#else
+     file_.clear();
+     file_.seekg(static_cast<std::streamoff>(offset));
+     file_.read(reinterpret_cast<char *>(output), static_cast<std::streamsize>(count));
+     return static_cast<std::size_t>(file_.gcount());
++#endif
+ }
+ 
+ std::size_t IsoImage::read(std::uint64_t offset, std::span<std::uint8_t> output) {
+diff --git a/host/kernel/iso_image.hpp b/host/kernel/iso_image.hpp
+index 07a50e4..c7960ec 100644
+--- a/host/kernel/iso_image.hpp
++++ b/host/kernel/iso_image.hpp
+@@ -44,11 +44,22 @@ public:
+     // answers wrongly). notify_resumed() makes the next read reopen the image first (reopen() below: the cache's handle and the
+     // plain one). Without the cache, read() also reopens once and retries once when a read comes up short; with it, the cache
+     // retries a failed block once after reopening its source, so a read is never retried twice. reopen_total() counts both kinds.
+-    static void notify_resumed() noexcept { resume_pending_.store(true, std::memory_order_relaxed); }
++    static void notify_resumed() noexcept {
++        resume_pending_.store(true, std::memory_order_relaxed);
++#if defined(__vita__)
++        note_vita_resume();
++#endif
++    }
+     [[nodiscard]] static std::uint64_t reopen_total() noexcept { return reopen_total_.load(std::memory_order_relaxed); }
+     [[nodiscard]] static std::uint64_t reopen_failed_total() noexcept { return reopen_failed_.load(std::memory_order_relaxed); }
+     // Closes the handle as a stale one would be (for tests): the next read has to heal it.
+-    void close_handle_for_test() { file_.close(); }
++    void close_handle_for_test() {
++#if defined(__vita__)
++        close_vita_fd();
++#else
++        file_.close();
++#endif
++    }
+ 
+     // The read cache and its read-ahead worker (kernel/iso_read_cache.hpp): reads then come from aligned blocks kept in memory,
+     // from a handle of its own, and a sequential reader or a read-ahead hint of the game has the next blocks read by a helper
+@@ -66,9 +77,17 @@ private:
+     [[nodiscard]] static std::string normalize(std::string path);
+ 
+     std::size_t read_once(std::uint64_t offset, std::uint8_t *output, std::size_t count);
++#if defined(__vita__)
++    static void note_vita_resume() noexcept;
++    void close_vita_fd() noexcept;
++#endif
+ 
+     std::filesystem::path path_;
++#if defined(__vita__)
++    int vita_fd_{-1};
++#else
+     std::ifstream file_;
++#endif
+     std::unique_ptr<IsoReadCache> cache_;
+     static inline std::atomic<bool> resume_pending_{false};
+     static inline std::atomic<std::uint64_t> reopen_total_{0};
+-- 
+2.54.0
+

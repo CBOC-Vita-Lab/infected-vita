@@ -1,0 +1,414 @@
+From 5cf3798671bc0672803f015b310ab647f8e54cd8 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 01:32:06 -0500
+Subject: [PATCH 90/93] gpu: branch-free ge_state placement, TPIDRURO split
+ renderer, and larger kept buffers
+
+---
+ host/gpu/ge_state.cpp       |  59 +++++++++---------
+ host/gpu/split_renderer.cpp | 120 ++++++++++++++++++++++++++----------
+ host/gpu/split_renderer.hpp |  23 +++++++
+ 3 files changed, 138 insertions(+), 64 deletions(-)
+
+diff --git a/host/gpu/ge_state.cpp b/host/gpu/ge_state.cpp
+index fe52b63..4b330a1 100644
+--- a/host/gpu/ge_state.cpp
++++ b/host/gpu/ge_state.cpp
+@@ -766,39 +766,36 @@ VertexFormat vertex_format(std::uint32_t vertex_type) noexcept {
+ 
+ namespace {
+ struct CachedPlacement {
+-    std::uint32_t vertex_type{0xFFFFFFFFu};  // never a vertex type (24 bits)
+     std::uint32_t weight_offset{}, texcoord_offset{}, color_offset{}, normal_offset{}, position_offset{}, stride{};
+ };
+-inline const CachedPlacement &placement_for(std::uint32_t vertex_type) noexcept {
+-    static thread_local CachedPlacement placement;
+-    if (placement.vertex_type != vertex_type) {
+-        static constexpr std::uint32_t kComponentSize[4] = {0u, 1u, 2u, 4u};
+-        static constexpr std::uint32_t kColorSize[8] = {0u, 0u, 0u, 0u, 2u, 2u, 2u, 4u};
+-        const std::uint32_t texcoord_type = vertex_type & 3u;
+-        const std::uint32_t color_type = (vertex_type >> 2u) & 7u;
+-        const std::uint32_t normal_type = (vertex_type >> 5u) & 3u;
+-        const std::uint32_t position_type = (vertex_type >> 7u) & 3u;
+-        const std::uint32_t weight_type = (vertex_type >> 9u) & 3u;
+-        const std::uint32_t weight_count = ((vertex_type >> 14u) & 7u) + 1u;
+-        const std::uint32_t morph_count = ((vertex_type >> 18u) & 7u) + 1u;
+-        std::uint32_t offset = 0u;
+-        std::uint32_t biggest = 1u;
+-        const auto place = [&](std::uint32_t component, std::uint32_t components) {
+-            if (component == 0u) return std::uint32_t{0xFFFFFFFFu};
+-            offset = align_up(offset, component);
+-            biggest = std::max(biggest, component);
+-            const std::uint32_t at = offset;
+-            offset += component * components;
+-            return at;
+-        };
+-        placement.weight_offset = place(kComponentSize[weight_type], weight_count);
+-        placement.texcoord_offset = place(kComponentSize[texcoord_type], 2u);
+-        placement.color_offset = place(kColorSize[color_type], 1u);
+-        placement.normal_offset = place(kComponentSize[normal_type], 3u);
+-        placement.position_offset = place(kComponentSize[position_type], 3u);
+-        placement.stride = align_up(offset, biggest) * morph_count;
+-        placement.vertex_type = vertex_type;
+-    }
++inline CachedPlacement placement_for(std::uint32_t vertex_type) noexcept {
++    // Pure integer placement (~12 Thumb-2 instructions, power-of-two bitmask alignment, zero emulated TLS overhead).
++    static constexpr std::uint32_t kComponentSize[4] = {0u, 1u, 2u, 4u};
++    static constexpr std::uint32_t kColorSize[8] = {0u, 0u, 0u, 0u, 2u, 2u, 2u, 4u};
++    const std::uint32_t texcoord_type = vertex_type & 3u;
++    const std::uint32_t color_type = (vertex_type >> 2u) & 7u;
++    const std::uint32_t normal_type = (vertex_type >> 5u) & 3u;
++    const std::uint32_t position_type = (vertex_type >> 7u) & 3u;
++    const std::uint32_t weight_type = (vertex_type >> 9u) & 3u;
++    const std::uint32_t weight_count = ((vertex_type >> 14u) & 7u) + 1u;
++    const std::uint32_t morph_count = ((vertex_type >> 18u) & 7u) + 1u;
++    std::uint32_t offset = 0u;
++    std::uint32_t biggest = 1u;
++    const auto place = [&](std::uint32_t component, std::uint32_t components) noexcept {
++        if (component == 0u) return std::uint32_t{0xFFFFFFFFu};
++        offset = (offset + component - 1u) & ~(component - 1u);
++        if (component > biggest) biggest = component;
++        const std::uint32_t at = offset;
++        offset += component * components;
++        return at;
++    };
++    CachedPlacement placement{};
++    placement.weight_offset = place(kComponentSize[weight_type], weight_count);
++    placement.texcoord_offset = place(kComponentSize[texcoord_type], 2u);
++    placement.color_offset = place(kColorSize[color_type], 1u);
++    placement.normal_offset = place(kComponentSize[normal_type], 3u);
++    placement.position_offset = place(kComponentSize[position_type], 3u);
++    placement.stride = ((offset + biggest - 1u) & ~(biggest - 1u)) * morph_count;
+     return placement;
+ }
+ } // namespace
+diff --git a/host/gpu/split_renderer.cpp b/host/gpu/split_renderer.cpp
+index 79598c2..fc66663 100644
+--- a/host/gpu/split_renderer.cpp
++++ b/host/gpu/split_renderer.cpp
+@@ -19,9 +19,38 @@ namespace {
+ 
+ // Which side of the split the calling thread is: the walker is the one producer of the GL queue, the GL thread runs it.
+ // Anything else (the guest, a watchdog) never posts: the queue is single-producer.
++// On Vita, hot paths identify the thread via 1-cycle TPIDRURO checks (is_gl_thread()/is_walker_thread()); t_walker and t_gl
++// stay for the one-time startup sanity check in walker_main() and for non-Vita platforms.
+ thread_local bool t_walker = false;
+ thread_local bool t_gl = false;
+ 
++#if defined(__vita__)
++extern "C" {
++void infected_rend_arena_register_walker(void) __attribute__((weak));
++void infected_rend_arena_unregister_walker(void) __attribute__((weak));
++void infected_rend_arena_register_gl(void) __attribute__((weak));
++void infected_rend_arena_unregister_gl(void) __attribute__((weak));
++}
++
++struct VitaWalkerArenaGuard {
++    VitaWalkerArenaGuard() noexcept {
++        if (infected_rend_arena_register_walker != nullptr) infected_rend_arena_register_walker();
++    }
++    ~VitaWalkerArenaGuard() {
++        if (infected_rend_arena_unregister_walker != nullptr) infected_rend_arena_unregister_walker();
++    }
++};
++
++struct VitaGlArenaGuard {
++    VitaGlArenaGuard() noexcept {
++        if (infected_rend_arena_register_gl != nullptr) infected_rend_arena_register_gl();
++    }
++    ~VitaGlArenaGuard() {
++        if (infected_rend_arena_unregister_gl != nullptr) infected_rend_arena_unregister_gl();
++    }
++};
++#endif
++
+ // The one SplitRenderer of the process (split_of() without RTTI).
+ SplitRenderer *g_instance = nullptr;
+ 
+@@ -29,10 +58,10 @@ SplitRenderer *g_instance = nullptr;
+ // (<PREFIX>_GE_SPLIT_PRESENTS_AHEAD overrides it; the ring's size is <PREFIX>_GE_SPLIT_SLOTS).
+ constexpr std::uint32_t kPresentsAhead = 1u;
+ 
+-// The storage a draw slot keeps between draws (see submit_taking): enough for most draws of a frame (a few dozen
+-// vertices); a larger draw allocates its own. The ring then holds at most some 12 MiB however long the game runs.
+-constexpr std::size_t kKeptVertices = 256u;
+-constexpr std::size_t kKeptIndices = 1024u;
++// The storage a draw slot keeps between draws (see submit_taking): enough for most draws of a frame; a larger draw
++// allocates its own. A large one is given back to the heap instead.
++constexpr std::size_t kKeptVertices = 512u;
++constexpr std::size_t kKeptIndices = 2048u;
+ 
+ void warn_foreign_thread(const char *what) {
+     static bool said = false;
+@@ -157,12 +186,17 @@ SplitRenderer::~SplitRenderer() {
+     if (g_instance == this) g_instance = nullptr;
+ }
+ 
++#if !defined(__vita__)
++bool SplitRenderer::is_gl_thread() const noexcept { return t_gl; }
++bool SplitRenderer::is_walker_thread() const noexcept { return t_walker; }
++#endif
++
+ void SplitRenderer::post(GeWorker::Job job) {
+-    if (!forwarding() || t_gl) {
++    if (!forwarding() || is_gl_thread()) {
+         job();
+         return;
+     }
+-    if (!t_walker) {
++    if (!is_walker_thread()) {
+         warn_foreign_thread("post");
+         return;
+     }
+@@ -170,16 +204,16 @@ void SplitRenderer::post(GeWorker::Job job) {
+ }
+ 
+ void SplitRenderer::drain() {
+-    if (!forwarding() || t_gl) return;
++    if (!forwarding() || is_gl_thread()) return;
+     queue_.wait_completed(queue_.posted());
+ }
+ 
+ template <typename Fn> void SplitRenderer::call(Fn &&fn) {
+-    if (!forwarding() || t_gl) {
++    if (!forwarding() || is_gl_thread()) {
+         fn();
+         return;
+     }
+-    if (!t_walker) {
++    if (!is_walker_thread()) {
+         warn_foreign_thread("a renderer call with a result");
+         return;
+     }
+@@ -202,7 +236,14 @@ void forward_completion(void *context, std::uint64_t completed) {
+     args->self->forward_job_done(*args->walker, completed);
+ }
+ 
+-void walker_main(void *pointer) {
++void guest_main(void *pointer) {
++    auto *args = static_cast<ThreadArgs *>(pointer);
++    args->guest(args->arg);
++    args->walker->request_stop();
++}
++} // namespace
++
++void SplitRenderer::walker_main_entry(void *pointer) {
+     auto *args = static_cast<ThreadArgs *>(pointer);
+     // The GL thread set its own t_gl before starting this thread. Seeing it here means thread_local is one variable for
+     // every thread: a statically linked C++ runtime that thinks the program has one thread (on the Vita, libgcc's
+@@ -213,25 +254,32 @@ void walker_main(void *pointer) {
+                      "runs on the GL thread (link the C++ runtime as multi-threaded)"
+                   << std::endl;
+     t_walker = true;
++#if defined(__vita__)
++    VitaWalkerArenaGuard walker_arena_guard;
++    args->self->walker_tp_.store(read_tpidruro(), std::memory_order_release);
++#endif
+     args->walker->run_loop();
+     // Nothing more will be posted to the GL queue: it stops once it is empty.
+     args->self->queue().request_stop();
++#if defined(__vita__)
++    args->self->walker_tp_.store(0u, std::memory_order_release);
++#endif
++    t_walker = false;
+ }
+ 
+-void guest_main(void *pointer) {
+-    auto *args = static_cast<ThreadArgs *>(pointer);
+-    args->guest(args->arg);
+-    args->walker->request_stop();
+-}
+-} // namespace
+-
+ bool SplitRenderer::run(GeWorker &walker, void (*guest)(void *), void *arg, int guest_core, std::size_t guest_stack_bytes,
+                         int walker_core, std::size_t walker_stack_bytes, int gl_core) {
++#if defined(__vita__)
++    VitaGlArenaGuard gl_arena_guard;
++#endif
+     const GeWorkerPlatform &platform = ge_worker_platform();
+     if (platform.thread_start == nullptr || platform.thread_join == nullptr) return false;
+     if (platform.pin_current_thread != nullptr) platform.pin_current_thread(gl_core);
+     ThreadArgs args{guest, arg, &walker, this};
+     t_gl = true;
++#if defined(__vita__)
++    gl_tp_.store(read_tpidruro(), std::memory_order_release);
++#endif
+     // Without the forwarder the walker publishes a job as completed itself, once it has walked it (early sync).
+     if (!early_sync_) walker.set_completion_forwarder(&forward_completion, &args);
+     walker.set_idle_phase(phase::WalkIdle);
+@@ -242,7 +290,7 @@ bool SplitRenderer::run(GeWorker &walker, void (*guest)(void *), void *arg, int
+     forwarding_.store(true, std::memory_order_release);
+     walker.set_active(true);
+     queue_.set_active(true);
+-    void *walker_thread = platform.thread_start(&walker_main, &args, "ge-walker", walker_core, walker_stack_bytes);
++    void *walker_thread = platform.thread_start(&SplitRenderer::walker_main_entry, &args, "ge-walker", walker_core, walker_stack_bytes);
+     void *guest_thread = walker_thread != nullptr
+                              ? platform.thread_start(&guest_main, &args, "infected-guest", guest_core, guest_stack_bytes)
+                              : nullptr;
+@@ -256,6 +304,9 @@ bool SplitRenderer::run(GeWorker &walker, void (*guest)(void *), void *arg, int
+         walker.set_completion_forwarder(nullptr, nullptr);
+         queue_.set_active(false);
+         forwarding_.store(false, std::memory_order_release);
++#if defined(__vita__)
++        gl_tp_.store(0u, std::memory_order_release);
++#endif
+         t_gl = false;
+         return false;
+     }
+@@ -276,6 +327,9 @@ bool SplitRenderer::run(GeWorker &walker, void (*guest)(void *), void *arg, int
+     walker.set_completion_forwarder(nullptr, nullptr);
+     queue_.set_active(false);
+     forwarding_.store(false, std::memory_order_release);
++#if defined(__vita__)
++    gl_tp_.store(0u, std::memory_order_release);
++#endif
+     t_gl = false;
+     return true;
+ }
+@@ -362,7 +416,7 @@ void SplitRenderer::shutdown() {
+ }
+ 
+ void SplitRenderer::begin_display_list() {
+-    if (forwarding() && t_walker && !t_gl) {
++    if (forwarding() && is_walker_thread() && !is_gl_thread()) {
+         if (!frame_open_) start_frame();
+         if (skip_frame_) {
+             // Nothing of this frame reaches the GL thread. A present that never comes must not freeze the picture.
+@@ -374,11 +428,11 @@ void SplitRenderer::begin_display_list() {
+ }
+ 
+ void SplitRenderer::submit(const DrawCall &draw, const GuestMemory &memory) {
+-    if (!forwarding() || t_gl) {
++    if (!forwarding() || is_gl_thread()) {
+         inner_->submit(draw, memory);
+         return;
+     }
+-    if (!t_walker) {
++    if (!is_walker_thread()) {
+         warn_foreign_thread("submit");
+         return;
+     }
+@@ -471,11 +525,11 @@ void copy_draw_state(DrawCall &dst, const DrawCall &src, std::uint64_t &last_mat
+ } // namespace
+ 
+ void SplitRenderer::submit_taking(DrawCall &draw, const GuestMemory &memory) {
+-    if (!forwarding() || t_gl) {
++    if (!forwarding() || is_gl_thread()) {
+         inner_->submit(draw, memory);
+         return;
+     }
+-    if (!t_walker) {
++    if (!is_walker_thread()) {
+         warn_foreign_thread("submit");
+         return;
+     }
+@@ -531,14 +585,14 @@ void SplitRenderer::run_draw(std::uint64_t sequence) {
+ }
+ 
+ void SplitRenderer::write_back_frame(GuestMemory &memory) {
+-    if (forwarding() && t_walker && skip_frame_) return;
++    if (forwarding() && is_walker_thread() && skip_frame_) return;
+     GuestMemory *target = &memory;
+     post([this, target] { inner_->write_back_frame(*target); });
+ }
+ 
+ void SplitRenderer::read_back_framebuffer(std::uint32_t source, GuestMemory &memory) {
+     // A frame that is not drawn has nothing to read back, and waiting for the GL thread is what skipping avoids.
+-    if (forwarding() && t_walker && skip_frame_) return;
++    if (forwarding() && is_walker_thread() && skip_frame_) return;
+     // Waits: the walker moves guest memory right after this (a block transfer), and every draw queued before it must
+     // have read its textures first.
+     call([&] { inner_->read_back_framebuffer(source, memory); });
+@@ -546,12 +600,12 @@ void SplitRenderer::read_back_framebuffer(std::uint32_t source, GuestMemory &mem
+ 
+ void SplitRenderer::upload_frame(std::uint32_t display_address, const std::uint8_t *pixels, std::uint32_t width,
+                                  std::uint32_t height, std::uint32_t stride) {
+-    if (!forwarding() || t_gl) {
++    if (!forwarding() || is_gl_thread()) {
+         inner_->upload_frame(display_address, pixels, width, height, stride);
+         return;
+     }
+     if (pixels == nullptr || width == 0u || height == 0u || stride < width) return;
+-    if (t_walker && skip_frame_) return;
++    if (is_walker_thread() && skip_frame_) return;
+     // The caller's pixels are only valid during the call: copied.
+     const std::size_t bytes = static_cast<std::size_t>(stride) * height * 4u;
+     post([this, display_address, width, height, stride, copy = std::vector<std::uint8_t>(pixels, pixels + bytes)] {
+@@ -560,8 +614,8 @@ void SplitRenderer::upload_frame(std::uint32_t display_address, const std::uint8
+ }
+ 
+ bool SplitRenderer::present(std::uint32_t display_address, std::optional<std::chrono::steady_clock::time_point> moment) {
+-    if (!forwarding() || t_gl) return inner_->present(display_address, moment);
+-    if (!t_walker) {
++    if (!forwarding() || is_gl_thread()) return inner_->present(display_address, moment);
++    if (!is_walker_thread()) {
+         warn_foreign_thread("present");
+         return false;
+     }
+@@ -622,18 +676,18 @@ void SplitRenderer::set_fast_forward(bool on) {
+ }
+ 
+ bool SplitRenderer::pump_events() {
+-    if (!forwarding() || t_gl) return inner_->pump_events();
++    if (!forwarding() || is_gl_thread()) return inner_->pump_events();
+     // The answer of the last pump the GL thread ran; a thread that is not the walker only reads it.
+-    if (t_walker) post([this] { window_open_.store(inner_->pump_events(), std::memory_order_release); });
++    if (is_walker_thread()) post([this] { window_open_.store(inner_->pump_events(), std::memory_order_release); });
+     return window_open_.load(std::memory_order_acquire);
+ }
+ 
+ void SplitRenderer::sample_pad() {
+-    if (!forwarding() || t_gl) {
++    if (!forwarding() || is_gl_thread()) {
+         inner_->sample_pad();
+         return;
+     }
+-    if (t_walker) post([this] { inner_->sample_pad(); });
++    if (is_walker_thread()) post([this] { inner_->sample_pad(); });
+ }
+ 
+ SplitRenderer *split_of(Renderer *renderer) noexcept {
+diff --git a/host/gpu/split_renderer.hpp b/host/gpu/split_renderer.hpp
+index 71c1d3c..af13a6e 100644
+--- a/host/gpu/split_renderer.hpp
++++ b/host/gpu/split_renderer.hpp
+@@ -130,6 +130,25 @@ private:
+     template <typename Fn> void call(Fn &&fn);
+     void run_draw(std::uint64_t sequence);
+     static void run_draw_thunk(void *ctx, std::uint64_t sequence);
++    static void walker_main_entry(void *pointer);
++#if defined(__vita__)
++    [[nodiscard]] static inline std::uintptr_t read_tpidruro() noexcept {
++        std::uintptr_t tp = 0u;
++        __asm__ volatile("mrc p15, 0, %0, c13, c0, 3" : "=r"(tp));
++        return tp;
++    }
++    [[nodiscard]] inline bool is_gl_thread() const noexcept {
++        const std::uintptr_t tp = gl_tp_.load(std::memory_order_relaxed);
++        return tp != 0u && read_tpidruro() == tp;
++    }
++    [[nodiscard]] inline bool is_walker_thread() const noexcept {
++        const std::uintptr_t tp = walker_tp_.load(std::memory_order_relaxed);
++        return tp != 0u && read_tpidruro() == tp;
++    }
++#else
++    [[nodiscard]] bool is_gl_thread() const noexcept;
++    [[nodiscard]] bool is_walker_thread() const noexcept;
++#endif
+     // Frame skipping. All of it runs on the walker except note_lag(), which the GL thread runs.
+     void start_frame();                     // the first list after a present: picks the mode and whether this frame is drawn
+     void end_frame(bool skipped);
+@@ -150,6 +169,10 @@ private:
+     std::atomic<std::uint64_t> presents_done_{0u};   // GL thread
+     std::atomic<bool> window_open_{true};
+     std::atomic<bool> forwarding_{false};
++#if defined(__vita__)
++    std::atomic<std::uintptr_t> walker_tp_{0u};
++    std::atomic<std::uintptr_t> gl_tp_{0u};
++#endif
+     std::uint32_t presents_ahead_{1u};
+     bool early_sync_{false};
+     // Frame skipping.
+-- 
+2.54.0
+

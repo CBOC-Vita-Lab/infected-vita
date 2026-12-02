@@ -1,0 +1,458 @@
+From 0ca14a3ae3ad8284b97f468c22a07778ec994ae3 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 01:32:06 -0500
+Subject: [PATCH 91/93] gl: 512-slot program front, material_serial dedup,
+ shader pack warm-up, and prepare_indices
+
+---
+ host/gpu/gl/gl_renderer.cpp | 254 +++++++++++++++++++++++++++++++-----
+ 1 file changed, 218 insertions(+), 36 deletions(-)
+
+diff --git a/host/gpu/gl/gl_renderer.cpp b/host/gpu/gl/gl_renderer.cpp
+index 0fcf79b..03743b6 100644
+--- a/host/gpu/gl/gl_renderer.cpp
++++ b/host/gpu/gl/gl_renderer.cpp
+@@ -45,6 +45,7 @@
+ #include <memory>
+ #include <sstream>
+ #include <thread>
++#include <type_traits>
+ #include <unordered_map>
+ #include <unordered_set>
+ 
+@@ -52,6 +53,14 @@
+ #include <arm_neon.h>
+ #endif
+ 
++#if defined(__vita__)
++extern "C" {
++extern GLboolean is_shark_online __attribute__((weak));
++extern char vgl_shader_cache_path[256] __attribute__((weak));
++extern GLboolean vglHasShaderPack(void) __attribute__((weak));
++}
++#endif
++
+ namespace portablekit::gpu {
+ namespace {
+ 
+@@ -265,6 +274,7 @@ struct Program {
+     std::array<std::array<float, 16>, glsl::kUniformCount> cache{};
+     std::array<std::uint8_t, glsl::kUniformCount> valid{};
+     std::uint64_t environment_serial{};  // the renderer's environment_serial when this program's uniforms last had it
++    std::uint64_t material_serial{};     // the renderer's material_serial when this program's uniforms last had it
+     std::uint64_t matrix_serial{};       // the DrawState::matrix_serial of the matrices this program has (0: none)
+ };
+ 
+@@ -282,6 +292,7 @@ struct TextureKey {
+     std::uint64_t clut_hash{};
+ };
+ static_assert(sizeof(TextureKey) == 40u);
++static_assert(std::has_unique_object_representations_v<TextureKey>);
+ struct TextureKeyHash {
+     std::size_t operator()(const TextureKey &key) const noexcept {
+         return static_cast<std::size_t>(XXH3_64bits(&key, sizeof(key)));
+@@ -350,6 +361,7 @@ struct TextureBinding {
+     bool hd_movie{};         // the picture of an HD replacement movie (gfx.hd_movies): not the game's texels
+     bool cpu_picture{};      // a CPU-decoded picture (e.g. sceMpegAvcDecode into VRAM) snapshotted via upload_frame
+     std::uint32_t cpu_picture_w{}, cpu_picture_h{};
++    std::uint32_t hd_movie_w{}, hd_movie_h{};
+     std::uint8_t hd_mips{};  // mip levels of an HD replacement (0: the original texture)
+ };
+ 
+@@ -538,6 +550,7 @@ struct GlRenderer::Impl {
+     std::vector<std::uint16_t> index_scratch;
+     std::vector<std::uint16_t> compact_map;
+     VertexList compact_vertices;
++    mutable std::vector<std::uint16_t> prepare_indices;
+ 
+     // ---- lighting caches (see submit) -----------------------------------------------------
+     struct Environment {
+@@ -548,7 +561,8 @@ struct GlRenderer::Impl {
+         float emissive[4]{}, material_ambient[4]{}, material_diffuse[4]{}, material_specular[4]{};
+     } environment;
+     bool environment_valid{};
+-    std::uint64_t environment_serial{1};  // counts the changes to `environment`; a program records the one it has
++    std::uint64_t environment_serial{1};  // counts the changes to `environment` (lights/ambient/fog); a program records the one it has
++    std::uint64_t material_serial{1};     // counts the changes to `environment` materials; a program records the one it has
+     std::uint64_t environment_version{};
+     std::uint64_t material_version{};
+     Matrix memo_world{}, memo_view{}, memo_projection{}, memo_view_world{}, memo_transform{};
+@@ -618,8 +632,54 @@ struct GlRenderer::Impl {
+         }
+     }
+ 
++    static bool shader_compiler_available() noexcept {
++#if defined(__vita__)
++        const GLboolean * volatile online = &is_shark_online;
++        return online == nullptr || *online != GL_FALSE;
++#else
++        return true;
++#endif
++    }
++
++    static bool warmup_cached_only() {
++        if (!shader_compiler_available()) return true;
++        const char *v = portablekit::env("WARMUP_CACHED_ONLY");
++        if (v == nullptr || *v == '\0') return false;
++        return std::strcmp(v, "1") == 0 || std::strcmp(v, "on") == 0 || std::strcmp(v, "true") == 0 ||
++               std::strcmp(v, "yes") == 0;
++    }
++
++    static bool program_cached_on_disk(const std::string &vertex, const std::string &fragment) {
++#if defined(__vita__)
++        if (&vglHasShaderPack != nullptr && vglHasShaderPack() != GL_FALSE) return true;
++        const char * volatile cache_dir = vgl_shader_cache_path;
++        if (cache_dir == nullptr || cache_dir[0] == '\0') return false;
++        auto exists_in_cache = [cache_dir](char kind, const std::string &src) -> bool {
++            const std::uint64_t hash = XXH3_64bits(src.data(), src.size());
++            const unsigned subdir = static_cast<unsigned>(hash >> 56u);
++            char path[320];
++            std::snprintf(path, sizeof(path), "%s/%c/%02X/%016llX.gxp", cache_dir, kind, subdir,
++                          static_cast<unsigned long long>(hash));
++            std::FILE *file = std::fopen(path, "rb");
++            if (file == nullptr) return false;
++            std::fclose(file);
++            return true;
++        };
++        return exists_in_cache('v', vertex) && exists_in_cache('f', fragment);
++#else
++        (void)vertex;
++        (void)fragment;
++        return false;
++#endif
++    }
++
+     bool link(Program &program, const std::string &vertex, const std::string &fragment, const char *label,
+               bool blit) {
++        if (!shader_compiler_available() && !program_cached_on_disk(vertex, fragment)) {
++            warn_once(std::string("no-compiler:") + label,
++                      std::string(label) + ": not in shader cache and shader compiler is unavailable");
++            return false;
++        }
+         const auto start = Clock::now();
+         glp::VitaglStats stats_before;
+         const bool counted = glp::vitagl_stats(stats_before, false);
+@@ -665,10 +725,10 @@ struct GlRenderer::Impl {
+         std::uint32_t flags{};
+         Program *program{};
+     };
+-    std::array<ProgramFront, 64> program_front{};
++    std::array<ProgramFront, 512> program_front{};
+ 
+     Program *program_for(std::uint32_t flags) {
+-        ProgramFront &front = program_front[(flags ^ (flags >> 6u) ^ (flags >> 12u) ^ (flags >> 18u)) & 63u];
++        ProgramFront &front = program_front[(flags ^ (flags >> 9u) ^ (flags >> 18u)) & 511u];
+         if (front.program != nullptr && front.flags == flags) return front.program;
+         Program *program = find_or_link_program(flags);
+         if (program != nullptr) front = ProgramFront{flags, program};
+@@ -685,7 +745,7 @@ struct GlRenderer::Impl {
+     std::vector<std::uint32_t> warm_flags;   // what warm_up_step() links, in order
+     std::size_t warm_next{};
+     bool warm_started{}, warm_done{};
+-    std::uint32_t warm_linked{}, warm_failed{}, warm_compiled{};
++    std::uint32_t warm_linked{}, warm_failed{}, warm_compiled{}, warm_skipped_uncached{};
+     std::uint64_t warm_us{};
+     bool variant_file_started{};
+ 
+@@ -1973,17 +2033,18 @@ struct GlRenderer::Impl {
+     void upload_uniforms(Program &program, const DrawState &state) {
+         const std::uint32_t flags = program.flags;
+         const bool through = (flags & glsl::kThrough) != 0u;
++        const bool specialized = (flags & glsl::kSpecialized) != 0u;
+         // The matrices (transform, world, view z) are compared only when the draw's transform is not the one this
+         // program last had (matrix_serial: one per transform the renderer made).
+         const std::uint64_t matrix_serial =
+             static_cast<std::uint64_t>(state.matrix_serial_high) << 32u | state.matrix_serial_low;
+         const bool matrices_current = matrix_serial != 0u && program.matrix_serial == matrix_serial;
+         // The lighting environment and the fog colour are compared only when they were refreshed after this program
+-        // last had them (twelve 4- and 16-float uniforms, most of the comparisons of a lit draw).
++        // last had them; material uniforms track material_serial independently so material-only changes skip light comparisons.
+         const bool environment_current = program.environment_serial == environment_serial;
+-        program.environment_serial = environment_serial;
+-        uniform<glsl::kUUv>(program, state.uv);
+-        uniform<glsl::kUBlend>(program, state.shader_blend);
++        const bool material_current = program.material_serial == material_serial;
++        if ((flags & glsl::kTexture) != 0u) uniform<glsl::kUUv>(program, state.uv);
++        if (!specialized || ((flags >> glsl::kSpecBlendShift) & 7u) >= 3u) uniform<glsl::kUBlend>(program, state.shader_blend);
+         uniform<glsl::kUFlip>(program, state.flip);
+         if (through) {
+             uniform<glsl::kUScreen>(program, state.screen);
+@@ -1993,28 +2054,34 @@ struct GlRenderer::Impl {
+         if ((flags & glsl::kLight) != 0u) {
+             if (!matrices_current) uniform<glsl::kUWorld>(program, state.world);
+             uniform<glsl::kUFlags>(program, state.flags);
+-        }
+-        if ((flags & glsl::kLight) != 0u && !environment_current) {
+-            uniform<glsl::kUEmissive>(program, environment.emissive);
+-            uniform<glsl::kUMaterialAmbient>(program, environment.material_ambient);
+-            uniform<glsl::kUMaterialDiffuse>(program, environment.material_diffuse);
+-            uniform<glsl::kUMaterialSpecular>(program, environment.material_specular);
+-            uniform<glsl::kUAmbient>(program, environment.ambient);
+-            uniform<glsl::kULightPosition>(program, environment.light_position);
+-            uniform<glsl::kULightDirection>(program, environment.light_direction);
+-            uniform<glsl::kULightAttenuation>(program, environment.light_attenuation);
+-            uniform<glsl::kULightSpot>(program, environment.light_spot);
+-            uniform<glsl::kULightAmbient>(program, environment.light_ambient);
+-            uniform<glsl::kULightDiffuse>(program, environment.light_diffuse);
+-            uniform<glsl::kULightSpecular>(program, environment.light_specular);
++            if (!material_current) {
++                uniform<glsl::kUEmissive>(program, environment.emissive);
++                uniform<glsl::kUMaterialAmbient>(program, environment.material_ambient);
++                uniform<glsl::kUMaterialDiffuse>(program, environment.material_diffuse);
++                uniform<glsl::kUMaterialSpecular>(program, environment.material_specular);
++                program.material_serial = material_serial;
++            }
++            if (!environment_current) {
++                uniform<glsl::kUAmbient>(program, environment.ambient);
++                uniform<glsl::kULightPosition>(program, environment.light_position);
++                uniform<glsl::kULightDirection>(program, environment.light_direction);
++                uniform<glsl::kULightAttenuation>(program, environment.light_attenuation);
++                uniform<glsl::kULightSpot>(program, environment.light_spot);
++                uniform<glsl::kULightAmbient>(program, environment.light_ambient);
++                uniform<glsl::kULightDiffuse>(program, environment.light_diffuse);
++                uniform<glsl::kULightSpecular>(program, environment.light_specular);
++            }
+         }
+         if ((flags & glsl::kFog) != 0u) {
+             if (!matrices_current) uniform<glsl::kUViewZ>(program, state.view_z);
+             uniform<glsl::kUFog>(program, state.fog);
+             if (!environment_current) uniform<glsl::kUFogColor>(program, environment.fog_color);
+         }
+-        if ((flags & glsl::kTexture) != 0u) uniform<glsl::kUTexEnv>(program, state.texenv);
+-        if ((flags & glsl::kAlphaTest) != 0u) uniform<glsl::kUAlpha>(program, state.alpha);
++        if (!environment_current && (flags & (glsl::kLight | glsl::kFog)) != 0u)
++            program.environment_serial = environment_serial;
++        if ((flags & glsl::kTexture) != 0u && !specialized) uniform<glsl::kUTexEnv>(program, state.texenv);
++        if ((flags & glsl::kAlphaTest) != 0u && (!specialized || ((flags >> glsl::kSpecAlphaShift) & 7u) >= 2u))
++            uniform<glsl::kUAlpha>(program, state.alpha);
+         if ((flags & glsl::kSharpen) != 0u) uniform<glsl::kUInvSize>(program, state.inv_size);
+         if (!through) program.matrix_serial = matrix_serial;
+     }
+@@ -2876,7 +2943,7 @@ struct GlRenderer::Impl {
+         std::copy(diffuse.begin(), diffuse.end(), environment.material_diffuse);
+         std::copy(specular.begin(), specular.end(), environment.material_specular);
+         material_version = call.material_version;
+-        ++environment_serial;
++        ++material_serial;
+     }
+ 
+     // gfx.hd_movies: the texture of this draw starts with the marker of the movie player (host/movie/hd_movie.hpp), so what
+@@ -2912,6 +2979,8 @@ struct GlRenderer::Impl {
+         hd_movie_last_use = frames;
+         out.id = hd_movie_texture.id();
+         out.hd_movie = true;
++        out.hd_movie_w = marker.width;
++        out.hd_movie_h = marker.height;
+         out.opaque = true;
+         const float width = static_cast<float>(marker.width), height = static_cast<float>(marker.height);
+         if (call.through) {
+@@ -3199,6 +3268,86 @@ struct GlRenderer::Impl {
+         std::memcpy(state.screen, m.screen, sizeof(state.screen));
+     }
+ 
++    static bool quad_needs_rect_clamp(const Vertex *v, std::size_t n, float tex_w, float tex_h, bool hw_clamped) {
++        float x0 = v[0].position[0], x1 = x0, y0 = v[0].position[1], y1 = y0;
++        for (std::size_t i = 1u; i < n; ++i) {
++            x0 = std::min(x0, v[i].position[0]);
++            x1 = std::max(x1, v[i].position[0]);
++            y0 = std::min(y0, v[i].position[1]);
++            y1 = std::max(y1, v[i].position[1]);
++        }
++        if (x1 - x0 < 1.0f || y1 - y0 < 1.0f) return false;
++        float u_at_x0 = 0.0f, u_at_x1 = 0.0f, v_at_y0 = 0.0f, v_at_y1 = 0.0f;
++        bool seen[4]{};
++        for (std::size_t i = 0u; i < n; ++i) {
++            const bool left = v[i].position[0] == x0, top = v[i].position[1] == y0;
++            if (!left && v[i].position[0] != x1) return false;
++            if (!top && v[i].position[1] != y1) return false;
++            float &u = left ? u_at_x0 : u_at_x1;
++            float &vv = top ? v_at_y0 : v_at_y1;
++            bool &u_seen = seen[left ? 0 : 1];
++            bool &v_seen = seen[top ? 2 : 3];
++            if (u_seen && u != v[i].texcoord[0]) return false;
++            if (v_seen && vv != v[i].texcoord[1]) return false;
++            u = v[i].texcoord[0];
++            vv = v[i].texcoord[1];
++            u_seen = v_seen = true;
++        }
++        const float u_min = std::min(u_at_x0, u_at_x1), u_max = std::max(u_at_x0, u_at_x1);
++        const float v_min = std::min(v_at_y0, v_at_y1), v_max = std::max(v_at_y0, v_at_y1);
++        if (u_min < 0.0f || v_min < 0.0f || u_max > tex_w || v_max > tex_h) return false;
++        if (hw_clamped && u_min == 0.0f && v_min == 0.0f && u_max == tex_w && v_max == tex_h &&
++            (x1 - x0) >= tex_w && (y1 - y0) >= tex_h)
++            return false;
++        return true;
++    }
++
++    static bool through_needs_rect_clamp(const DrawCall &call, const TextureBinding &binding, const DrawState &state) {
++        if (state.mag_filter == GL_NEAREST && state.min_filter == GL_NEAREST) return false;
++        const std::size_t vert_total = call.vertices.size();
++        const std::size_t count = call.indices.empty() ? vert_total : call.indices.size();
++        if (vert_total == 0u) return false;
++        const float tex_w = binding.cpu_picture ? static_cast<float>(binding.cpu_picture_w)
++                                                : (binding.hd_movie ? static_cast<float>(binding.hd_movie_w)
++                                                                    : static_cast<float>(call.texture.width));
++        const float tex_h = binding.cpu_picture ? static_cast<float>(binding.cpu_picture_h)
++                                                : (binding.hd_movie ? static_cast<float>(binding.hd_movie_h)
++                                                                    : static_cast<float>(call.texture.height));
++        const bool hw_clamped = !binding.from_target && state.wrap_s == GL_CLAMP_TO_EDGE && state.wrap_t == GL_CLAMP_TO_EDGE;
++        if (call.primitive == PrimitiveType::Sprites) {
++            if (count < 2u) return false;
++            const auto at = [&](std::size_t index) -> const Vertex & {
++                const std::size_t mapped = call.indices.empty() ? index : call.indices[index];
++                return call.vertices[std::min(mapped, vert_total - 1u)];
++            };
++            for (std::size_t i = 0u; i + 1u < count; i += 2u) {
++                const Vertex &a = at(i);
++                const Vertex &b = at(i + 1u);
++                const float dx = std::fabs(b.position[0] - a.position[0]);
++                const float dy = std::fabs(b.position[1] - a.position[1]);
++                if (dx < 1.0f || dy < 1.0f) continue;
++                const float u_min = std::min(a.texcoord[0], b.texcoord[0]);
++                const float u_max = std::max(a.texcoord[0], b.texcoord[0]);
++                const float v_min = std::min(a.texcoord[1], b.texcoord[1]);
++                const float v_max = std::max(a.texcoord[1], b.texcoord[1]);
++                if (u_min < 0.0f || v_min < 0.0f || u_max > tex_w || v_max > tex_h) continue;
++                if (hw_clamped && u_min == 0.0f && v_min == 0.0f && u_max == tex_w && v_max == tex_h &&
++                    dx >= tex_w && dy >= tex_h)
++                    continue;
++                return true;
++            }
++            return false;
++        }
++        if ((call.primitive == PrimitiveType::TriangleStrip || call.primitive == PrimitiveType::TriangleFan) && count == 4u) {
++            if (call.indices.empty()) return quad_needs_rect_clamp(call.vertices.data(), 4u, tex_w, tex_h, hw_clamped);
++            Vertex q[4];
++            for (std::size_t i = 0u; i < 4u; ++i)
++                q[i] = call.vertices[std::min<std::size_t>(call.indices[i], vert_total - 1u)];
++            return quad_needs_rect_clamp(q, 4u, tex_w, tex_h, hw_clamped);
++        }
++        return false;
++    }
++
+     void submit(const DrawCall &call, const GuestMemory &memory) {
+         if (!ready) return;
+         const Span timing_submit(*this, &GlTimes::submit_us);
+@@ -3267,9 +3416,9 @@ struct GlRenderer::Impl {
+                 perf::count_alpha_test_dropped();
+             }
+         }
+-        const bool rect_clamp = through && textured && settings.rect_clamp;
++        const bool can_rect_clamp = through && textured && settings.rect_clamp;
+         float picture_rect[4] = {};
+-        const bool sharpen = opt.movie_sharp && rect_clamp && !binding.from_target && !binding.hd_movie && picture_draw(call, target, picture_rect);
++        const bool sharpen = opt.movie_sharp && can_rect_clamp && !binding.from_target && !binding.hd_movie && picture_draw(call, target, picture_rect);
+         if (sharpen) ++st().sharp_draws;
+         // gfx.antialiasing=fxaa and Direct-to-Display: the 3D picture of the display ends where glow composite or HUD begins.
+         if (!fxaa_done && target.stride >= 512u && (opt.fxaa || opt.aa_auto || can_direct_display(target)))
+@@ -3280,10 +3429,6 @@ struct GlRenderer::Impl {
+         // Only the compared words are cleared: the matrices after them are written when the program uses them.
+         DrawState state;
+         std::memset(&state, 0, kDrawStateCompared);
+-        state.program_flags = (through ? glsl::kThrough : 0u) | (lit ? glsl::kLight : 0u) | (fogged ? glsl::kFog : 0u) |
+-                              (textured ? glsl::kTexture : 0u) | (alpha_test ? glsl::kAlphaTest : 0u) |
+-                              (rect_clamp ? glsl::kRectClamp : 0u) | (pixel_lit ? glsl::kPixelLight : 0u) |
+-                              (sharpen ? glsl::kSharpen : 0u);
+         state.mode = call.primitive == PrimitiveType::Lines || call.primitive == PrimitiveType::LineStrip ? GL_LINES
+                                                                                                          : GL_TRIANGLES;
+         state.target = target.address;
+@@ -3392,6 +3537,13 @@ struct GlRenderer::Impl {
+         } else {
+             state.uv[0] = state.uv[1] = 1.0f;
+         }
++        // Select RECTCLAMP only when the draw truly needs sub-rect UV clamping so normal textured draws pass raw
++        // v_texcoord directly to texture2D() for SGX543 PDS hardware pre-sampling.
++        const bool rect_clamp = sharpen || (can_rect_clamp && through_needs_rect_clamp(call, binding, state));
++        state.program_flags = (through ? glsl::kThrough : 0u) | (lit ? glsl::kLight : 0u) | (fogged ? glsl::kFog : 0u) |
++                              (textured ? glsl::kTexture : 0u) | (alpha_test ? glsl::kAlphaTest : 0u) |
++                              (rect_clamp ? glsl::kRectClamp : 0u) | (pixel_lit ? glsl::kPixelLight : 0u) |
++                              (sharpen ? glsl::kSharpen : 0u);
+         if (alpha_test) {
+             const float ref = static_cast<float>(call.alpha_test.reference);
+             state.alpha[0] = static_cast<float>(call.alpha_test.function);
+@@ -3577,7 +3729,6 @@ struct GlRenderer::Impl {
+         glViewport(x, y, width, height);
+         cache.viewport[0] = -1;
+         apply_scissor(x, y, width, height);
+-        glUniform1i(blit_texture, 0);
+         draw_fullscreen_quad(flip_y);
+         if (write_depth_zero) {
+             glDepthRangef(0.0f, 1.0f);
+@@ -3890,6 +4041,10 @@ bool GlRenderer::initialize(const RendererConfig &, std::string &error) {
+         return false;
+     }
+     impl.blit_texture = glGetUniformLocation(impl.blit_program.id, "u_texture");
++    if (impl.blit_texture != -1) {
++        impl.use_program(impl.blit_program);
++        glUniform1i(impl.blit_texture, 0);
++    }
+     impl.variant_names.push_back("post:blit");
+     impl.refresh_options(true);
+     // One line with every drawing speed-up as this run has it (a console log shows at a glance that the player build runs with all of them).
+@@ -3996,7 +4151,7 @@ void GlRenderer::prepare_draw(DrawCall &call) const {
+     const std::size_t vertex_total = call.vertices.size();
+     const std::size_t count = call.indices.empty() ? vertex_total : call.indices.size();
+     if (vertex_total == 0u || vertex_total > 65535u || count < 3u) return;
+-    thread_local std::vector<std::uint16_t> list;
++    std::vector<std::uint16_t> &list = impl_->prepare_indices;
+     // GeState::draw_primitive() guarantees rebased indices < vertex_count and unindexed count == vertex_count.
+     const bool trusted = call.indices.empty() ? (count <= vertex_total) : (call.index_address != 0u);
+     if (!triangle_indices(call.primitive, count, call.indices, vertex_total, list, trusted) || list.empty()) return;
+@@ -4076,11 +4231,20 @@ std::uint64_t GlRenderer::draws_submitted() const noexcept { return impl_->draws
+ bool GlRenderer::warm_up_step(std::uint64_t quiet_us) {
+     Impl &impl = *impl_;
+     if (!impl.ready) return false;
++    const bool cached_only = Impl::warmup_cached_only();
+     // FXAA, when it is chosen or Auto may use it (skipped when selective per-FBO MSAA serves Auto): its program is made now (the logos, a lull) and not at the first frame that wants it.
+     if (!impl.fxaa_warm_done && impl.settings.use_port_options) {
+         const bool wanted = port::fxaa() || (port::antialiasing_auto() && !impl.auto_uses_msaa() && port::msaa_samples() == 0u && impl.settings.aa_auto != 0u);
+         if (!wanted) {
+             impl.fxaa_warm_done = true;
++        } else if (cached_only &&
++                   !(impl.settings.fxaa_quality == 0u
++                         ? Impl::program_cached_on_disk(glsl::fxaa_fast_vertex_source(),
++                                                        glsl::fxaa_fast_fragment_source(impl.settings.shader_fp16))
++                         : Impl::program_cached_on_disk(glsl::blit_vertex_source(),
++                                                        glsl::fxaa_fragment_source(impl.settings.shader_fp16)))) {
++            impl.fxaa_warm_done = true;
++            std::cerr << "[gl] warm-up: skipping uncached FXAA program (cached-only)\n";
+         } else if (impl.frames == 0u || quiet_us >= 20000u) {
+             impl.fxaa_warm_done = true;
+             const auto start = std::chrono::steady_clock::now();
+@@ -4103,12 +4267,30 @@ bool GlRenderer::warm_up_step(std::uint64_t quiet_us) {
+     // Once frames are coming a link (tens of milliseconds) is done only in a lull: a menu or a loading screen, never play.
+     constexpr std::uint64_t kLullUs = 20000u;
+     if (impl.frames != 0u && quiet_us < kLullUs) return false;
+-    while (impl.warm_next < impl.warm_flags.size() && impl.programs.count(impl.warm_flags[impl.warm_next]) != 0u) ++impl.warm_next;
++    while (impl.warm_next < impl.warm_flags.size()) {
++        const std::uint32_t flags = impl.warm_flags[impl.warm_next];
++        if (impl.programs.count(flags) != 0u) {
++            ++impl.warm_next;
++            continue;
++        }
++        if (cached_only &&
++            !Impl::program_cached_on_disk(glsl::vertex_source(flags, impl.settings.shader_fp16),
++                                          glsl::fragment_source(flags, impl.settings.shader_fp16))) {
++            ++impl.warm_skipped_uncached;
++            ++impl.warm_next;
++            continue;
++        }
++        break;
++    }
+     if (impl.warm_next >= impl.warm_flags.size()) {
+         impl.warm_done = true;
+-        if (!impl.warm_flags.empty())
++        if (!impl.warm_flags.empty()) {
+             std::cerr << "[gl] warm-up: " << impl.warm_linked << " of " << impl.warm_flags.size() << " listed programs linked, "
+-                      << impl.warm_failed << " failed, " << impl.warm_us / 1000u << " ms of linking\n";
++                      << impl.warm_failed << " failed";
++            if (impl.warm_skipped_uncached != 0u)
++                std::cerr << ", " << impl.warm_skipped_uncached << " skipped (uncached)";
++            std::cerr << ", " << impl.warm_us / 1000u << " ms of linking\n";
++        }
+         if (impl.settings.warm_check) impl.warm_check_report();
+         return false;
+     }
+-- 
+2.54.0
+
