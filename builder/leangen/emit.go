@@ -46,8 +46,6 @@ type FuncGen struct {
 	usesHsp   bool
 	frameLo   int
 	al          uint32 // registers whose pointer local b<reg> is valid right now
-	aliasOut    []uint32
-	aliasSet    []bool
 	aliasReg    uint32 // registers that got a pointer local
 	invGprs     uint32 // entry GPRs never written in this function (hoisted const b<r>)
 	invAliasReg uint32 // invariant registers whose pointer local is hoisted at entry
@@ -106,8 +104,6 @@ func NewFuncGen(E *Emitter, e uint32) *FuncGen {
 		}
 	}
 	g.frameLo = -((-x + 3) / 4 * 4)
-	g.aliasOut = make([]uint32, len(g.nodes))
-	g.aliasSet = make([]bool, len(g.nodes))
 	g.vst, g.vissues = vfpuAnalyze(g.f)
 	g.velideVpfx, g.velideEat = findElidablePrefixes(g.f, g.vst)
 	g.hasVfpu = g.vst != nil
@@ -1120,6 +1116,123 @@ func (g *FuncGen) Gen() ([]string, error) {
 	}
 	g.invGprs = entryGprs &^ mayWrite
 
+	// Per-node alias definitions and GPR kills for forward available-pointer dataflow.
+	// Preserves loop-invariant b<r> pointers across loop headers when every forward entry path
+	// already materialized b<r> and no path around the loop writes r (or re-materializes it).
+	entryID := g.f.EntryID
+	aliasUniverse := uint32(0xFFFFFFFF) &^ ((uint32(1) << 0) | (uint32(1) << 28) | g.invGprs)
+	defsAlias := make([]uint32, len(nodes))
+	killsGPR := make([]uint32, len(nodes))
+	useVfast := g.vst != nil && !g.E.NoVfpuFast
+	for _, nid := range order {
+		n := nodes[nid]
+		switch n.Kind {
+		case NN, NSlot:
+			if g.isDead(nid) {
+				continue
+			}
+			d := n.Insn
+			dk := d.Kind
+			if d.Fuse == 1 && (dk == KLwl || dk == KLwr || dk == KSwl || dk == KSwr) {
+				continue
+			}
+			m := g.fa.Mem[nid]
+			if !g.E.NoAlias {
+				switch dk {
+				case KLw, KLh, KLhu, KLb, KLbu, KLwc1, KSw, KSh, KSb, KSwc1:
+					if !m.Has && d.Rs != 0 && d.Rs != 28 {
+						defsAlias[nid] |= 1 << uint(d.Rs)
+					}
+				case KLwl, KLwr, KSwl, KSwr:
+					if d.Fuse == 2 && !m.Has && d.Rs != 0 && d.Rs != 28 {
+						defsAlias[nid] |= 1 << uint(d.Rs)
+					}
+				case KLvs, KSvs, KLvq, KSvq:
+					if useVfast && d.Rs != 0 && d.Rs != 28 {
+						defsAlias[nid] |= 1 << uint(d.Rs)
+					}
+				}
+			}
+			defsAlias[nid] &= aliasUniverse
+			if (dk == KCfc1 || dk == KCtc1) && d.Rd != 31 {
+				// unsupported control register emits pk_fatal without writing GPRs
+			} else {
+				killsGPR[nid] = uint32(g.fl.defs[nid].mask().Lo)
+				if dk == KMfv && d.Rt != 0 {
+					killsGPR[nid] |= 1 << uint(d.Rt)
+				} else if dk == KExtra && (d.Mn == "ll" || d.Mn == "sc") && d.Rt != 0 {
+					killsGPR[nid] |= 1 << uint(d.Rt)
+				}
+			}
+		case NCall:
+			d := n.Insn
+			ol := g.orLive(n)
+			if d.Mn == "jalr" {
+				if d.Rd != 0 && ol.bit(int(d.Rd)) {
+					killsGPR[nid] |= 1 << uint(d.Rd)
+				}
+			} else if ol.bit(RA) {
+				killsGPR[nid] |= 1 << uint(RA)
+			}
+		case NCont, NTail:
+			d := n.Insn
+			t := uint32(n.Tgt)
+			_, isImp := g.P.Imports[t]
+			ts := g.P.S[t]
+			if (n.Kind == NCont && d.Mn == "jalr") || isImp || ts == nil {
+				killsGPR[nid] = (1 << uint(V0)) | (1 << uint(V1))
+			} else if ts.Typed {
+				for _, r := range g.L.rset(ts) {
+					if r < 32 {
+						killsGPR[nid] |= 1 << uint(r)
+					}
+				}
+			} else {
+				killsGPR[nid] = uint32(g.L.Rp(ts).Lo) &^ ((uint32(1) << uint(SP)) | (uint32(1) << uint(RA)))
+			}
+		}
+	}
+
+	inOrder := make([]bool, len(nodes))
+	for _, nid := range order {
+		inOrder[nid] = true
+	}
+	availIn := make([]uint32, len(nodes))
+	availOut := make([]uint32, len(nodes))
+	for _, nid := range order {
+		if nid == entryID {
+			availIn[nid] = 0
+		} else {
+			availIn[nid] = aliasUniverse
+		}
+		availOut[nid] = (availIn[nid] | defsAlias[nid]) &^ killsGPR[nid]
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, nid := range order {
+			var inMask uint32
+			if nid != entryID {
+				hasRPred := false
+				inMask = aliasUniverse
+				for _, p := range nodes[nid].Pred {
+					if inOrder[p] {
+						hasRPred = true
+						inMask &= availOut[p]
+					}
+				}
+				if !hasRPred {
+					inMask = 0
+				}
+			}
+			outMask := (inMask | defsAlias[nid]) &^ killsGPR[nid]
+			if inMask != availIn[nid] || outMask != availOut[nid] {
+				availIn[nid] = inMask
+				availOut[nid] = outMask
+				changed = true
+			}
+		}
+	}
+
 	goto_ := func(srcIdx int, tgt int) []string {
 		nxt := -1
 		if srcIdx+1 < len(order) {
@@ -1136,24 +1249,7 @@ func (g *FuncGen) Gen() ([]string, error) {
 		n := nodes[nid]
 		k := n.Kind
 		var L_ []string
-		// alias state: inherited from predecessor(s) when ALL predecessors have already been emitted (forward joins keep live aliases)
-		g.al = 0
-		if len(n.Pred) == 1 && g.aliasSet[n.Pred[0]] {
-			g.al = g.aliasOut[n.Pred[0]]
-		} else if len(n.Pred) > 1 {
-			allSet := true
-			common := ^uint32(0)
-			for _, p := range n.Pred {
-				if !g.aliasSet[p] {
-					allSet = false
-					break
-				}
-				common &= g.aliasOut[p]
-			}
-			if allSet {
-				g.al = common
-			}
-		}
+		g.al = availIn[nid]
 		switch k {
 		case NN, NSlot:
 			if !g.isDead(nid) {
@@ -1171,8 +1267,10 @@ func (g *FuncGen) Gen() ([]string, error) {
 					g.targets[t_] = struct{}{}
 					L_ = append(L_, fmt.Sprintf("if (%s) goto L%d;", cv, t_))
 					L_ = append(L_, goto_(i, f_)...)
+					if g.al != availOut[nid] {
+						return nil, fmt.Errorf("alias mismatch at %08x", n.PC)
+					}
 					g.body = append(g.body, bodyEnt{nid, L_})
-					g.aliasOut[nid], g.aliasSet[nid] = g.al, true
 					continue
 				}
 			}
@@ -1271,7 +1369,9 @@ func (g *FuncGen) Gen() ([]string, error) {
 			return nil, fmt.Errorf("unknown node kind %d", k)
 		}
 		g.body = append(g.body, bodyEnt{nid, L_})
-		g.aliasOut[nid], g.aliasSet[nid] = g.al, true
+		if g.al != availOut[nid] {
+			return nil, fmt.Errorf("alias mismatch at %08x", n.PC)
+		}
 	}
 	return g.assemble(), nil
 }

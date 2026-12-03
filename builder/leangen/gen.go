@@ -81,23 +81,80 @@ type genError struct{ err error }
 func fail(format string, a ...interface{}) { panic(genError{fmt.Errorf(format, a...)}) }
 
 type hookDef struct {
-	flag, fn string
-	regs     []int
+	flag, fn    string
+	regs        []int
+	expectedRet []int
 }
 
 var hookTable = map[string]hookDef{
-	"memcpy":        {"LEAN_HOOK_MEMCPY", "lean_hook_memcpy", []int{4, 5, 6}},
-	"memset":        {"LEAN_HOOK_MEMSET", "lean_hook_memset", []int{4, 5, 6}},
-	"strcmp":        {"LEAN_HOOK_STRCMP", "lean_hook_strcmp", []int{4, 5}},
-	"strlen":        {"LEAN_HOOK_STRLEN", "lean_hook_strlen", []int{4}},
-	"strcpy":        {"LEAN_HOOK_STRCPY", "lean_hook_strcpy", []int{4, 5}},
-	"memzero_check": {"LEAN_HOOK_MEMZERO_CHECK", "lean_hook_memzero_check", []int{4, 5}},
-	"highbit9":      {"LEAN_HOOK_HIGHBIT9", "lean_hook_highbit9", []int{4}},
+	"memcpy":        {"LEAN_HOOK_MEMCPY", "lean_hook_memcpy", []int{4, 5, 6}, []int{V0}},
+	"memset":        {"LEAN_HOOK_MEMSET", "lean_hook_memset", []int{4, 5, 6}, []int{V0}},
+	"strcmp":        {"LEAN_HOOK_STRCMP", "lean_hook_strcmp", []int{4, 5}, []int{V0}},
+	"strlen":        {"LEAN_HOOK_STRLEN", "lean_hook_strlen", []int{4}, []int{V0}},
+	"strcpy":        {"LEAN_HOOK_STRCPY", "lean_hook_strcpy", []int{4, 5}, []int{V0}},
+	"memzero_check": {"LEAN_HOOK_MEMZERO_CHECK", "lean_hook_memzero_check", []int{4, 5}, []int{V0}},
+	"highbit9":      {"LEAN_HOOK_HIGHBIT9", "lean_hook_highbit9", []int{4}, []int{V0}},
+	// soft-double / 64-bit integer division (libgcc)
+	"adddf3":      {"LEAN_HOOK_SOFTFP", "lean_hook_adddf3", []int{4, 5, 6, 7}, []int{V0, V1}},
+	"subdf3":      {"LEAN_HOOK_SOFTFP", "lean_hook_subdf3", []int{4, 5, 6, 7}, []int{V0, V1}},
+	"muldf3":      {"LEAN_HOOK_SOFTFP", "lean_hook_muldf3", []int{4, 5, 6, 7}, []int{V0, V1}},
+	"divdf3":      {"LEAN_HOOK_SOFTFP", "lean_hook_divdf3", []int{4, 5, 6, 7}, []int{V0, V1}},
+	"extendsfdf2": {"LEAN_HOOK_SOFTFP", "lean_hook_extendsfdf2", []int{F(12)}, []int{V0, V1}},
+	"truncdfsf2":  {"LEAN_HOOK_SOFTFP", "lean_hook_truncdfsf2_pk", []int{4, 5}, []int{V0, F0}},
+	"floatsidf":   {"LEAN_HOOK_SOFTFP", "lean_hook_floatsidf", []int{4}, []int{V0, V1}},
+	"negdf2":      {"LEAN_HOOK_SOFTFP", "lean_hook_negdf2", []int{4, 5}, []int{V0, V1}},
+	"fixdfsi":     {"LEAN_HOOK_SOFTFP", "lean_hook_fixdfsi", []int{4, 5}, []int{V0}},
+	"cmpdf2":      {"LEAN_HOOK_SOFTFP", "lean_hook_cmpdf2_ge", []int{4, 5, 6, 7}, []int{V0}},
+	"gtdf2":       {"LEAN_HOOK_SOFTFP", "lean_hook_gtdf2", []int{4, 5, 6, 7}, []int{V0}},
+	"udivdi3":     {"LEAN_HOOK_SOFTFP", "lean_hook_udivdi3", []int{4, 5, 6, 7}, []int{V0, V1}},
+	"divdi3":      {"LEAN_HOOK_SOFTFP", "lean_hook_divdi3", []int{4, 5, 6, 7}, []int{V0, V1}},
+	// native libm
+	"sqrtf":  {"LEAN_HOOK_LIBM", "lean_hook_sqrtf_pk", []int{F(12)}, []int{V0, F0}},
+	"cosf":   {"LEAN_HOOK_LIBM", "lean_hook_cosf_pk", []int{F(12)}, []int{V0, F0}},
+	"sinf":   {"LEAN_HOOK_LIBM", "lean_hook_sinf", []int{F(12)}, []int{F0}},
+	"tanf":   {"LEAN_HOOK_LIBM", "lean_hook_tanf", []int{F(12)}, []int{F0}},
+	"fabsf":  {"LEAN_HOOK_LIBM", "lean_hook_fabsf", []int{F(12)}, []int{F0}},
+	"atan2f": {"LEAN_HOOK_LIBM", "lean_hook_atan2f_pk", []int{F(12), F(13)}, []int{V0, F0}},
+	"atanf":  {"LEAN_HOOK_LIBM", "lean_hook_atanf", []int{F(12)}, []int{F0}},
+	"logf":   {"LEAN_HOOK_LIBM", "lean_hook_logf", []int{F(12)}, []int{F0}},
+	"powf":   {"LEAN_HOOK_LIBM", "lean_hook_powf", []int{F(12), F(13)}, []int{F0}},
+	"acosf":  {"LEAN_HOOK_LIBM", "lean_hook_acosf", []int{F(12)}, []int{F0}},
+	"asinf":  {"LEAN_HOOK_LIBM", "lean_hook_asinf_pk", []int{F(12)}, []int{V0, F0}},
+	"floorf": {"LEAN_HOOK_LIBM", "lean_hook_floorf", []int{F(12)}, []int{F0}},
+	"fabs":   {"LEAN_HOOK_LIBM", "lean_hook_fabs", []int{4, 5}, []int{V0, V1}},
+	"sqrt":   {"LEAN_HOOK_LIBM", "lean_hook_sqrt", []int{4, 5}, []int{V0, V1}},
+	"pow":    {"LEAN_HOOK_LIBM", "lean_hook_pow", []int{4, 5, 6, 7}, []int{V0, V1}},
+	"log":    {"LEAN_HOOK_LIBM", "lean_hook_log", []int{4, 5}, []int{V0, V1}},
+	"exp":    {"LEAN_HOOK_LIBM", "lean_hook_exp", []int{4, 5}, []int{V0, V1}},
+	"acos":   {"LEAN_HOOK_LIBM", "lean_hook_acos", []int{4, 5}, []int{V0, V1}},
+	"asin":   {"LEAN_HOOK_LIBM", "lean_hook_asin", []int{4, 5}, []int{V0, V1}},
+	"fmod":   {"LEAN_HOOK_LIBM", "lean_hook_fmod", []int{4, 5, 6, 7}, []int{V0, V1}},
+	"floor":  {"LEAN_HOOK_LIBM", "lean_hook_floor", []int{4, 5}, []int{V0, V1}},
 }
 
 func newEmitter(P *Program2, L *Solver, profile *Profile) *Emitter {
 	return &Emitter{P: P, L: L, Profile: profile, stats: newCounter(), vfpuForms: newCounter(), vfpuGeneric: newCounter(),
 		Yield: profile.Yield, hooks: profile.Hooks}
+}
+
+func equalIntSlice(a, b []int) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func regNameList(regs []int) []string {
+	out := make([]string, len(regs))
+	for i, r := range regs {
+		out[i] = regName(r)
+	}
+	return out
 }
 
 func (E *Emitter) hookPrologue(fg *FuncGen) []string {
@@ -109,23 +166,30 @@ func (E *Emitter) hookPrologue(fg *FuncGen) []string {
 	if !ok {
 		fail("unknown hook %q at %08x", h.Name, fg.e)
 	}
-	if !fg.typed || len(fg.rsRet) != 1 || fg.rsRet[0] != V0 {
-		fail("hook %s at %08x needs a typed function returning v0 only", h.Name, fg.e)
+	expectedRet := hd.expectedRet
+	if len(expectedRet) == 0 {
+		expectedRet = []int{V0}
+	}
+	if !fg.typed || !equalIntSlice(fg.rsRet, expectedRet) {
+		got := "regfile"
+		if fg.typed {
+			got = strings.Join(regNameList(fg.rsRet), ",")
+		}
+		fail("hook %s at %08x: expected typed return [%s], got %s", h.Name, fg.e, strings.Join(regNameList(expectedRet), ","), got)
 	}
 	for _, r := range hd.regs {
 		if !inList(r, fg.ps) {
-			fail("hook %s at %08x: parameter r%d missing from the signature", h.Name, fg.e, r)
+			fail("hook %s at %08x: parameter %s missing from the signature", h.Name, fg.e, regName(r))
 		}
 	}
 	for _, r := range hd.regs {
 		fg.R(r)
 	}
-	fg.R(V0)
-	E.stats.add("hooks")
-	args := make([]string, len(hd.regs))
-	for i, r := range hd.regs {
-		args[i] = fmt.Sprintf("r%d", r)
+	for _, r := range fg.rsRet {
+		fg.R(r)
 	}
+	E.stats.add("hooks")
+	args := regNameList(hd.regs)
 	return []string{fmt.Sprintf("if (LEAN_LIKELY(!(g_lean_hook_off & %s))) return %s(%s);", hd.flag, hd.fn, strings.Join(args, ", "))}
 }
 
@@ -428,7 +492,9 @@ func writeTable(out string, P *Program2, entries []uint32) error {
 		"  if (strstr(v, \"strlen\") || strstr(v, \"all\")) g_lean_hook_off |= LEAN_HOOK_STRLEN;\n" +
 		"  if (strstr(v, \"strcpy\") || strstr(v, \"all\")) g_lean_hook_off |= LEAN_HOOK_STRCPY;\n" +
 		"  if (strstr(v, \"memzero_check\") || strstr(v, \"all\")) g_lean_hook_off |= LEAN_HOOK_MEMZERO_CHECK;\n" +
-		"  if (strstr(v, \"highbit9\") || strstr(v, \"all\")) g_lean_hook_off |= LEAN_HOOK_HIGHBIT9;\n}\n")
+		"  if (strstr(v, \"highbit9\") || strstr(v, \"all\")) g_lean_hook_off |= LEAN_HOOK_HIGHBIT9;\n" +
+		"  if (strstr(v, \"softfp\") || strstr(v, \"all\")) g_lean_hook_off |= LEAN_HOOK_SOFTFP;\n" +
+		"  if (strstr(v, \"libm\") || strstr(v, \"all\")) g_lean_hook_off |= LEAN_HOOK_LIBM;\n}\n")
 	fmt.Fprintf(&b, "void (*const g_lean_entry[%d])() = {\n", words)
 	nrow := 0
 	for i := 0; i < words; i++ {

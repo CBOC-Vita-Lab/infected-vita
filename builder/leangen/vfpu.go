@@ -50,7 +50,9 @@ func isNoPrefixExtra(mn string) bool {
 
 var fastState = map[Kind]string{KVfpuVec3: "vvec3", KVdot: "vdot", KVscl: "vscl", KVfpuHorizontal: "vhoriz", KVfpuCompare3: "vcmp3",
 	KVfpuUnary: "vunary", KVidt: "vidt", KVfpuVectorInit: "vinit", KViim: "viim", KVf2i: "vf2i", KVi2f: "vi2f",
-	KVmmul: "vmmul", KVtfm: "vtfm", KVmscl: "vmscl"}
+	KVmmul: "vmmul", KVtfm: "vtfm", KVmscl: "vmscl",
+	KVcst: "vcst", KVmidT: "vmidt", KVmmov: "vmmov", KVocp: "vocp", KVcrs: "vcrs",
+	KVminmax: "vminmax", KVx2i: "vx2i", KVcmp: "vcmp", KVcmov: "vcmov"}
 
 func isVfpuInsn(d *Insn) bool { return d.Vfpu || isNoPrefix(d.Kind) }
 
@@ -61,13 +63,18 @@ func fastName(d *Insn) string {
 		return n
 	}
 	if k == KVi2x {
-		if (d.W>>16)&31 == 28 {
+		switch (d.W >> 16) & 31 {
+		case 28:
 			return "vi2uc"
+		case 30:
+			return "vi2us"
+		case 31:
+			return "vi2s"
 		}
 		return ""
 	}
-	if k == KExtra && d.Mn == "vi2c" {
-		return "vi2c"
+	if k == KExtra && (d.Mn == "vi2c" || d.Mn == "vi2us") {
+		return d.Mn
 	}
 	return ""
 }

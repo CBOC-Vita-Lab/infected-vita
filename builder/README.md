@@ -74,7 +74,8 @@ toolchain/                trimmed VitaSDK: the host programs (bin/arm-vita-eabi-
                           (arm-vita-eabi/include and lib, crt*.o, libgcc.a, libstdc++, linker scripts); lists/host-files.txt and lists/target-files.txt
 game/include/             headers the generated C++ includes (psprecomp/*, lean_abi.h, lean_vfpu*.h)
 game/profile.json         recomp/infected_profile.json
-game/link/                disc-independent objects of the application (obj/), static libraries (lib/), link.args (the link command)
+game/link/                disc-independent objects of the application (obj/), static libraries (lib/), link.args (the link command), optional order.ld
+game/pgo/                 optional GCC 15 gcov profiles (`lean_*.gcda`, `lean_table.gcda`) staged into `work/obj/` unless `--fast`
 game/vpk/                 every file of the package except eboot.bin (sce_sys, module/infected_core3.skprx, shader_cache/, retroflow/ ...)
 licenses/                 GPL/LGPL/MIT texts and SOURCES.txt: where every part comes from
 ```
@@ -112,7 +113,8 @@ the compiles, which run in the **work folder** (see Determinism). Tool names are
 | `profile` | the generator profile (`game/profile.json`) |
 | `compile` | `args` for the C++ compiler; `sources` patterns in `work/gen` (`lean_[0-9]*.cpp`, `lean_table.cpp`) |
 | `archive` | `args` (`rcs {lib} {objs}`) and `order`: the object patterns in `work/obj`, in that order |
-| `link` | `argsFile` (`game/link/link.args`, one argument per line) and `extraArgs` appended to it (`-ffile-prefix-map=...`, `-g0`) |
+| `link` | `argsFile` (`game/link/link.args`, one argument per line), `extraArgs` appended to it (`-ffile-prefix-map=...`, `-g0`), and optional `orderLd` (`game/link/order.ld` passed via `-Wl,--section-ordering-file,<kit>/<orderLd>`, skipped by `--fast`) |
+| `pgo` | optional `{ "dir": "game/pgo", "args": ["-fprofile-use", ...] }`; stages `.gcda` files into `work/obj/` and appends `args` to compile/link (skipped by `--fast`) |
 | `postLinkCheck` | run `nm`; fail if a line matches `failIfLineMatches` (weak pthread functions) |
 | `textPad` | `object` (the text-pad object in link.args), `minFreeBytes`, `check` (readelf), `fix` (how to recompile the pad object when the code segment leaves too little room, then link again) |
 | `elfCreate`, `fself` | arguments of `vita-elf-create` and `vita-make-fself`; `elfCreate.stripSections` (see Determinism) |
@@ -219,7 +221,8 @@ the host part once per host system:
 ```sh
 # target part: toolchain target files, game/*, kit recipe (no disc is involved; the game library is a stub)
 builder/kit/make-kit.sh target --sdk $VITASDK --sysroot vita/sysroot --repo . --out /tmp/kit-target \
-    [--shader-cache DIR]            # a vitaGL shader cache (the folder with v3/) to ship in the package
+    [--shader-cache DIR] \          # a vitaGL shader cache (the folder with v3/) to ship in the package
+    [--pgo-dir DIR] [--order-ld FILE]  # optional Real-Vita .gcda profiles and GNU ld section ordering file
 # host part: the programs that run on the player's computer, copied from a VitaSDK tree of that system
 builder/kit/make-kit.sh host --target-dir /tmp/kit-target --out /tmp/kit-linux --host-sdk $VITASDK_FOR_THAT_OS \
     --host-os linux|windows|mac --host-arch amd64|arm64

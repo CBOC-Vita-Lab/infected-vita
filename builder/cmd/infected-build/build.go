@@ -63,6 +63,40 @@ func stripLTOArgs(args []string) []string {
 	return out
 }
 
+func isPGOOrOrderFlag(a string) bool {
+	switch a {
+	case "-fprofile-use", "-fno-profile-values", "-fprofile-partial-training", "-fprofile-correction", "-Wno-missing-profile":
+		return true
+	}
+	for _, p := range []string{"-fprofile-use=", "-fprofile-dir=", "-fprofile-generate", "-fprofile-update=", "-fprofile-info-section=", "-Wl,--section-ordering-file", "--section-ordering-file"} {
+		if strings.HasPrefix(a, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// stripFastArgs removes LTO, PGO, and section-ordering flags when --fast is requested.
+func stripFastArgs(args, extraPGO []string) []string {
+	drop := make(map[string]bool, len(extraPGO))
+	for _, a := range extraPGO {
+		drop[a] = true
+	}
+	out := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--section-ordering-file" {
+			i++
+			continue
+		}
+		if a == "-flto" || strings.HasPrefix(a, "-flto=") || strings.HasPrefix(a, "-flto-partition=") || isPGOOrOrderFlag(a) || drop[a] {
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
 // Builder runs the whole pipeline.
 type Builder struct {
 	Opt  Options
@@ -484,6 +518,59 @@ func sortedMatches(dir string, patterns []string) []string {
 	return out
 }
 
+// stagePGO copies game/pgo/*.gcda into work/obj/ before compiling lean_*.cpp and registers them for cleanup.
+func (b *Builder) stagePGO() error {
+	pgoDir, _ := b.kit.pgoConfig()
+	if pgoDir == "" {
+		return nil
+	}
+	srcDir := b.kit.Path(pgoDir)
+	ents, err := os.ReadDir(srcDir)
+	if err != nil {
+		return userErrorf("The builder kit is incomplete: %s is missing.", pgoDir)
+	}
+	objDir := filepath.Join(b.work, "obj")
+	if err := os.MkdirAll(objDir, 0o755); err != nil {
+		return userErrorf("I cannot create files in the work folder %s: %v.", b.work, err)
+	}
+	n := 0
+	for _, e := range ents {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".gcda") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(srcDir, name))
+		if err != nil {
+			return userErrorf("The builder kit cannot be read: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(objDir, name), data, 0o644); err != nil {
+			return userErrorf("I cannot write into the work folder: %v.", err)
+		}
+		b.created = append(b.created, filepath.Join("obj", name))
+		n++
+	}
+	if n == 0 {
+		return userErrorf("The builder kit is incomplete: %s has no .gcda profile files.", pgoDir)
+	}
+	if b.log != nil {
+		b.log.Printf("== staged %d PGO profile files from %s", n, pgoDir)
+	}
+	return nil
+}
+
+func (b *Builder) compileArgsFor(stem string) ([]string, error) {
+	v := b.vars()
+	v["stem"] = stem
+	pgoDir, pgoArgs := b.kit.pgoConfig()
+	compileArgs := append([]string(nil), b.kit.Compile.Args...)
+	if b.Opt.Fast {
+		compileArgs = stripFastArgs(compileArgs, pgoArgs)
+	} else if pgoDir != "" {
+		compileArgs = append(compileArgs, pgoArgs...)
+	}
+	return v.ExpandArgs(compileArgs, nil)
+}
+
 func (b *Builder) compile(ctx context.Context) error {
 	r := b.newRunner(ctx)
 	b.runner = r
@@ -494,6 +581,11 @@ func (b *Builder) compile(ctx context.Context) error {
 	srcs := sortedMatches(filepath.Join(b.work, "gen"), b.kit.Compile.Sources)
 	if len(srcs) == 0 {
 		return userErrorf("The translator produced no code (internal error). Details: {log}")
+	}
+	if !b.Opt.Fast {
+		if err := b.stagePGO(); err != nil {
+			return err
+		}
 	}
 	cwd := b.work
 	ctx2, cancel := context.WithCancel(ctx)
@@ -514,13 +606,7 @@ func (b *Builder) compile(ctx context.Context) error {
 					continue
 				}
 				stem := strings.TrimSuffix(filepath.Base(src), ".cpp")
-				v := b.vars()
-				v["stem"] = stem
-				compileArgs := b.kit.Compile.Args
-				if b.Opt.Fast {
-					compileArgs = stripLTOArgs(compileArgs)
-				}
-				args, err := v.ExpandArgs(compileArgs, nil)
+				args, err := b.compileArgsFor(stem)
 				if err == nil {
 					err = r.Run("compile "+stem, cwd, cxx, args)
 				}
@@ -587,34 +673,57 @@ func (b *Builder) archive(ctx context.Context) error {
 
 // ---------------------------------------------------------------------------------------------------- 4. link
 
+func (b *Builder) linkArgsFor(padObject, elf string) ([]string, error) {
+	raw, err := b.kit.LinkArgs()
+	if err != nil {
+		return nil, err
+	}
+	pgoDir, pgoArgs := b.kit.pgoConfig()
+	linkRaw := append([]string(nil), raw...)
+	if b.Opt.Fast {
+		linkRaw = stripFastArgs(linkRaw, pgoArgs)
+	} else {
+		if pgoDir != "" {
+			linkRaw = append(linkRaw, pgoArgs...)
+		}
+		if b.kit.Link.OrderLd != "" {
+			orderPath := b.kit.Path(b.kit.Link.OrderLd)
+			if _, err := os.Stat(orderPath); err != nil {
+				return nil, userErrorf("The builder kit is incomplete: %s is missing.", b.kit.Link.OrderLd)
+			}
+			linkRaw = append(linkRaw, "-Wl,--section-ordering-file,"+filepath.ToSlash(orderPath))
+		}
+	}
+	v := b.vars()
+	v["lean"] = filepath.Join(b.work, "liblean_vita_lto.a")
+	v["lib"] = v["lean"]
+	v["out"] = elf
+	args := make([]string, 0, len(linkRaw))
+	for _, a := range linkRaw {
+		e, err := v.Expand(a)
+		if err != nil {
+			return nil, err
+		}
+		if padObject != "" && e == b.kit.TextPad.Object {
+			e = padObject
+		}
+		args = append(args, e)
+	}
+	return args, nil
+}
+
 // runLink links with the given text pad object (empty: the kit's own).
 func (b *Builder) runLink(ctx context.Context, padObject, elf string) error {
 	cxx, err := b.kit.toolOf(b.kit.Link.Tool)
 	if err != nil {
 		return err
 	}
-	raw, err := b.kit.LinkArgs()
+	if b.Opt.Fast && padObject == "" && b.log != nil {
+		b.log.Printf("== fast build mode (--fast): LTO, PGO, and section ordering disabled")
+	}
+	args, err := b.linkArgsFor(padObject, elf)
 	if err != nil {
 		return err
-	}
-	if b.Opt.Fast {
-		raw = stripLTOArgs(raw)
-		b.log.Printf("== fast build mode (--fast): LTO disabled")
-	}
-	v := b.vars()
-	v["lean"] = filepath.Join(b.work, "liblean_vita_lto.a")
-	v["lib"] = v["lean"]
-	v["out"] = elf
-	args := make([]string, 0, len(raw))
-	for _, a := range raw {
-		e, err := v.Expand(a)
-		if err != nil {
-			return err
-		}
-		if padObject != "" && e == b.kit.TextPad.Object {
-			e = padObject
-		}
-		args = append(args, e)
 	}
 	os.Remove(b.progFile)
 	stop := b.watchPartitions(ctx)

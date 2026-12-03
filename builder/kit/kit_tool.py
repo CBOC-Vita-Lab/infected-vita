@@ -2,6 +2,7 @@
 """Helper of make-kit.sh (Python 3.8+, standard library only).  Run as: python3 -I kit_tool.py COMMAND ...
 
   game-link   turn a built CMake tree of vita/app into game/link (prebuilt objects, libraries, link.args)
+  game-pgo    copy verified lean_*.gcda / lean_table.gcda profiles into game/pgo
   game-vpk    copy every file of the normal VPK except eboot.bin into game/vpk
   recipe      write kit.json
   host-copy   copy the host programs of a VitaSDK tree of one host OS into the kit's toolchain/
@@ -52,6 +53,17 @@ def object_name(rel, pk, repo):
             return '%s/%s.o' % (tag, rest[len(prefix) + 1:])
     return '%s/%s.o' % (tgt, rest)
 
+PGO_ARGS = ['-fprofile-use', '-fno-profile-values', '-fprofile-partial-training', '-fprofile-correction', '-Wno-missing-profile']
+PGO_EXACT_FLAGS = {'-fprofile-use', '-fno-profile-values', '-fprofile-partial-training', '-fprofile-correction', '-Wno-missing-profile'}
+
+def is_stripped_link_flag(t):
+    if t in PGO_EXACT_FLAGS:
+        return True
+    if t.startswith(('-fprofile-use=', '-fprofile-dir=', '-fprofile-generate', '-fprofile-update=', '-fprofile-info-section=',
+                     '-Wl,--section-ordering-file', '--section-ordering-file')):
+        return True
+    return False
+
 def cmd_game_link(a):
     build, kit = a.build, a.kit
     link = os.path.join(build, 'CMakeFiles', 'infected.dir', 'link.txt')
@@ -70,6 +82,10 @@ def cmd_game_link(a):
         t = toks[i]
         if t == '-o':
             args += ['-o', '{out}']; i += 2; continue
+        if t == '--section-ordering-file':
+            i += 2; continue
+        if is_stripped_link_flag(t):
+            i += 1; continue
         if t.startswith('-flto='):
             args.append('-flto={jobs}'); i += 1; continue
         if t.startswith('-frandom-seed='):
@@ -111,7 +127,45 @@ def cmd_game_link(a):
         print('note: link.txt had no -frandom-seed; added -frandom-seed=infected to link.args')
     with open(os.path.join(kit, 'game', 'link', 'link.args'), 'w') as f:
         f.write('\n'.join(args) + '\n')
-    print('game/link: %d link arguments, %d objects, %d libraries' % (len(args), sum(len(fs) for _, _, fs in os.walk(out_obj)), len(copied)))
+    if a.order_ld:
+        if not os.path.isfile(a.order_ld):
+            die('order.ld not found: %s' % a.order_ld)
+        copy_file(a.order_ld, os.path.join(kit, 'game', 'link', 'order.ld'))
+    print('game/link: %d link arguments, %d objects, %d libraries%s' % (
+        len(args), sum(len(fs) for _, _, fs in os.walk(out_obj)), len(copied),
+        ', order.ld' if a.order_ld else ''))
+
+# --------------------------------------------------------------------------------------------------------- game-pgo
+def stage_pgo(pgo_dir, kit):
+    if not os.path.isdir(pgo_dir):
+        die('pgo-dir not found: %s' % pgo_dir)
+    found = {}
+    for dp, _, fn in os.walk(pgo_dir):
+        for n in sorted(fn):
+            if not n.endswith('.gcda'):
+                continue
+            flat = n.rsplit('#', 1)[-1]
+            if flat != 'lean_table.gcda' and not re.match(r'^lean_\d+\.gcda$', flat):
+                continue
+            src = os.path.join(dp, n)
+            if flat in found:
+                die('duplicate PGO profile %s (%s and %s)' % (flat, found[flat], src))
+            with open(src, 'rb') as f:
+                magic = f.read(4)
+            if magic not in (b'adcg', b'gcda'):
+                die('invalid gcov .gcda magic in %s: %r' % (src, magic))
+            found[flat] = src
+    if not found:
+        die('no lean_*.gcda or lean_table.gcda files found in %s' % pgo_dir)
+    out_pgo = os.path.join(kit, 'game', 'pgo')
+    shutil.rmtree(out_pgo, ignore_errors=True)
+    os.makedirs(out_pgo, exist_ok=True)
+    for flat, src in sorted(found.items()):
+        copy_file(src, os.path.join(out_pgo, flat))
+    print('game/pgo: %d .gcda files' % len(found))
+
+def cmd_game_pgo(a):
+    stage_pgo(a.pgo_dir, a.kit)
 
 # --------------------------------------------------------------------------------------------------------- game-vpk
 def cmd_game_vpk(a):
@@ -178,12 +232,14 @@ def text_pad_hint(build):
 
 def cmd_recipe(a):
     kit = a.kit
+    if a.pgo_dir:
+        stage_pgo(a.pgo_dir, kit)
     tool = lambda n: 'toolchain/bin/' + n
     # compile flags (recomp/build_lib.sh, LEAN_LTO=1)
     flags = shlex.split(a.lean_flags)
     cflags = []
     for f in flags:
-        if f.startswith('-I'):
+        if f.startswith('-I') or is_stripped_link_flag(f):
             continue
         cflags.append(f)
     # {kit} and {work} are the absolute folders of this run; mapping them to fixed names keeps them out of the LTO streams
@@ -256,6 +312,10 @@ def cmd_recipe(a):
                 'paramSfoMadeWith': {'program': 'vita-mksfoex', 'args': vpk['mksfoex']['args'] + [vpk['mksfoex']['name'], 'param.sfo']}},
         'minDiskBytes': 700000000, 'minDiskNote': 'measured peak of a build: about 220 MB in the work folder (generated C++ 29, objects 35, archive 35, ELF 29, velf 31, LTO temporaries 40, eboot 6, vpk 6); the unpacked kit is about 150 MB',
     }
+    if os.path.isfile(os.path.join(kit, 'game', 'link', 'order.ld')):
+        recipe['link']['orderLd'] = 'game/link/order.ld'
+    if sorted(glob.glob(os.path.join(kit, 'game', 'pgo', '*.gcda'))):
+        recipe['pgo'] = {'dir': 'game/pgo', 'args': list(PGO_ARGS)}
     recipe.update(json.loads(a.extra))
     with open(os.path.join(kit, 'target.json'), 'w') as f:
         json.dump(recipe, f, indent=1)
@@ -490,12 +550,14 @@ def main():
     sub = ap.add_subparsers(dest='cmd', required=True)
     p = sub.add_parser('game-link'); p.add_argument('--build', required=True); p.add_argument('--repo', required=True)
     p.add_argument('--pk', required=True); p.add_argument('--kit', required=True); p.add_argument('--strip', default=None)
+    p.add_argument('--order-ld', default=None)
+    p = sub.add_parser('game-pgo'); p.add_argument('--pgo-dir', required=True); p.add_argument('--kit', required=True)
     p = sub.add_parser('pad-object'); p.add_argument('--build', required=True); p.add_argument('--sdk', required=True); p.add_argument('--repo', required=True)
     p.add_argument('--pad', type=int, required=True); p.add_argument('--out', required=True); p.add_argument('--strip', default=None)
     p = sub.add_parser('game-vpk'); p.add_argument('--build', required=True); p.add_argument('--kit', required=True)
     p = sub.add_parser('recipe'); p.add_argument('--build', required=True); p.add_argument('--kit', required=True)
     p.add_argument('--lean-flags', required=True); p.add_argument('--extra', default='{}')
-    p.add_argument('--boot-sha256', required=True); p.add_argument('--sdk-note', default='')
+    p.add_argument('--boot-sha256', required=True); p.add_argument('--sdk-note', default=''); p.add_argument('--pgo-dir', default=None)
     p = sub.add_parser('finalize'); p.add_argument('--kit', required=True); p.add_argument('--os', required=True); p.add_argument('--arch', required=True)
     p.add_argument('--requires-macos', default=None)
     p = sub.add_parser('host-copy'); p.add_argument('--list', required=True); p.add_argument('--host-sdk', required=True)
@@ -506,7 +568,7 @@ def main():
     p = sub.add_parser('zip'); p.add_argument('--kit', required=True); p.add_argument('--out', required=True); p.add_argument('--top', default='')
     p = sub.add_parser('pack'); p.add_argument('--kit', required=True); p.add_argument('--out', required=True); p.add_argument('--exe', default=None)
     a = ap.parse_args()
-    {'game-link': cmd_game_link, 'game-vpk': cmd_game_vpk, 'pad-object': cmd_pad_object, 'recipe': cmd_recipe, 'finalize': cmd_finalize, 'host-copy': cmd_host_copy,
+    {'game-link': cmd_game_link, 'game-pgo': cmd_game_pgo, 'game-vpk': cmd_game_vpk, 'pad-object': cmd_pad_object, 'recipe': cmd_recipe, 'finalize': cmd_finalize, 'host-copy': cmd_host_copy,
      'trace': cmd_trace, 'zip': cmd_zip, 'pack': cmd_pack, 'manifest': cmd_manifest}[a.cmd](a)
 
 if __name__ == '__main__':

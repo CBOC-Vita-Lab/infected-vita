@@ -10,10 +10,10 @@
 #   HOST part (programs that run on the player's computer; copied from a VitaSDK tree OF THAT OS):
 #       the programs and data files in lists/host-files.txt, with the OS's file names (see below)
 #
-#   make-kit.sh target --sdk SDK --sysroot DIR --repo DIR --out DIR [--build-dir DIR] [--shader-cache DIR] [--text-pad N] [--work DIR]
+#   make-kit.sh target --sdk SDK --sysroot DIR --repo DIR --out DIR [--build-dir DIR] [--shader-cache DIR] [--pgo-dir DIR] [--order-ld FILE] [--text-pad N] [--work DIR]
 #   make-kit.sh host   --target-dir DIR --out DIR [--host-sdk DIR] [--host-os linux|windows|mac] [--host-arch amd64|arm64] [--strip PROG] [--min-macos VER]
 #   make-kit.sh pack   --kit DIR --out FILE.tar.gz [--exe infected-build]                      (the archive that is published; `zip` is the old name)
-#   make-kit.sh all    --sdk SDK --sysroot DIR --repo DIR --out FILE.tar.gz [--work DIR] [--exe FILE] [--shader-cache DIR]
+#   make-kit.sh all    --sdk SDK --sysroot DIR --repo DIR --out FILE.tar.gz [--work DIR] [--exe FILE] [--shader-cache DIR] [--pgo-dir DIR] [--order-ld FILE]
 #                                                                                              (target + host for this Linux + pack)
 #   make-kit.sh trace  --target-dir DIR --sdk SDK --gen DIR [--work DIR]                     (rewrites lists/*.txt from strace logs)
 #
@@ -25,6 +25,8 @@
 #                 without it the script builds one with a stub game library (no disc is needed or touched; the link of the stub is
 #                 only there to produce the object files and link.txt).
 #   --shader-cache DIR   a vitaGL shader cache (the folder that holds v3/) to ship in the VPK, passed on to vita/app/build.sh (target, without --build-dir).
+#   --pgo-dir DIR        merged gcov .gcda directory (lean_*.gcda, lean_table.gcda) to bundle into game/pgo/ for cross-OS PGO.
+#   --order-ld FILE      GNU ld --section-ordering-file (order.ld) to bundle into game/link/order.ld.
 #   --exe FILE    pack: put this infected-build program into the kit folder first (as infected-build, or infected-build.exe for a windows kit).
 #   --text-pad    bytes of .text padding the real game link needs (default: builder/kit/text-pad.txt).
 #
@@ -38,13 +40,14 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 TOOL="python3 -I $HERE/kit_tool.py"
 cmd=${1:-}; shift || true
-SDK=""; HOST_SDK=""; SYSROOT=""; REPO=""; OUT=""; BUILD=""; TEXTPAD=""; WORK=""; TARGET_DIR=""; HOST_OS=""; HOST_ARCH=""; KIT=""; GEN=""; STRIP=""; SHADER_CACHE=""; EXE=""; MIN_MACOS=""
+SDK=""; HOST_SDK=""; SYSROOT=""; REPO=""; OUT=""; BUILD=""; TEXTPAD=""; WORK=""; TARGET_DIR=""; HOST_OS=""; HOST_ARCH=""; KIT=""; GEN=""; STRIP=""; SHADER_CACHE=""; PGO_DIR=""; ORDER_LD=""; EXE=""; MIN_MACOS=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --sdk) SDK=$2; shift 2;; --host-sdk) HOST_SDK=$2; shift 2;; --sysroot) SYSROOT=$2; shift 2;; --repo) REPO=$2; shift 2;;
     --out) OUT=$2; shift 2;; --build-dir) BUILD=$2; shift 2;; --text-pad) TEXTPAD=$2; shift 2;; --work) WORK=$2; shift 2;;
     --target-dir) TARGET_DIR=$2; shift 2;; --host-os) HOST_OS=$2; shift 2;; --host-arch) HOST_ARCH=$2; shift 2;;
-    --kit) KIT=$2; shift 2;; --gen) GEN=$2; shift 2;; --strip) STRIP=$2; shift 2;; --shader-cache) SHADER_CACHE=$2; shift 2;; --exe) EXE=$2; shift 2;; --min-macos) MIN_MACOS=$2; shift 2;;
+    --kit) KIT=$2; shift 2;; --gen) GEN=$2; shift 2;; --strip) STRIP=$2; shift 2;; --shader-cache) SHADER_CACHE=$2; shift 2;;
+    --pgo-dir) PGO_DIR=$2; shift 2;; --order-ld) ORDER_LD=$2; shift 2;; --exe) EXE=$2; shift 2;; --min-macos) MIN_MACOS=$2; shift 2;;
     *) echo "unknown argument $1" >&2; exit 2;;
   esac
 done
@@ -104,11 +107,18 @@ do_target() {
 
   say "game/link"
   # the pad object: compiled with the pad the real game needs (the stub link is smaller than the game, so its own pad is wrong)
-  $TOOL game-link --build "$BUILD" --repo "$REPO" --pk "$PK" --kit "$OUT" --strip "$STRIP_TOOL"
+  [ -n "$ORDER_LD" ] && ORDER_LD="$(abspath "$(dirname "$ORDER_LD")")/$(basename "$ORDER_LD")"
+  $TOOL game-link --build "$BUILD" --repo "$REPO" --pk "$PK" --kit "$OUT" --strip "$STRIP_TOOL" ${ORDER_LD:+--order-ld "$ORDER_LD"}
   padobj=$WORK/text_pad.o
   $TOOL pad-object --build "$BUILD" --sdk "$SDK" --repo "$REPO" --pad "$TEXTPAD" --out "$padobj" --strip "$STRIP_TOOL"
   cp -p "$padobj" "$OUT/game/link/obj/infected/src/text_pad.cpp.o"
   cp -p "$REPO/vita/app/src/text_pad.cpp" "$OUT/game/link/text_pad.cpp"
+
+  if [ -n "$PGO_DIR" ]; then
+    say "game/pgo"
+    PGO_DIR=$(abspath "$PGO_DIR")
+    $TOOL game-pgo --pgo-dir "$PGO_DIR" --kit "$OUT"
+  fi
 
   say "game/vpk"
   $TOOL game-vpk --build "$BUILD" --kit "$OUT"

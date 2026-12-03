@@ -39,6 +39,8 @@ type Kit struct {
 		Args    []string `json:"args"`
 		Cwd     string   `json:"cwd"`
 		Sources []string `json:"sources"`
+		PGODir  string   `json:"pgoDir,omitempty"`
+		PGOArgs []string `json:"pgoArgs,omitempty"`
 	} `json:"compile"`
 	Archive struct {
 		Tool        string   `json:"tool"`
@@ -51,7 +53,12 @@ type Kit struct {
 		ArgsFile  string   `json:"argsFile"`
 		ExtraArgs []string `json:"extraArgs"`
 		Jobs      int      `json:"jobs"`
+		OrderLd   string   `json:"orderLd,omitempty"`
 	} `json:"link"`
+	PGO struct {
+		Dir  string   `json:"dir"`
+		Args []string `json:"args"`
+	} `json:"pgo"`
 	PostLinkCheck struct {
 		Tool              string   `json:"tool"`
 		Args              []string `json:"args"`
@@ -311,3 +318,31 @@ func (k *Kit) requiredMacOS() macVersion {
 
 // thisHost is "<goos>/<goarch>", compared with the kit's own os/arch only for a warning in the log.
 func thisHost() string { return runtime.GOOS + "/" + runtime.GOARCH }
+
+var defaultPGOArgs = []string{
+	"-fprofile-use",
+	"-fno-profile-values",
+	"-fprofile-partial-training",
+	"-fprofile-correction",
+	"-Wno-missing-profile",
+}
+
+// pgoConfig returns the optional PGO profile directory (relative to the kit) and compiler/linker flags.
+// Returns ("", nil) when PGO is not configured in the kit.
+func (k *Kit) pgoConfig() (string, []string) {
+	dir := k.PGO.Dir
+	if dir == "" {
+		dir = k.Compile.PGODir
+	}
+	if dir == "" {
+		return "", nil
+	}
+	args := k.PGO.Args
+	if len(args) == 0 {
+		args = k.Compile.PGOArgs
+	}
+	if len(args) == 0 {
+		args = defaultPGOArgs
+	}
+	return dir, append([]string(nil), args...)
+}
