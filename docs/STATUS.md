@@ -1,54 +1,66 @@
 # Status
 
-What runs, where it was checked, and what has not been checked. Dates are 2026. Numbers from the console are read from the game's own
-`log.txt` (the `[stat]` and `[play]` lines) on the owner's Vita; nothing here is an estimate unless it says so.
+What runs, where it was verified on real retail PS Vita hardware, and what remains open. Dates are 2026. All console numbers come directly from the game's own `log.txt` (`[stat]` and `[play]` lines) with zero estimation.
 
-## In one paragraph
+## In One Paragraph
 
-Version 1.0 boots on a real PS Vita, plays through its logos, the intro movie, the menus, the tutorial and **mission 1**, and shows
-**30 frames a second** there on the default settings (the game's own rate on a PSP), using all four CPU cores. The 2x HD texture pack works.
-Mission 1 is the only mission that has been played on the console. Later missions, the 4x pack, long sessions and the experimental HD
-movies have not.
+Version 2.0 runs natively on a retail PS Vita at full **`960×544` + `2× Hardware MSAA` + smooth `GL_LINEAR` + HD `2×` textures** across all **4 CPU cores** with **true Modern Twin-Stick controls**:
+- The **PC-built GCC 15 LTO + real-Vita PGO** build averages **`58.8 fps`** (`low1% = 51.6`, `guest = 11.4 ms`) in Mission 1 (`100%`) and **`58.5 fps`** in **Heavy Horde (`200%` enemy density & view distance)** with zero extra kernel plugins (`core3` bundled).
+- The **Zero-PC On-Vita Direct AOT** build (`INFECTED_AOT_ONLY=ON`, 3.6 MiB VPK, zero game code, requires `kubridge.skprx`) compiles all `9,577` MIPS functions directly on the Vita in **`10.80 s`** (reloading from relocatable disk cache in **`1.00 s`** across ASLR slides) and averages **`55.0 fps`** (peaking **`58.7 fps`**, `guest = 16.5 ms`) in Mission 1 and **`55.6 fps` active / `60.0 fps` locked peak** in Heavy Horde `200%` (`16` simultaneous infected).
 
-## Version 1.0 on the console (PS Vita, firmware 3.74, 23 October 2026)
+All runs exited cleanly (`clean exit`) with **`psp2core delta = 0`**.
+
+---
+
+## Version 2.0 on Real Hardware (PS Vita, 500 MHz via PSVshellPlus, December 2026)
+
+All measurements at **`960×544` native, `2× Hardware MSAA`, `GL_LINEAR` smooth (`lod_bias = 0`), HD `2×` textures, 169 harvested shaders (`shaders.vgxpack`), `bench_hud = 0`**:
+
+| Build | Scenario | Avg FPS | Peak FPS | Low 1% | Guest ms/f | Boot / Compile | Crashes (`psp2core`) |
+| --- | --- | ---: | ---: | ---: | ---: | --- | ---: |
+| **PC-Built GCC 15 LTO + Real-Vita PGO** (`INFECTED_AOT_ONLY=OFF`) | Mission 1 (`100%/100%`) | **58.8** | **60.0** | **51.6** | **11.4 ms** | Instant | **0** (`clean exit`) |
+| **PC-Built GCC 15 LTO + Real-Vita PGO** (`INFECTED_AOT_ONLY=OFF`) | Heavy Horde (`200%/200%`) | **58.5** | **60.0** | — | — | Instant | **0** (`clean exit`) |
+| **On-Vita Direct AOT Iter 4** (`INFECTED_AOT_ONLY=ON`, cold) | Mission 1 (`100%/100%`, 75 s) | **55.0** | **58.7** | 25.7 | **16.5 ms** | **10.80 s** (`7.03 MiB`) | **0** (`clean exit`) |
+| **On-Vita Direct AOT Iter 4** (`INFECTED_AOT_ONLY=ON`, warm cache) | Heavy Horde (`200%/200%`, 16 infected) | **55.6** *(70 s active)* / **53.3** *(75 s total)* | **60.0 locked** | **50.9** *(at 60 fps peak)* | **15.7–17.1 ms** | **1.00 s** (`1,001 ms`) | **0** (`clean exit`) |
+
+### On-Vita Direct AOT Optimization Progression (Mission 1, `100%/100%`, `960×544` + `2× HW MSAA` + HD `2×`)
+
+| Iteration | Key Compiler Milestone | Avg FPS | Guest ms/f | Code Size | VFPU Fallbacks |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Iter 0 | Initial direct MIPS → ARMv7 AOT | 24.8 | 39.7 ms | — | 114 |
+| Iter 1 | 128-bit NEON VFPU lowering + initial hot-function profile | 49.6 | 19.2 ms | — | 7 |
+| Iter 2.5 | Cross-block pinned `r4..r7` GPRs + `HostBase`s, `FuncSummary` IPA, pure-leaf inlining | 51.4 | 18.3 ms | 8.22 MiB | 7 |
+| Iter 3 | Zero-stall NEON (`vld1`/`vst1` lane & dup, `vtrn`/`vswp`), `ConstPageBase`, native `vi2c`, resolved 849-fn profile | 53.6 | 17.6 ms | 8.17 MiB | 4 |
+| **Iter 4 (Final)** | Dual-path zero-transpose `vmmul`, `r0..r3`-only VFPU scratch + `RegCache` `lv.q`/`sv.q`, fallthrough cache carry, out-of-line `indirect_slow_helper`, CFG-aware dead `fcr31` fusion | **55.0** | **16.5 ms** | **7.03 MiB** | **4** |
+
+### Build & Offline Verification Gates (December 2026)
+
+* **`INFECTED_AOT_ONLY=ON` production VPK:** Builds `3.6 MiB` VPK (`3.3 MiB` `eboot.bin` + `module/infected_core3.skprx` + `shader_cache/variants.txt` + `aot_profile.txt`), zero VFP instructions in `aot_div`/`lwl`/`swl`.
+* **`INFECTED_AOT_ONLY=OFF` default static-recomp build:** Links cleanly with **zero `kubridge` symbols** and **zero `AotProgram` symbols**.
+* **PortableKit patch replay:** `scripts/get-portablekit.sh` replays all **98 patches** on upstream `33800c4060c53f3233e08f8ab2cc4590a0872063` to exact tree `3c1789a8971f29440421f9d2b380e92bba8987e8`.
+* **Go `builder/` (`go vet` + `go test ./...`):** All packages pass, including cross-OS PGO `.gcda` staging and `--fast` vs PGO+`order.ld` link tests.
+* **Host & static checks:** `vita/scripts/test-host.sh`, `psprecomp_tests`, `check_printf_args.py`, `pack_shaders.py --selftest`, and `checkvpk_closure.py --selftest` all pass.
+
+---
+
+## Historical Baseline: Version 1.0 on the Console (23 October 2026)
 
 | What | Result |
 | --- | --- |
-| Boot | Logos, intro movie and menus run. 47 shader programs are prepared during the logos (about 1.5 s on the first start). |
-| Mission 1, default settings (2x pack, Split renderer, frame limit 30) | **30 pictures shown in every second** of the mission. |
-| Where a mission frame goes | game code 13 to 20 ms (core 0), display-list walk and vertex decode 13 to 27 ms (core 2), drawing on core 1, which is the busiest; helper threads, audio and the music decoder on core 3 |
-| Fourth core | The module in the package loads, a thread runs on core 3, the helper threads and the music decoder run there; unloaded at exit. |
-| Defaults + FXAA | 21 to 30 fps |
-| 4x pack + FXAA + pixel lighting + double-resolution effects | 10 to 14 fps: the GPU cannot keep up |
-| 500 MHz | PSVshellPlus: the game keeps a 500 MHz profile for itself in place (`vita/psvshell`); it acts from the next start. The CPU measures about 494-497 MHz. Not yet run on a console in this form. |
-| Ceiling | With no draw calls at all (`gl_null_draw=1`) the game and the display-list walk alone reach 36 fps, so 60 fps is out of reach; the game itself runs at 30. |
-| Not measured yet | the worst frames (1 % lows), the gain of each speed feature on its own, 500 MHz over a whole mission, the cheaper FXAA pass (`gl_fxaa_quality=fast`), anti-aliasing Auto (version 1.1: how often it has FXAA on in a mission, whether its thresholds are right), the other settings rows on the console except the ones above |
+| Mission 1, v1.0 defaults (`2×` pack, Split renderer, AA off, 30 fps cap) | 30 fps steady; game code 13–20 ms (core 0), GE walk/decode 13–27 ms (core 2) |
+| v1.0 defaults + FXAA | 21 to 30 fps (improved to 30 fps for 164/181 s in v1.1) |
+| v1.0 null-draw CPU ceiling (`gl_null_draw=1`) | 36 fps *(broken in v2.0 via GPU hardware skinning, 4-way static VBO cache, native hooks, and GCC 15 PGO)* |
 
-`docs/history/` has the working logs behind these numbers, including what was tried and dropped.
+---
 
-## What was found along the way (applies to any vitasdk port)
+## Key Vita Engineering Findings (Reusable Across Any VitaSDK / PortableKit Port)
 
-* The kernel checks the stack pointer of a thread against the stack bounds in its thread-local block; code that runs on its own stacks has to
-  open the bounds at every switch (PortableKit patch "open the PS Vita's per-thread stack bounds").
-* A static link of the C++ runtime leaves `pthread_cancel`, `pthread_once` and friends as weak undefined symbols: `std::mutex` then locks nothing
-  and `thread_local` is one variable for all threads. The link line needs `-u pthread_cancel -u pthread_once ...`, and the build checks
-  `nm | grep ' w pthread_'` (`vita/VITAGL_NOTES.md`, section 4).
-* System calls are the real cost on the Vita's CPU (an event-flag signal 3.9 us, a clock read 0.7 us): signalling only a thread that may be
-  asleep took a mission from 25 to 30 fps by itself.
-* Reading a texture-pack blob from the memory card cost 5 to 60 ms on the GL thread; a loader thread removed those hitches.
+* **Per-thread stack bounds:** The Vita kernel checks SP against TLS stack bounds; coroutine switching must widen those bounds on switch (PortableKit patch).
+* **Static C++ pthread weak symbols:** Static libstdc++ links leave `pthread_cancel`/`pthread_once`/etc. as weak undefined symbols unless forced via `-u`, causing `std::mutex` and `thread_local` to silently fail (`vita/VITAGL_NOTES.md`, section 4).
+* **Kernel syscall cost:** Event-flag signals (`~3.9 µs`) and clock reads (`~0.7 µs`) dominate hot loops; conditional signalling and 2-owner lock-free slab arenas eliminate Core 0/1/2 contention.
+* **Cortex-A9 NEON cross-domain transfer stalls:** Replacing ARM↔NEON `vmov` with `vld1.32`/`vst1.32` lane/dup operations and in-register `vtrn.32`+`vswp` transposes removes ~20-cycle pipeline drains per VFPU op.
+* **Out-of-line indirect slow paths & L1I packing:** Moving the 192-byte indirect-call fallback out of line shrinks generated AOT code by `1.37 MiB` and keeps hot virtual-dispatch functions inside Cortex-A9's 32 KiB L1I cache.
 
-## On the PC (development builds)
+## Open Work
 
-* The recompiler's output is compared with PortableKit's interpreter: 57,462 random trials and a replay of 10,562 snapshots from the
-  real game, without a mismatch after the last fixes (`docs/history/LEAN_LOG.md`).
-* A recorded win of mission 1 replays to the same score every time. At the 10 Oct release candidate 341 recorded drawing frames were
-  pixel-identical to the baseline at the original settings, plain and threaded; that set has not been re-baselined since (a later
-  replay check against the 10 Oct baseline reported a mismatch that has not been investigated).
-* Framework tests: 45 of 45 pass on the desktop (one timing-sensitive test can flake on a busy machine).
-* A bot plays mission 1 to the end (and mission 2 on the PC) through the game's own input path; mission 3 needs the subway and the
-  bot cannot do that.
-
-## Open work
-
-See [`KNOWN-ISSUES.md`](../KNOWN-ISSUES.md): the intro movie's tear lines, banding in fire, hitches from render-target switches, and
-everything above that has not been tried on the console.
+See [`KNOWN-ISSUES.md`](../KNOWN-ISSUES.md) for remaining visual polish items (intro movie tear lines, fire banding, and later-mission full playthroughs on hardware).

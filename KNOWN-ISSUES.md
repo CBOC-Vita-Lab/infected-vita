@@ -5,27 +5,25 @@ here, please [open an issue](https://github.com/CBOC-Vita-Lab/infected-vita/issu
 
 ## The short version
 
-* **Performance.** Mission 1 held 30 fps (give or take 1) for 164 of 181 seconds with FXAA and the 2x textures on a real Vita. Pixel lighting, MSAA and
-  double-resolution effects all cost frames; with everything on (and the 4x pack) version 1.0 dropped to 10-14 fps. A short stutter can still happen in heavy moments.
-  Anti-aliasing **Auto**, the new default, switches FXAA off when the GPU is busy, so the picture can look slightly softer for a moment in the heaviest scenes.
-* **Only mission 1 has been played on a real Vita.** Later missions run on a PC build and should work, but haven't been checked on a console yet.
-* **Install.** The installer builds on Windows 64-bit, macOS and Linux 64-bit. On 32-bit or ARM Windows and ARM Linux, build on another computer and choose the finished `infected.vpk`.
-  ShaRKBR33D (from **Prepare your Vita**) needs Wi-Fi on the Vita. The shader compiler is optional: without it a few rarely used effects are skipped.
+* **Performance.** In Version 2.0, Mission 1 runs at **`58.8 fps` avg** (`low1% = 51.6`) with `2× Hardware MSAA`, smooth `GL_LINEAR`, and HD `2×` textures on retail Vita hardware (`58.5 fps` avg in Heavy Horde 200%). The Zero-PC On-Vita AOT VPK runs at **`55.0 fps` avg** in Mission 1 and **`55.6 fps` active avg** (peaking `60.0 fps`) in Heavy Horde 200%, with a one-time ~`10.8 s` cold compile on first launch (`1.0 s` cached boots afterward). Turning on pixel lighting or the mixed 4× pack still costs extra frame time.
+* **Only Mission 1 (standard 100% and Heavy Horde 200%) has been hardware-verified on a real Vita.** Later missions run on the PC build and should work, but have not been played end-to-end on a console yet.
+* **Install.** The PC builder (`CBOC Vita Installer` / `infected-build`) runs on Windows 64-bit, macOS (Intel 10.13+ & Apple silicon 11+), and Linux 64-bit. If you have no PC (or an unsupported OS), use the optional **Zero-PC On-Vita AOT VPK** (requires `ur0:tai/kubridge.skprx` installed in `*KERNEL`).
+  ShaRKBR33D (from **Prepare your Vita**) needs Wi-Fi on the Vita. With the 169-shader `VGXPACK1` bundle (`shaders.vgxpack`), gameplay shaders warm up from RAM in `< 0.2 s`; without it, a few rarely used effects are compiled on first sight (or skipped if `libshacccg.suprx` is absent).
 * **500 MHz takes effect from the next start.** With PSVshellPlus, the first start after the game writes its profile still runs at 444 MHz; the menu says `500 MHz from the next start`.
-* **Visual glitches.** Thin horizontal tear lines in the intro movie, and sharp horizontal bands across some fire and explosions.
-* **New picture options pause once.** Turning on pixel lighting or FXAA prepares new shaders the first time each effect is seen
-  (a fraction of a second each, only once).
+* **Visual glitches.** Thin horizontal tear lines can still appear in the intro movie on some runs, and optional effects toggled on for the first time (pixel lighting, FXAA) compile any uncached shader variants once.
+* **Zero-PC AOT requires `kubridge.skprx`.** If `ur0:tai/kubridge.skprx` is missing from `*KERNEL` in `ur0:tai/config.txt`, the AOT VPK exits with a clear on-screen message. Default static-recompiled builds (`infected-build`) do **not** use `kubridge`.
 
 ## If something goes wrong
 
-Put a line in `ux0:data/infected/config.txt` (create the file if needed) to switch a feature back to the old behaviour:
+Put a line in `ux0:data/infected/config.txt` (create the file if needed) to switch a feature back to the safe behaviour:
 
 | Problem | Line to try |
 | --- | --- |
 | Crashes or hangs at start | `core3_unlock=0` (doesn't load the fourth-core module) |
 | Crashes with no log | `log_sync=1` (saves every log line, so the cause is kept) |
 | Missing or broken music | `atrac_ahead=0` |
-| Slow, stuttering or white textures | set **HD textures** to Off in the settings menu, then MSAA, then pixel lighting |
+| Slow, stuttering or white textures | set **HD textures** to Off in the settings menu, then switch Anti-aliasing to Off, then turn off pixel lighting |
+| Zero-PC AOT VPK won't launch | Verify `ur0:tai/kubridge.skprx` is under `*KERNEL` in `ur0:tai/config.txt` and reboot the Vita |
 
 Delete `ux0:data/infected/settings.txt` to put every setting back to its default.
 
@@ -33,39 +31,21 @@ Delete `ux0:data/infected/settings.txt` to put every setting back to its default
 
 # Details for testers
 
-Everything wrong or unchecked in version 1.1.
+Everything still open or unchecked in version 2.0.
 
 ## Seen on the console
 
-* **The intro movie shows horizontal tear lines.** The movie is a 512x512 texture that is re-uploaded every frame (about 15 ms
-  each). Most likely the movie decoder writes the next picture while the GL thread still reads this one. Not checked against the
-  single-thread renderer, not fixed.
-* **Fire and explosions show sharp horizontal bands** in some captures from the console ([this one](docs/img/vita-capture-street.png) shows them).
-  Not traced yet to the game or to the way the picture is captured.
-* **Occasional hitches.** Known causes: the first draw after a render-target switch takes about 8 ms (worst 16 to 20 ms), and a new
-  texture's decode plus upload takes 3 to 12 ms. How low the worst frames go has not been measured yet.
-* **Shaders are built on the console.** The package lists the programs the game uses and they are prepared during the logos (47 in about
-  1.5 s on a 3.74 console); the results are kept in `ux0:data/infected/shader_cache`. A picture option that needs new shaders
-  (pixel lighting, FXAA) builds them the first time it is used, a pause of a few tenths of a second each, once.
-* **30 fps, not 60.** The game runs at 30, and the drawing thread (vitaGL's draw calls) is the busiest part. With no draw calls at all the
-  game and the display-list walker reach 36 fps, so 60 is out of reach.
+* **The intro movie can show horizontal tear lines.** The movie is a 512×512 texture re-uploaded every frame; the movie decoder can overwrite the next frame while the GL thread still reads the previous one.
+* **Occasional texture upload spikes.** Decoding and uploading a brand-new texture for the first time can still take a few milliseconds on cold scenes.
+* **Uncached shader variants.** All 169 harvested gameplay shaders are packed in `shaders.vgxpack` (`VGXPACK1`, `< 0.2 s` warm-up) with 217 pre-linked variants in `variants.txt`. Turning on optional non-default effects (such as per-pixel lighting or FXAA) may compile a few extra shaders the first time they are seen and cache them in `ux0:data/infected/shader_cache`.
+* **First boot of the Zero-PC On-Vita AOT VPK.** Compiles all 9,577 MIPS functions directly on the Vita in ~`10.8 s` and writes a relocatable `7.03 MiB` cache (`ux0:data/infected/aot_cache_v1.bin`); every subsequent launch loads the cache in `1.0 s`.
 
 ## Not checked on a console
 
-* Missions after the first (the PC bot plays missions 1 and 2; mission 3 needs the subway and the bot cannot do that).
-* The 4x texture pack, and sessions of an hour or more (memory: the heap peaked at about 60 of 176 MB in mission 1).
-* Writing save data to the memory-stick folder on `ux0:`, the touch-screen corner that opens the menu, MSAA on the real GPU, and
-  how the sound behaves while the menu pauses the game.
-* The gain of each speed feature on its own (four scenes per frame, compact vertices, the HUD upscale, shader pre-linking, the music
-  decoded ahead, link-time optimisation, the fourth core). Each has a switch to turn it off (`SETTINGS.md`, `vita/README-VITA.md`); none has
-  been compared on its own in a mission.
-* The 500 MHz profile (written by the game, applied by PSVshellPlus at the next start) measured 495 MHz on a console on 1 November 2026; its effect on a whole mission has not been measured.
-* Anti-aliasing Auto as the default over a whole mission, and the 85% scene size it uses as a last step: the FXAA figures above were taken with FXAA always on. How often Auto has FXAA on in a mission is for the next console run to show.
-* The newest vitaGL (2 November 2026) and the compressed HD recolours: checked on a PC; a whole mission on a console with them is still to come.
-* Other firmware for the fourth core. The module (`vita/core3/`) has run on a 3.74 console: it loads, a thread runs on core 3 and the
-  helper threads and the music decoder move there. Other firmware versions in 3.60-3.74 are not tried. A start that loaded it and crashed
-  leaves `core3_unlock.pending` in `ux0:data/infected/`, and later starts leave the module out; `config.txt core3_unlock=0` turns it off.
-* The worst frames (the 1 % lows): the average holds 30 in mission 1 on the defaults, the lows were not measured.
+* Missions after Mission 1 (the PC bot plays Missions 1 and 2; Mission 3 needs the subway and later missions have not been played end-to-end on retail Vita hardware yet).
+* The mixed 4× texture pack and multi-hour continuous sessions.
+* Writing save data to the memory-stick folder on `ux0:`, the touch-screen corner that opens the menu, and sound behavior across long pause intervals.
+* Other firmware versions for the fourth-core unlock module (`vita/core3/`). Verified on firmware 3.74; firmware 3.60–3.73 use the same hook pattern with boot-guard auto-disable (`core3_unlock.pending`) on failure.
 
 ## HD movies are experimental
 

@@ -1,71 +1,54 @@
 # What's New
 
-## Version 1.1 — (unreleased)
+## Version 2.0 — The 60 FPS, 2× Hardware MSAA, Twin-Stick & Zero-PC AOT Release
+
+**Nearly double the frame rate at native `960×544` with `2× Hardware MSAA`, true Twin-Stick shooter controls, real-Vita PGO in `infected-build`, and a brand-new reusable Zero-PC On-Vita ARMv7+NEON AOT compiler.**
+
+### 60 FPS Pipeline & Graphics Upgrades (Rounds 4–5)
+- **Nearly 60 FPS on retail PS Vita hardware at full `960×544` + `2× Hardware MSAA` + smooth `GL_LINEAR` + HD `2×` textures:**
+  - **Mission 1 (`100%`):** **`58.8 fps` avg** (`low1% = 51.6`, `guest = 11.4 ms`) — up from v1.x's 30 fps cap (36 fps CPU ceiling).
+  - **Heavy Horde (`200%` enemy density & view distance):** **`58.5 fps` avg** with `2× HW MSAA` and HD `2×` textures active.
+- **GPU Hardware Skinning:** Character skeletal skinning now executes directly in the SGX543 vertex shader instead of on the CPU (`vertex decode = 0.0 ms`).
+- **4-Way Static VBO Cache:** Eliminates redundant per-frame vertex buffer uploads for static world and prop geometry.
+- **Direct FBO 0 `2× Hardware MSAA` & Glow Elision:** Renders directly to FBO 0 with hardware multisampling (`2× HW MSAA` is now the default anti-aliasing mode) and skips zero-contribution glow passes.
+- **169 Harvested Shaders in `VGXPACK1` (`shaders.vgxpack`):** Packs all 169 real-Vita harvested shaders into a single archive (`< 0.2 s` RAM warm-up) with 217 pre-linked variants (`variants.txt`) for zero mid-gameplay shader compile stalls.
+- **Zero-Alloc 2-Owner Slab Arena, Core 3 Offload & Native Math/VFPU Hooks:** Offloads helper/audio/media/I/O work to Core 3, replaces per-draw heap allocations with a lock-free 2-owner Core 2/Core 1 slab arena, eliminates dynamic allocations in `GeListTable` and `WaiterList`, and adds 37+ native VFPv3-D32/softfp/libm hooks + fast VFPU lowerings.
+
+### Zero-PC Vita-Only Direct AOT Compiler (PortableKit Patch `0098`, `INFECTED_AOT_ONLY=ON`)
+- **Play without building on a PC:** Ships a **3.6 MiB zero-game-code VPK** (`vita/app/build.sh --aot-only`) that compiles `BOOT.BIN` directly on the PS Vita into ARMv7 + VFPv3-D32 + 128-bit NEON machine code via `ur0:tai/kubridge.skprx` (default static-recomp builds keep **zero `kubridge` dependency**).
+- **Real-Vita AOT Performance:**
+  - **Mission 1 (`100%`):** **`55.0 fps` avg** (peaking **`58.7 fps`**, `guest = 16.5 ms`) — **93.5% of GCC 15 PGO+LTO speed** (`2.41×` guest CPU speedup over initial AOT).
+  - **Heavy Horde (`200%`, 16 simultaneous infected):** **`55.6 fps` active 70 s avg** (peaking **`60.0 fps` locked**, `low1% = 50.9`, `guest = 15.7 ms`; `53.3 fps` across all 75 s including final reload screen).
+- **Fast Compile & Instant Cached Boots:** Cold-compiles all 9,577 functions (`5,837` inlined call sites, `187` jump tables, `44` native hooks, `924` zero-stall NEON VFPU ops, only `4` VFPU fallbacks) into `7.03 MiB` in **`10.80 s`**, then reloads from CRC32-verified relocatable `PKAOT001` disk cache in **`1.00 s`** (`1,001 ms`) across ASLR slides.
+- **Compiler Architecture (Reusable across future PortableKit PSP ports):** Interprocedural `FuncSummary` fixed-point pass, loop-weighted cross-block pinned GPRs & `HostBase`s in `r4..r7`, `ConstPageBase` global-page caching, `RegCache`-integrated `lv.q`/`sv.q`/`lvs`/`svs`/`mtv`/`mfv`, zero-transpose dual-path NEON `vmmul`, pure-NEON column-linear `vtfm`/`vhtfm`, non-branch-target fallthrough cache carry (`flush_dirty_keep_clean`), shared out-of-line `indirect_slow_helper` (-1.37 MiB code size), multi-instruction gap + CFG-aware dead `fcr31` FPU compare-branch fusion, and bundled numeric hot-function profile (`app0:aot_profile.txt`, 849 entries, zero game code).
+
+### Cross-OS Real-Vita PGO in `builder/` (`infected-build`)
+- Synced all Round 5 recompiler optimizations into the Go `builder/leangen/` emitter.
+- Wired real-Vita `.gcda` PGO profiles and `order.ld` section ordering into `builder/kit/` and `builder/cmd/infected-build/` using bare `-fprofile-use` (works identically across Windows, macOS, and Linux; `--fast` cleanly skips LTO, PGO, and `order.ld`).
+
+### Modern Twin-Stick Controls & Polish
+- **True 360° Right-Stick Camera** in Modern layout (`infected_controls.cpp`), configurable Auto-Fire, sensitivity, deadzone, invert-Y, and **Rear Touch / PS TV L2+R2** weapon cycling (`CONTROLS.md`).
+- **Hardened Stability:** Boot-guard safe mode, `%z` printf static linter (`check_printf_args.py`), VPK closure gate (`checkvpk_closure.py`), LiveArea sync, Ad-Hoc stub/networking updates, and **`psp2core delta = 0`** across all verified hardware soak runs.
+
+---
+
+## Version 1.1 — November 2026
 
 **The install update.** Your own disc in, a finished game on your Vita out, in about 10 minutes, and smoother pictures with nothing to set.
 
 **Easier install**
-- The CBOC Vita Installer (version 2.0) now builds Infected on your own computer from your own disc. Pick the disc, press **Allow**, and it downloads a 40-50 MB builder once, builds the game in about 10 minutes (9 to 9.5 minutes on a slow 2-core PC; faster on most computers) and sends it to your Vita. Nothing is uploaded, and there is no terminal, Python or SDK.
-- It runs on Windows 64-bit, macOS (10.13 and newer on Intel, 11 and newer on Apple silicon) and Linux 64-bit.
-- It checks your disc the moment you pick it and says so plainly: wrong version, damaged copy, or a CSO/PBP file.
-- **Prepare your Vita** installs ShaRKBR33D, which gets the optional shader compiler (it needs Wi-Fi on the Vita).
-- Other computers (32-bit or ARM Windows, ARM Linux) can build on another machine and pick the finished `infected.vpk`.
-- Not using the installer? The release has the same builder for each system, `infected-build`: drag your ISO onto it on Windows, or run `infected-build Infected.iso`, and it writes `infected.vpk`. Every system makes the byte-identical game.
+- The CBOC Vita Installer (version 2.0) builds Infected on your own computer from your own disc on Windows 64-bit, macOS (Intel & Apple silicon), and Linux 64-bit, with instant disc validation and one-click VitaShell deployment.
+- Standalone `infected-build` CLI / drag-and-drop produces a byte-identical `infected.vpk` across all three operating systems.
 
-**Smoother play**
-- **Auto anti-aliasing is the new default.** FXAA is on while the GPU has room and switches off for heavy moments; as a last step the 3D scene is drawn at 85% for a few seconds while the HUD stays sharp. The menu shows **Auto (on)** or **Auto (off)**.
-- **A lighter FXAA:** 5 to 7 screen reads instead of 9, and about half the shader maths. On a real Vita, mission 1 with FXAA and the 2x textures held 30 fps (give or take 1) for 164 of 181 seconds; 1.0's FXAA ran at 21 to 30, mostly in the mid-20s.
-- The PSP's alpha test is skipped wherever it can't fail: draws covering 71% of the alpha-tested area, against 46% before, with a pixel-identical picture.
-- Recoloured HD textures are stored compressed: 8 times less memory for them, and 2.4 times less HD texture memory overall in a mission-1 sample (7.8 to 3.3 MB).
-- The latest vitaGL (2 November 2026).
-- Players coming from 1.0 who never changed a setting move to Auto by themselves; anyone who changed settings keeps their anti-aliasing as it was.
+**Smoother play & stability**
+- Auto anti-aliasing default and lighter 5–7 tap FXAA (`30 fps` for 164/181 s on Vita).
+- Expanded alpha-test elision (71% of alpha-tested area) and 8× smaller compressed recolored HD textures (7.8 MB → 3.3 MB).
+- Automatic PSVshellPlus `500 MHz` profile (`495 MHz` measured on Vita), background async logging, clean sleep/wake recovery, ISO read-ahead cache, title art boot screens, and full 18-row / 46-value settings menu test pass.
 
-**500 MHz**
-- With the PSVshellPlus plugin installed, the game sets up its own 500 MHz profile and never overwrites one of yours. It takes effect from the next start.
-- The CPU clock row shows the clock it measured (495 MHz on a real Vita, 1 November 2026).
-
-**Since 6 November**
-- Fewer crashes and hitches: the log is written in the background, and the game's file reading and writing no longer trip over each other. Saves and settings are replaced safely, even where the memory card refuses to rename a file.
-- The screen stays on during movies and attract loops: the game now tells the Vita it is still in use.
-- Sleep and wake are handled: after the Vita wakes, the clock, the disc image, the sound and the fourth core are checked and brought back by themselves.
-- Smoother sound: a gap in the audio no longer clicks, and the sound keeps a little more in reserve on a Vita that has been falling behind.
-- Disc read-ahead: the game reads its disc image through a cache and a helper that reads ahead, so loading is steadier.
-- Title art on the loading screens: the start-up and error screens use the disc's own pictures.
-- GPU savings with the same picture: blending is switched off where it cannot change a pixel, and every effect target is made at start instead of in the middle of play.
-
-**Fixes**
-- The HD textures row no longer shows greyed out at start.
-- Plain boot-screen messages if the shader compiler or memory is missing.
-- Every one of the 18 menu rows and 46 values was tested.
-
-Everything above is on by default for players who never open Settings. The full engineering record is in [docs/STATUS.md](docs/STATUS.md) and [vita/LOG.md](vita/LOG.md).
+---
 
 ## Version 1.0 — October 23, 2026
 
-**The first public version.** The whole game runs natively on the Vita, at a steady 30 fps.
+**The first public version.** Native PS Vita port running Mission 1 at a steady 30 fps across all 4 CPU cores with full `960×544` rendering, optional `2×`/`4×` HD texture packs, Modern/Classic controls, and live in-game settings menu.
 
-**Smoother play**
-- A steady 30 fps in mission 1 on the default settings, measured on a real PS Vita.
-- All four of the Vita's CPU cores at work. The game unlocks the fourth one by itself, with nothing extra to install.
-- Music and voices are decoded ahead of time on a spare core, leaving the game's own core free for the game.
-- The game's code is built as one optimized program.
-- Shaders are prepared during the opening logos, so the game doesn't pause the first time an effect appears.
-- Effects the game has faded out completely are skipped instead of drawn.
-- Frame skip: if the drawing falls behind, the action and the sound keep their pace.
-- Optional 500 MHz CPU mode with a PSVshellPlus profile.
-
-**Better picture**
-- Full 960x544 rendering with smooth texture filtering and mipmaps.
-- Optional HD texture packs (2x, or a mixed 4x) made from your own disc, switched live from the menu.
-- Optional FXAA or MSAA anti-aliasing, per-pixel lighting and double-resolution glow effects.
-- HUD icons and button glyphs are enlarged as pixel art instead of being blurred.
-
-**Controls and gameplay**
-- A settings menu that opens any time: hold SELECT + START, or tap the top-right corner of the screen.
-- A Modern layout: R fires (hold for automatic fire), L locks on, and the right stick opens the map. Classic keeps the PSP layout.
-- Optional higher enemy density (up to 200 %) and view distance (up to 200 %).
-
-**Under the hood**
-- Built from your own disc on a PC (1.1 does this for you in about 10 minutes). RetroFlow cover art is set up automatically, and you can use your own bubble art.
-
-The full engineering record, with every measurement and its date, is in [docs/STATUS.md](docs/STATUS.md) and the logs in [docs/history/](docs/history).
+The full engineering record is in [docs/STATUS.md](docs/STATUS.md), [vita/LOG.md](vita/LOG.md), and [docs/history/](docs/history/).

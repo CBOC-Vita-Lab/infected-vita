@@ -1,70 +1,52 @@
-Infected for PS Vita - Version 1.1
-==================================
+Infected for PS Vita - Version 2.0 (60 FPS + 2x HW MSAA + Twin-Stick)
+======================================================================
 
-Thanks for trying the native Vita port of Infected! It runs the game
-directly on the Vita (no emulator) at 30 frames a second, and the
-CBOC Vita Installer puts it on your Vita from your own disc in about
-10 minutes.
-
-
-What you need
--------------
-- A Vita or PS TV with HENkaku or Enso, and VitaShell
-- The CBOC Vita Installer (version 2.0 or newer), for Windows 64-bit,
-  macOS (10.13+ on Intel, 11+ on Apple silicon) or Linux 64-bit:
-  https://github.com/CBOC-Vita-Lab/vita-installer/releases/latest
-- Your own Infected disc image: US version, ULUS-10054, 1.02 (.iso)
-- About 1 GB of free disk space on the computer while it builds
-
-There is no ready-made game to download: the package contains code
-translated from your disc, so the installer builds it on your own
-computer. Nothing is uploaded.
+Thanks for trying the native PS Vita port of Infected! It compiles the
+game directly to native ARMv7 + NEON code (no emulator) and runs at up
+to 60 fps at full 960x544 with 2x Hardware MSAA, HD 2x textures, and
+true Modern Twin-Stick shooter controls across all 4 Vita CPU cores.
 
 
-Install in five steps
----------------------
-1. Dump your UMD. A Vita has no UMD drive, so use a PSP 1000, 2000 or
-   3000 with custom firmware such as ARK: put the UMD in, press SELECT
-   on the home screen for the VSH menu, set USB Device to "UMD Disc",
-   open Settings > USB Connection, and copy the .iso to your computer.
-   (CSO and PBP files do not work.)
-2. Open the installer on your computer and VitaShell on your Vita
-   (press SELECT in VitaShell so the installer can find it).
-3. Pick Infected and choose your .iso. The installer checks it at once.
-4. Press Install, then Allow. It downloads the builder (40-50 MB, once),
-   builds the game in about 10 minutes and sends it to your Vita.
-5. Open the Infected bubble on the Vita's home screen.
+Two ways to install (both use your own Infected .iso)
+-----------------------------------------------------
+You need a Vita or PS TV with HENkaku or Enso, VitaShell, and your own
+US Infected disc image (ULUS-10054, 1.02, .iso — CSO/PBP unsupported).
 
-If the installer offers "Prepare your Vita", that installs ShaRKBR33D
-(it needs Wi-Fi on the Vita) for the optional shader compiler.
+OPTION 1 — PC-Built Native VPK (58.8 fps avg, zero extra plugins)
+  1. Open CBOC Vita Installer (v2.0+) on Windows, macOS, or Linux:
+     https://github.com/CBOC-Vita-Lab/vita-installer/releases/latest
+     (or use the standalone infected-build CLI: infected-build Infected.iso)
+  2. Open VitaShell on your Vita and press SELECT.
+  3. Pick Infected, select your .iso, and press Install -> Allow.
+     Builds with real-Vita GCC 15 PGO + LTO + 169 harvested shaders and
+     sends everything to your Vita automatically.
+  4. Launch the Infected bubble on the LiveArea home screen.
 
-
-Another way
------------
-The release also has the same builder for each computer, infected-build.
-On Windows drag your .iso onto it; elsewhere run: infected-build Infected.iso
-It writes infected.vpk. Copy that to the Vita and install it in VitaShell,
-or choose it in the installer. Then copy your ISO into ux0:data/infected/
-(the installer does this for you). Details: INSTALL.md
-
-
-Updating
---------
-Install the new version the same way, or install the new VPK over the
-old one. Your saves and settings stay.
+OPTION 2 — Zero-PC Vita-Only AOT VPK (55.0 fps avg / 60.0 fps peak)
+  No PC build required — the 3.6 MiB VPK contains zero game code and
+  compiles BOOT.BIN directly on your PS Vita!
+  1. Install kubridge.skprx to ur0:tai/kubridge.skprx, add it under
+     *KERNEL in ur0:tai/config.txt, and reboot your Vita.
+  2. Install infected-aot.vpk in VitaShell.
+  3. Copy your Infected.iso to ux0:data/infected/Infected.iso.
+  4. Launch the Infected bubble. First boot compiles in ~10.8 seconds;
+     every boot after reloads from disk cache in 1.00 second!
 
 
 While you play
 --------------
+- Move: Left stick | 360 camera: Right stick (Modern Twin-Stick default)
+- Fire: R (with Auto-Fire option) | Lock-on & strafe: L
+- Viral gun: Square | Weapon swap: Rear Touch (or L2/R2 on PS TV)
 - Settings menu: hold SELECT + START, or tap the top-right corner
-- Leave the game: hold START + SELECT + L + R for a second
-- Fire with R, lock on with L, map on the right stick (Modern layout)
+- Clean exit: hold START + SELECT + L + R for one second
 
 
-Have fun
---------
+More information
+----------------
 Install details ......... INSTALL.md
 Every setting ........... SETTINGS.md
 Controls ................ CONTROLS.md
-Sharper textures ........ HD-TEXTURES.md (optional, takes hours on a PC)
+Sharper textures ........ HD-TEXTURES.md (optional 2x / 4x packs)
+Hardware benchmarks ..... docs/STATUS.md
 Known issues ............ KNOWN-ISSUES.md

@@ -65,7 +65,7 @@ vita/scripts/build-sysroot.sh                 # builds them into vita/sysroot (n
 
 * `get-portablekit.sh` clones upstream [PortableKit](https://github.com/TeamGDB/PortableKit) at the commit the port was written on and
   applies `patches/portablekit/`. It checks that the result is exactly the tree the patches were made from.
-* `fetch-third-party.sh` takes every source at a pinned commit or checksum (`vita/LOG.md` lists them) and applies the four small vitaGL
+* `fetch-third-party.sh` takes every source at a pinned commit or checksum (`vita/LOG.md` lists them) and applies the vitaGL
   patches in `vita/scripts/patches/`.
 * `build-sysroot.sh` is safe to run again (it skips what is built). Its flags and the reasons for them are in `vita/LOG.md` and
   `vita/VITAGL_NOTES.md`. Add `--all` for the extra vitaGL variants and the threaded FFmpeg, which only the self-test and measurement
@@ -116,7 +116,10 @@ The result is **`dist/infected.vpk`** (and `dist/infected.elf`, the unstripped p
 | Option | What it does |
 | --- | --- |
 | `--art DIR` | Use these bubble and RetroFlow pictures instead of the original artwork that `vita/vita/assets/gen_bubble.py` draws. Make `DIR` with `art_from_disc.py` or `art_from_image.py` (below). |
-| `--shader-cache DIR` | Ship precompiled shaders. Optional: without them the game compiles each shader the first time it is drawn. `DIR` is the `shader_cache` folder of an earlier run (`ux0:data/infected/shader_cache`, filled fastest with `prewarm_shaders=1`, see `vita/README-VITA.md`); it has to hold `v3/` (the vitaGL this port builds with): a `v2/` cache from a 1.0 build goes through `vita/scripts/shader-cache-to-v3.sh SRC DST` first. |
+| `--shader-cache DIR` | Ship precompiled shaders packed as `shaders.vgxpack` (`VGXPACK1`). Optional: without them the game compiles each shader the first time it is drawn. `DIR` is the `shader_cache` folder of an earlier run (`ux0:data/infected/shader_cache`, filled fastest with `prewarm_shaders=1`, see `vita/README-VITA.md`). |
+| `--aot-only` | Build the **Zero-PC On-Vita AOT** VPK (`INFECTED_AOT_ONLY=ON`) with zero translated game code. Requires no `--lean-lib`; bundles `app0:aot_profile.txt` and compiles the player's `infected.iso` directly on the Vita using `ur0:tai/kubridge.skprx`. |
+| `--pgo-use DIR` | Apply a real-Vita `.gcda` PGO profile directory during static-recompiled builds (`-fprofile-use`). |
+| `--order-file FILE` | Pass a linker section-ordering script (`order.ld`) to group hot functions tightly in I-cache. |
 | `--heap-mib N`, `--vitagl`, `--ffmpeg`, `--attr2` | Memory split and library variants. The defaults are the ones the measurements in `docs/STATUS.md` were made with. |
 | `--clean` | Start the CMake build directory again. |
 
