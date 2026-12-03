@@ -32,8 +32,11 @@ endif()
 set(VITA_SYSROOT "${_sysroot_default}" CACHE PATH "sysroot with vitaGL, FFmpeg, vitaShaRK, SceShaccCgExt, taiHEN stubs, math-neon (vita/scripts)")
 set(VITAGL_VARIANT "release" CACHE STRING "vitaGL library variant: release|debug|fast|store")
 set(FFMPEG_VARIANT "nopt" CACHE STRING "FFmpeg variant: nopt | pt")
+option(INFECTED_AOT_ONLY "Build zero-game-code Vita-only AOT VPK (compiles MIPS on-device via kubridge; no liblean_vita.a)" OFF)
 set(LEAN_LIB "" CACHE FILEPATH "the lean recompiled game library made from your own disc (recomp/build_lib.sh vita; build.sh --lean-lib FILE)")
-if(NOT LEAN_LIB)
+if(INFECTED_AOT_ONLY)
+  set(LEAN_LIB "")
+elseif(NOT LEAN_LIB)
   message(FATAL_ERROR "LEAN_LIB is not set. The recompiled game library is made from your own copy of the game: see docs/BUILDING.md (build.sh --lean-lib FILE).")
 endif()
 set(VITA_ATTRIBUTE2 "12" CACHE STRING "param.sfo ATTRIBUTE2 (extended memory mode); 0 = retail memory")
@@ -60,7 +63,14 @@ else()
   message(FATAL_ERROR "VITAGL_VARIANT must be release|debug|fast|store|profile")
 endif()
 set(FFMPEG_ROOT "${VITA_SYSROOT}/ffmpeg-${FFMPEG_VARIANT}/ffmpeg-vita")
-foreach(f "${VITA_SYSROOT}/lib/libvitaGL${VGL_SUFFIX}.a" "${FFMPEG_ROOT}/lib/libavcodec.a" "${FFMPEG_ROOT}/lib/libavutil.a" "${LEAN_LIB}")
+set(_required_libs
+  "${VITA_SYSROOT}/lib/libvitaGL${VGL_SUFFIX}.a"
+  "${FFMPEG_ROOT}/lib/libavcodec.a"
+  "${FFMPEG_ROOT}/lib/libavutil.a")
+if(NOT INFECTED_AOT_ONLY)
+  list(APPEND _required_libs "${LEAN_LIB}")
+endif()
+foreach(f ${_required_libs})
   if(NOT EXISTS "${f}")
     message(FATAL_ERROR "missing ${f}")
   endif()
@@ -87,10 +97,21 @@ set(PORTABLEKIT_BUILD_RUNTIME_LIBRARY ON CACHE BOOL "" FORCE)
 set(PSPRECOMP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(PSPRECOMP_CCACHE OFF CACHE BOOL "" FORCE)
 set(PSPRECOMP_BUILD_LOCK OFF CACHE BOOL "" FORCE)
+if(INFECTED_AOT_ONLY)
+  set(PORTABLEKIT_ARM_AOT ON CACHE BOOL "" FORCE)
+  set(PORTABLEKIT_VITA_KUBRIDGE ON CACHE BOOL "" FORCE)
+else()
+  set(PORTABLEKIT_ARM_AOT OFF CACHE BOOL "" FORCE)
+  set(PORTABLEKIT_VITA_KUBRIDGE OFF CACHE BOOL "" FORCE)
+endif()
 # newlib hides the POSIX 2008 names (strnlen, ...) under -std=c++20 unless _GNU_SOURCE is set; g++ on Linux defines it itself.
 add_compile_definitions(_GNU_SOURCE)
 add_subdirectory("${PORTABLEKIT_DIR}" portablekit_fw EXCLUDE_FROM_ALL)
 set(PK "${PORTABLEKIT_DIR}")
+if(INFECTED_AOT_ONLY)
+  target_include_directories(psprecomp_core PRIVATE "${VITA_TREE}/scripts")
+  target_compile_options(psprecomp_core PRIVATE -O3)
+endif()
 
 # pk_runtime holds hle_media.cpp / the decoders, which choose their backend by macro: the GLES2 renderer and FFmpeg.
 set(PK_DEFS PORTABLEKIT_HAS_FFMPEG=1)
@@ -270,10 +291,16 @@ target_compile_definitions(infected PRIVATE ${PK_DEFS}
 if(VITAGL_VARIANT STREQUAL "debug")
   target_compile_definitions(infected PRIVATE INFECTED_VGL_DEBUG=1)
 endif()
+if(INFECTED_AOT_ONLY)
+  target_compile_definitions(infected PRIVATE INFECTED_AOT_ONLY=1)
+endif()
 target_include_directories(infected PRIVATE
   "${PK}/host" "${PK}/third_party" "${PK}/include" "${PROJ_ROOT}/port/host"
   "${VITA_TREE}/platform" "${VITA_SYSROOT}/include"
   "${CMAKE_BINARY_DIR}/generated_nids" "${CMAKE_BINARY_DIR}/generated_version" src)
+if(INFECTED_AOT_ONLY)
+  target_include_directories(infected PRIVATE "${VITA_TREE}/scripts")
+endif()
 
 # the Vita platform layer (vitaGL, pad, audio pump, clocks, memory, files, log)
 add_library(infected_platform_vita STATIC
@@ -296,8 +323,10 @@ endif()
 # The lean library: g_lean_entry is only a WEAK reference of the runtime (exec.cpp), which does not pull an archive member by itself,
 # so the table is forced in with -u, and --whole-archive is not needed (every thunk is reached through the table).
 # Preserve VitaSDK startup symbols under -Wl,--gc-sections.
+if(NOT INFECTED_AOT_ONLY)
+  target_link_options(infected PRIVATE "LINKER:-u,g_lean_entry" "LINKER:-u,g_lean_entry_count")
+endif()
 target_link_options(infected PRIVATE
-  "LINKER:-u,g_lean_entry" "LINKER:-u,g_lean_entry_count"
   "LINKER:-u,_newlib_heap_size_user"
   "LINKER:-u,sceUserMainThreadName"
   "LINKER:-u,sceUserMainThreadPriority"
@@ -323,7 +352,7 @@ endif()
 # objects carry GIMPLE; the rest of the application is linked as before.
 option(INFECTED_LEAN_LTO "LEAN_LIB holds LTO objects" OFF)
 set(INFECTED_LTO_JOBS "2" CACHE STRING "Parallel LTO link jobs (-flto=<val>; kit_tool.py rewrites this to {jobs})")
-if(INFECTED_LEAN_LTO)
+if(INFECTED_LEAN_LTO AND NOT INFECTED_AOT_ONLY)
   # -frandom-seed: without a fixed seed GCC seeds the LTO partitions from the clock/temporary names, and two links of the same
   # objects differ in a few hundred bytes of code (builder/kit proves the kit's link is byte-identical to this one).
   target_link_options(infected PRIVATE -flto=${INFECTED_LTO_JOBS} -flto-partition=balanced -frandom-seed=infected -O3 -fno-math-errno -ffp-contract=off
@@ -373,16 +402,87 @@ target_link_options(infected PRIVATE
 add_custom_command(TARGET infected POST_BUILD
   COMMAND sh -c "if ${CMAKE_NM} \"$1\" | grep -E '^ +w (pthread_|sched_)'; then echo 'error: pthread functions above are weak and undefined: add them to the -u list (vita/app/CMakeLists.txt)'; exit 1; fi" sh "$<TARGET_FILE:infected>"
   VERBATIM)
+set(_lean_link_libs "${LEAN_LIB}" pk_runtime)
+set(_kubridge_link_libs "")
+if(INFECTED_AOT_ONLY)
+  set(_lean_link_libs "")
+  set(KUBRIDGE_STUBS_DIR "${CMAKE_CURRENT_BINARY_DIR}/kubridge_stubs")
+  set(KUBRIDGE_IMPORTS_YML "${KUBRIDGE_STUBS_DIR}/kubridge_imports.yml")
+  set(KUBRIDGE_STUB_LIB "${KUBRIDGE_STUBS_DIR}/libkubridge_stub.a")
+  set(KUBRIDGE_GEN_SCRIPT "${KUBRIDGE_STUBS_DIR}/gen_kubridge_stub.py")
+  file(MAKE_DIRECTORY "${KUBRIDGE_STUBS_DIR}")
+  file(WRITE "${KUBRIDGE_GEN_SCRIPT}" [=[
+import glob, hashlib, os, re, struct, subprocess, sys
+
+exports_yml, imports_yml, stubs_dir, stub_lib, vitasdk, ar_bin, ranlib_bin = sys.argv[1:8]
+txt = open(exports_yml, encoding="utf-8").read()
+nid = struct.unpack(">I", hashlib.sha256(b"kubridge").digest()[:4])[0]
+funcs = re.findall(r"-\s+(\w+)\s*:\s*(0x[0-9a-fA-F]+)", txt)
+if not funcs:
+    raise SystemExit(f"no functions parsed from {exports_yml}")
+
+with open(imports_yml, "w", encoding="utf-8") as f:
+    f.write(
+        "modules:\n"
+        "  kubridge:\n"
+        "    nid: 0x28b303e2\n"
+        "    libraries:\n"
+        "      kubridge:\n"
+        f"        nid: 0x{nid:08x}\n"
+        "        kernel: false\n"
+        "        version: 0x1\n"
+        "        functions:\n"
+    )
+    for name, fnid in funcs:
+        f.write(f"          {name}: {fnid}\n")
+
+for old in glob.glob(os.path.join(stubs_dir, "*.S")) + glob.glob(os.path.join(stubs_dir, "*.o")):
+    os.remove(old)
+if os.path.exists(stub_lib):
+    os.remove(stub_lib)
+
+libs_gen = os.path.join(vitasdk, "bin", "vita-libs-gen-2")
+subprocess.check_call([libs_gen, f"-yml={imports_yml}", f"-output={stubs_dir}"])
+
+as_bin = os.path.join(vitasdk, "bin", "arm-vita-eabi-as")
+objs = []
+for s_file in sorted(glob.glob(os.path.join(stubs_dir, "*.S"))):
+    o_file = s_file[:-2] + ".o"
+    subprocess.check_call([as_bin, "--defsym", "GEN_WEAK_EXPORTS=0", s_file, "-o", o_file])
+    objs.append(o_file)
+if not objs:
+    raise SystemExit(f"vita-libs-gen-2 produced no .S stubs in {stubs_dir}")
+
+subprocess.check_call([ar_bin, "cru", stub_lib, *objs])
+subprocess.check_call([ranlib_bin, stub_lib])
+]=])
+  add_custom_command(OUTPUT "${KUBRIDGE_STUB_LIB}"
+    COMMAND python3 "${KUBRIDGE_GEN_SCRIPT}"
+      "${VITA_TREE}/scripts/kubridge_exports.yml"
+      "${KUBRIDGE_IMPORTS_YML}"
+      "${KUBRIDGE_STUBS_DIR}"
+      "${KUBRIDGE_STUB_LIB}"
+      "${VITASDK}"
+      "${CMAKE_AR}"
+      "${CMAKE_RANLIB}"
+    DEPENDS "${VITA_TREE}/scripts/kubridge_exports.yml" "${KUBRIDGE_GEN_SCRIPT}"
+    COMMENT "Generating kubridge stub library (libkubridge_stub.a)"
+    VERBATIM)
+  add_custom_target(kubridge_stub_gen DEPENDS "${KUBRIDGE_STUB_LIB}")
+  add_dependencies(infected kubridge_stub_gen)
+  set(_kubridge_link_libs "${KUBRIDGE_STUB_LIB}")
+endif()
+
 target_link_libraries(infected PRIVATE
   pk_runtime
   infected_platform_vita
-  "${LEAN_LIB}"
-  pk_runtime            # the runtime and the lean library reference each other (g_cpu, pk_hle_call <-> thunks)
+  ${_lean_link_libs}
   psprecomp_core
   vitaGL${VGL_SUFFIX}
   vitashark
   SceShaccCgExt
   taihen_stub
+  ${_kubridge_link_libs}
   mathneon
   avcodec
   avutil
@@ -447,6 +547,12 @@ if(INFECTED_SHADER_VARIANTS AND EXISTS "${INFECTED_SHADER_VARIANTS}")
   list(APPEND SHADER_CACHE_FILES FILE "${INFECTED_SHADER_VARIANTS}" "shader_cache/variants.txt")
   message(STATUS "shader variants: ${INFECTED_SHADER_VARIANTS} goes into the VPK as shader_cache/variants.txt")
 endif()
+set(AOT_PROFILE_FILES "")
+set(INFECTED_AOT_PROFILE "${CMAKE_CURRENT_SOURCE_DIR}/aot_profile.txt" CACHE FILEPATH "hot-function ordering profile (guest_pc heat; no game code) for INFECTED_AOT_ONLY")
+if(INFECTED_AOT_ONLY AND INFECTED_AOT_PROFILE AND EXISTS "${INFECTED_AOT_PROFILE}")
+  list(APPEND AOT_PROFILE_FILES FILE "${INFECTED_AOT_PROFILE}" "aot_profile.txt")
+  message(STATUS "aot profile: ${INFECTED_AOT_PROFILE} goes into the VPK as aot_profile.txt")
+endif()
 set(RETROFLOW_FILES "")
 foreach(kind COVERS BACKGROUNDS)
   string(TOLOWER "${kind}" _k)
@@ -473,7 +579,8 @@ vita_create_vpk(infected.vpk ${VITA_TITLEID} infected.self
   FILE ${LIVEAREA_DIR}/sce_sys/livearea/contents/startup.png sce_sys/livearea/contents/startup.png
   FILE ${LIVEAREA_DIR}/sce_sys/livearea/contents/template.xml sce_sys/livearea/contents/template.xml
   ${RETROFLOW_FILES}
-  ${SHADER_CACHE_FILES})
+  ${SHADER_CACHE_FILES}
+  ${AOT_PROFILE_FILES})
 add_dependencies(infected.vpk-vpk core3_module)
 if(_shader_pack_target)
   add_dependencies(infected.vpk-vpk ${_shader_pack_target})

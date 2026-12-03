@@ -52,6 +52,11 @@
 #include "psprecomp/elf32.hpp"
 #include "psprecomp/guest_memory.hpp"
 #include "psprecomp/runtime.hpp"
+#if defined(INFECTED_AOT_ONLY)
+#include "psprecomp/arm_aot.hpp"
+#include "psprecomp/exec.hpp"
+#include "psprecomp/sha256.hpp"
+#endif
 #include "gpu/ge_worker.hpp"
 #include "gpu/split_renderer.hpp"
 #include "hle/hle_common.hpp"
@@ -63,6 +68,67 @@ extern "C" void lean_init_hooks_from_env(void) __attribute__((weak));
 extern "C" void infected_pgo_shutdown(void) __attribute__((weak));
 
 namespace {
+
+#if defined(INFECTED_AOT_ONLY)
+psprecomp::arm_aot::AotProgram g_aot_program;
+
+struct AotHookDef {
+    std::uint32_t guest_pc;
+    const char* name;
+};
+
+constexpr AotHookDef kInfectedAotHooks[] = {
+    // 7 libc/util
+    {0x08A2F228u, "memcpy"},
+    {0x08A2F47Cu, "strcmp"},
+    {0x08A2F2FCu, "memset"},
+    {0x08A2F53Cu, "strlen"},
+    {0x08A2F4B0u, "strcpy"},
+    {0x08987248u, "memzero_check"},
+    {0x08A24A98u, "highbit9"},
+    // 16 softfp/div64
+    {0x08A3C0CCu, "muldf3"},
+    {0x08A3CB0Cu, "truncdfsf2"},
+    {0x08A3BFF0u, "adddf3"},
+    {0x08A3BC5Cu, "extendsfdf2"},
+    {0x08A3C058u, "subdf3"},
+    {0x08A3C668u, "cmpdf2"},
+    {0x08A3C444u, "divdf3"},
+    {0x08A3C8E4u, "floatsidf"},
+    {0x08A3CA94u, "negdf2"},
+    {0x08A3C9C0u, "fixdfsi"},
+    {0x08A3B124u, "udivdi3"},
+    {0x08A3AB50u, "divdi3"},
+    {0x08A3C6C4u, "cmpdf2"},
+    {0x08A3C7D4u, "cmpdf2"},
+    {0x08A3C85Cu, "cmpdf2"},
+    {0x08A3C74Cu, "gtdf2"},
+    // 21 libm
+    {0x089B2598u, "sqrtf"},
+    {0x089B0294u, "cosf"},
+    {0x089B04D0u, "sinf"},
+    {0x089B03A4u, "fabsf"},
+    {0x089B1AA4u, "atan2f"},
+    {0x089B0F14u, "pow"},
+    {0x089B0004u, "fabs"},
+    {0x089B16ACu, "sqrt"},
+    {0x089B1C08u, "logf"},
+    {0x089B05E4u, "tanf"},
+    {0x089B1DACu, "powf"},
+    {0x089B0D38u, "log"},
+    {0x089B96E0u, "atanf"},
+    {0x089B0938u, "exp"},
+    {0x089B29E0u, "acos"},
+    {0x089B336Cu, "asin"},
+    {0x089B1834u, "acosf"},
+    {0x089B196Cu, "asinf"},
+    {0x089B0B7Cu, "fmod"},
+    {0x089B003Cu, "floor"},
+    {0x089B03BCu, "floorf"},
+};
+static_assert(sizeof(kInfectedAotHooks) / sizeof(kInfectedAotHooks[0]) == 44u,
+              "expected 44 native hook overrides");
+#endif
 
 struct EmbeddedNid {
     const char* library;
@@ -334,12 +400,110 @@ int main(int, char**) {
                 app::status::set_runtime(nullptr);
                 app::status::shutdown();
                 app::shutdown_platform_hooks();
+#if defined(INFECTED_AOT_ONLY)
+                psprecomp::exec_set_lean_table(nullptr, 0u);
+                g_aot_program.reset();
+#endif
             }
         } runtime_guard;
         for (const EmbeddedNid& entry : kEmbeddedNids) runtime.nids().add(entry.library, entry.nid, entry.name);
         (void)elf.load_and_relocate(runtime.memory(), load_base);
+#if defined(INFECTED_AOT_ONLY)
+        if (!psprecomp::arm_aot::ExecCodeBuffer::available()) {
+            static constexpr char kNoKubridge[] =
+                "kubridge.skprx is required for Vita-only AOT mode. "
+                "Install kubridge.skprx under *KERNEL in ur0:tai/config.txt and reboot.";
+            app::ui::boot_line("%s", kNoKubridge);
+            app::fatal("kubridge.skprx required", kNoKubridge);
+        }
+
+        psprecomp::arm_aot::AotCompileOptions aot_opts;
+        if (!app::cfg_bool("aot_no_cache", false)) {
+            char cache_path_buf[256];
+            if (plat::path_resolve(plat::Root::Data, "aot_cache_v1.bin", cache_path_buf, sizeof(cache_path_buf))) {
+                aot_opts.cache_path = cache_path_buf;
+            } else {
+                aot_opts.cache_path = "ux0:data/infected/aot_cache_v1.bin";
+            }
+        }
+        const std::string elf_hex =
+            !iso.boot_sha256.empty() ? iso.boot_sha256 : psprecomp::sha256_bytes(iso.boot_bin);
+        (void)psprecomp::arm_aot::parse_sha256_hex(elf_hex, aot_opts.elf_sha256);
+
+        aot_opts.enable_auto_hooks = app::cfg_bool("aot_auto_hooks", false);
+        aot_opts.analysis.enable_auto_hooks = aot_opts.enable_auto_hooks;
+        aot_opts.enable_leaf_inlining = !app::cfg_bool("aot_no_inline", false);
+        aot_opts.enable_rodata_folding = !app::cfg_bool("aot_no_rodata", false);
+        aot_opts.enable_neon_vfpu = !app::cfg_bool("aot_no_neon_vfpu", false);
+
+        if (!app::cfg_bool("aot_no_hooks", false)) {
+            aot_opts.hook_overrides.reserve(sizeof(kInfectedAotHooks) / sizeof(kInfectedAotHooks[0]));
+            for (const AotHookDef& hook : kInfectedAotHooks) {
+                aot_opts.hook_overrides.emplace(hook.guest_pc, hook.name);
+            }
+        }
+
+        char profile_path[256];
+        if (plat::file_exists(plat::Root::Data, "aot_profile.txt") &&
+            plat::path_resolve(plat::Root::Data, "aot_profile.txt", profile_path, sizeof(profile_path))) {
+            aot_opts.profile = psprecomp::arm_aot::load_aot_profile(profile_path);
+        } else if (plat::file_exists(plat::Root::App, "aot_profile.txt") &&
+                   plat::path_resolve(plat::Root::App, "aot_profile.txt", profile_path, sizeof(profile_path))) {
+            aot_opts.profile = psprecomp::arm_aot::load_aot_profile(profile_path);
+        }
+        if (!aot_opts.profile.empty()) {
+            plat::logf("[aot] loaded %u PGO heat entries from %s",
+                       (unsigned)aot_opts.profile.size(), profile_path);
+        }
+
+        std::uint32_t last_milestone = 0u;
+        aot_opts.progress_cb = [&last_milestone](std::uint32_t done, std::uint32_t total, const char* stage) {
+            const std::uint32_t milestone = done / 1000u;
+            if (done == 0u || done >= total || milestone != last_milestone) {
+                last_milestone = milestone;
+                plat::logf("[aot] %s: %u / %u functions", stage ? stage : "compile",
+                           (unsigned)done, (unsigned)total);
+                if (total > 0u) {
+                    char label[96];
+                    snprintf(label, sizeof(label), "AOT %s: %u / %u",
+                             stage ? stage : "compile", (unsigned)done, (unsigned)total);
+                    app::ui::boot_progress(static_cast<float>(done) / static_cast<float>(total), label);
+                    app::ui::present();
+                }
+            }
+        };
+
+        app::ui::boot_line("Compiling/loading on-device ARMv7 AOT code...");
+        psprecomp::arm_aot::AotCompileStats aot_stats{};
+        std::string aot_err;
+        if (!g_aot_program.compile_or_load(elf, runtime.memory(), load_base, aot_opts, &aot_stats, &aot_err)) {
+            app::ui::boot_progress(-1.0f, "");
+            app::ui::boot_line("AOT error: %s", aot_err.c_str());
+            app::fatal("On-device AOT failed", aot_err);
+        }
+        app::ui::boot_progress(-1.0f, "");
+        g_aot_program.install_into_exec();
+        plat::logf("[aot] loaded_from_cache=%d functions_compiled=%u inlined=%u jump_tables_recovered=%u hooks_applied=%u vfpu_fast=%u vfpu_fallback=%u code_bytes=%u rx_base=0x%08X total_ms=%u",
+                   aot_stats.loaded_from_cache ? 1 : 0,
+                   (unsigned)aot_stats.functions_compiled,
+                   (unsigned)aot_stats.functions_inlined_sites,
+                   (unsigned)aot_stats.jump_tables_recovered,
+                   (unsigned)aot_stats.hooks_applied,
+                   (unsigned)aot_stats.vfpu_fast_insns,
+                   (unsigned)aot_stats.vfpu_fallback_insns,
+                   (unsigned)aot_stats.code_bytes,
+                   (unsigned)reinterpret_cast<std::uintptr_t>(g_aot_program.code_base()),
+                   (unsigned)aot_stats.total_ms);
+        app::ui::boot_line("Executable loaded: entry 0x%08X, %u AOT functions (%s, %u KiB in %u ms)",
+                           (unsigned)elf.runtime_entry(load_base),
+                           (unsigned)aot_stats.functions_compiled,
+                           aot_stats.loaded_from_cache ? "cached" : "compiled",
+                           (unsigned)(aot_stats.code_bytes / 1024u),
+                           (unsigned)aot_stats.total_ms);
+#else
         psprecomp::register_generated_functions(runtime);   // no AOT corpus on the Vita: the lean library registers through g_lean_entry
         app::ui::boot_line("Executable loaded: entry 0x%08X, %lu recompiled functions", elf.runtime_entry(load_base), (unsigned long)runtime.function_count());
+#endif
 
         // ---- platform seams, scripted input, then the system (HLE, kernel, renderer)
         app::install_platform_hooks();

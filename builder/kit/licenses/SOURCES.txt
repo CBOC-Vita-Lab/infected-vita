@@ -54,7 +54,7 @@ The licence texts are in the licenses/ folder next to this file.
    PortableKit runtime and the PSP         https://github.com/TeamGDB/PortableKit                                      MIT (MIT-PortableKit.txt)
    re-implementation (libpk_runtime.a,     commit 33800c4060c53f3233e08f8ab2cc4590a0872063 plus the patches in
    the psprecomp_core objects, headers     patches/portablekit/ of this repository, applied by
-   in game/include)                        scripts/get-portablekit.sh (result tree b417e1e33b2be3eec02b4215478a4a194ad2db66)
+   in game/include)                        scripts/get-portablekit.sh (result tree 3c1789a8971f29440421f9d2b380e92bba8987e8)
    vitaGL (libvitaGL.a)                    https://github.com/Rinnegatamante/vitaGL                                    GPL-3.0 (GPL-3.0.txt,
                                            commit e119b3ec158067725659a25b650ebb8f537d1e8f plus the patches           LGPL-3.0-vitaGL-COPYING.LESSER.txt
                                            vita/scripts/patches/vitagl-0001 ... 0013 of this repository              from its repository)

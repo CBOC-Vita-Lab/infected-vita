@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # One script: LiveArea assets -> configure -> build -> infected.vpk -> dist/  (ELF unstripped, README-VITA.md, the VPK; the release documents are in vita/release, make_release.sh assembles them).
 #   usage: vita/app/build.sh [--outdir DIR] [--dist DIR] [--vitagl release|debug|fast|store] [--ffmpeg nopt|pt] [--attr2 N]
-#                            [--heap-mib N] [--lean-lib FILE] [--portablekit DIR] [--shader-cache DIR] [--art DIR] [--clean] [--target NAME]
+#                            [--heap-mib N] [--lean-lib FILE | --aot-only] [--portablekit DIR] [--shader-cache DIR] [--art DIR] [--clean] [--target NAME]
 # --art DIR: the bubble and RetroFlow pictures to use (the layout of vita/assets/art_from_disc.py and gen_bubble.py: DIR/livearea,
 #            DIR/retroflow). Without it the original artwork of gen_bubble.py is drawn (nothing from the game).
 # Defaults: build in build/vita and dist in dist/ of this repository (both ignored by git); PortableKit in third_party/PortableKit
@@ -12,7 +12,7 @@ here=$(cd "$(dirname "$0")" && pwd)             # vita/app
 tree=$(cd "$here/.." && pwd)                    # vita
 proj=$(cd "$tree/.." && pwd)                    # repository root
 source "$here/env.sh"
-outdir="$proj/build/vita"; dist="$proj/dist"; vgl=release; ffm=nopt; attr2=12; heap=""; lean=""; pk=""; shcache=""; art=""; clean=0; target=""
+outdir="$proj/build/vita"; dist="$proj/dist"; vgl=release; ffm=nopt; attr2=12; heap=""; lean=""; aot_only=0; pk=""; shcache=""; art=""; clean=0; target=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --outdir) outdir=$2; shift 2;;
@@ -22,6 +22,7 @@ while [ $# -gt 0 ]; do
     --attr2) attr2=$2; shift 2;;
     --heap-mib) heap=$2; shift 2;;
     --lean-lib) lean=$2; shift 2;;
+    --aot-only) aot_only=1; shift;;
     --portablekit) pk=$2; shift 2;;
     --shader-cache) shcache=$2; shift 2;;
     --art) art=$2; shift 2;;
@@ -45,8 +46,12 @@ fi
 echo "== configure (vitaGL=$vgl ffmpeg=$ffm ATTRIBUTE2=$attr2)"
 extra=()
 [ -n "$heap" ] && extra+=("-DNEWLIB_HEAP_MIB=$heap")
-[ -n "$lean" ] && extra+=("-DLEAN_LIB=$lean")
-case "$lean" in *_lto.a) extra+=("-DINFECTED_LEAN_LTO=ON");; ?*) extra+=("-DINFECTED_LEAN_LTO=OFF");; esac   # build_lib.sh LEAN_LTO=1 names it so
+if [ "$aot_only" = 1 ]; then
+  extra+=("-DINFECTED_AOT_ONLY=ON")
+else
+  [ -n "$lean" ] && extra+=("-DLEAN_LIB=$lean")
+  case "$lean" in *_lto.a) extra+=("-DINFECTED_LEAN_LTO=ON");; ?*) extra+=("-DINFECTED_LEAN_LTO=OFF");; esac   # build_lib.sh LEAN_LTO=1 names it so
+fi
 [ -n "$pk" ] && extra+=("-DPORTABLEKIT_DIR=$pk")
 [ -n "$shcache" ] && extra+=("-DINFECTED_SHADER_CACHE_DIR=$shcache")
 nice -n 10 cmake -S "$here" -B "$outdir" -DVITAGL_VARIANT="$vgl" -DFFMPEG_VARIANT="$ffm" -DVITA_ATTRIBUTE2="$attr2" \

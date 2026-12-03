@@ -22,7 +22,7 @@ PRINTF_FUNCS = {
 # More specifically, let's look for %z followed by d, i, o, u, x, X, n, etc.
 Z_FORMAT_REGEX = re.compile(r'%z[diuoxXn]', re.IGNORECASE)
 
-EXCLUDE_DIRS = {'.git', 'build', 'third_party', 'sysroot', '.gemini'}
+EXCLUDE_DIRS = {'.git', 'build', 'third_party', 'sysroot'}
 
 def scan_files(root_dirs):
     matches = []
