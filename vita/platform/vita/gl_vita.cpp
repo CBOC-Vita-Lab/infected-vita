@@ -10,11 +10,14 @@
 #include <psp2/display.h>
 #include <psp2/gxm.h>
 #include <psp2/io/fcntl.h>
+#include <psp2/io/stat.h>
 #include <psp2/kernel/cpu.h>
 #include <psp2/kernel/sysmem.h>
 
 #include <vitaGL.h>
 #include <vitashark.h>
+
+extern "C" GLboolean is_shark_online;
 
 namespace plat {
 namespace {
@@ -32,10 +35,9 @@ int g_w = 960, g_h = 544;
 const char* const kShaccCgPaths[2] = {"ur0:/data/libshacccg.suprx", "ur0:data/external/libshacccg.suprx"};
 
 bool exists(const char* path) {
-    SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
-    if (fd < 0) return false;
-    sceIoClose(fd);
-    return true;
+    SceIoStat st;
+    memset(&st, 0, sizeof(st));
+    return sceIoGetstat(path, &st) >= 0;
 }
 
 void display_cb(void* fb) {
@@ -103,6 +105,7 @@ void composite_overlay() {
 }  // namespace
 
 bool gl_shader_compiler_available() {
+    if (is_shark_online) return true;
     for (const char* p : kShaccCgPaths)
         if (exists(p)) return true;
     return false;
@@ -132,20 +135,26 @@ bool gl_init(const GlParams& p) {
 
     // 2. vitaGL options that must be set before vglInit*
     vglSetSceneFailCallback(scene_fail_cb);
+    bool have_pack = false;
     {
         const char* cache_rel = (p.shader_cache_dir && p.shader_cache_dir[0]) ? p.shader_cache_dir : "shader_cache";
         char pack_rel[200];
         snprintf(pack_rel, sizeof(pack_rel), "%s/shaders.vgxpack", cache_rel);
         char pack_path[256];
         if (path_resolve(Root::App, pack_rel, pack_path, sizeof(pack_path)) && vglSetupShaderPack(pack_path)) {
+            have_pack = true;
             uint32_t entries = 0;
             vglGetShaderPackStats(&entries, nullptr, nullptr);
             logf("GL: loaded shader pack %s (%u shaders)", pack_path, (unsigned)entries);
         } else if (path_resolve_data_fallback(pack_rel, pack_path, sizeof(pack_path)) && vglSetupShaderPack(pack_path)) {
+            have_pack = true;
             uint32_t entries = 0;
             vglGetShaderPackStats(&entries, nullptr, nullptr);
             logf("GL: loaded shader pack %s (%u shaders)", pack_path, (unsigned)entries);
         }
+    }
+    if (have_pack) {
+        vglSetLazyShaderCompiler(GL_TRUE);
     }
     if (p.shader_cache_dir) {
         char path[200];
@@ -176,6 +185,7 @@ bool gl_init(const GlParams& p) {
     vglSetRenderTargetPool(24, 0);
     vglSetFramebufferDetachKeep(GL_TRUE);
     vglSetTiledTargets(1);
+    vglSetTiledOffscreenDepth(GL_TRUE);
     if (p.scratch_for_stream && p.cached_stream_kib > 0) {
         vglSetupCachedStream(p.cached_stream_kib * 1024u, nullptr);
         vglSetStreamFlushAtScene(GL_TRUE);
@@ -195,8 +205,8 @@ bool gl_init(const GlParams& p) {
              display_scenes > 0 || fbo_scenes > 0 ? "" : " (vitaGL's default)");
     }
     const int shark_opt_clamped = p.shark_opt_level < 0 ? 0 : (p.shark_opt_level > 4 ? 4 : p.shark_opt_level);
-    vglSetupRuntimeShaderCompiler((shark_opt)shark_opt_clamped, p.shark_fastmath ? 1 : 0, p.shark_fastprecision ? 1 : 0,
-                                  p.shark_fastint ? 1 : 0);
+    vglSetupRuntimeShaderCompilerFrag((shark_opt)shark_opt_clamped, p.shark_fastmath ? 1 : 0, p.shark_fastprecision ? 1 : 0,
+                                      p.shark_fastint ? 1 : 0);
     if (p.display_buffers < 3) vglUseTripleBuffering(GL_FALSE);
     if (g_overlay) vglSetDisplayCallback(display_cb);
 
@@ -262,7 +272,7 @@ bool gl_is_current_thread() {
            g_gl_thread_id.load(std::memory_order_acquire) == thread_current_id();
 }
 namespace {
-std::atomic<uint64_t> g_bins[5] = {};
+std::atomic<uint32_t> g_bins[5] = {};
 std::atomic<int> g_present_interval{1};
 std::atomic<int> g_wanted_interval{-1};   // set from any thread, applied on the GL thread in gl_swap()
 uint32_t g_last_vcount = 0;

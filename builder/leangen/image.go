@@ -20,8 +20,8 @@ const (
 type elfSegment struct{ typ, off, vaddr, paddr, filesz, memsz uint32 }
 
 type elfSection struct {
-	name                                     string
-	nameOff, typ, addr, off, size, link, inf uint32
+	name                                            string
+	nameOff, typ, flags, addr, off, size, link, inf uint32
 }
 
 // Reloc is one relocation site: (addr, type, patch segment, target segment).
@@ -98,8 +98,8 @@ func NewImage(image, boot []byte) (im *Image, err error) {
 	secs := make([]elfSection, eShnum)
 	for i := 0; i < eShnum; i++ {
 		o := int(eShoff) + 40*i
-		secs[i] = elfSection{nameOff: le.Uint32(boot[o:]), typ: le.Uint32(boot[o+4:]), addr: le.Uint32(boot[o+12:]), off: le.Uint32(boot[o+16:]),
-			size: le.Uint32(boot[o+20:]), link: le.Uint32(boot[o+24:]), inf: le.Uint32(boot[o+28:])}
+		secs[i] = elfSection{nameOff: le.Uint32(boot[o:]), typ: le.Uint32(boot[o+4:]), flags: le.Uint32(boot[o+8:]), addr: le.Uint32(boot[o+12:]),
+			off: le.Uint32(boot[o+16:]), size: le.Uint32(boot[o+20:]), link: le.Uint32(boot[o+24:]), inf: le.Uint32(boot[o+28:])}
 	}
 	stroff := int(secs[eShstrndx].off)
 	for i := range secs {

@@ -42,6 +42,9 @@ constexpr uint32_t Vt(uint32_t w) { return (w >> 16u) & 0x7Fu; }
 constexpr uint32_t Ix(uint32_t reg, uint32_t len, uint32_t lane) {
     return static_cast<uint32_t>(AllegrexContext::vfpu_vector_lane_index(reg, len, lane));
 }
+constexpr bool Contig2(uint32_t reg) {
+    return Ix(reg, 2, 1) == Ix(reg, 2, 0) + 1;
+}
 constexpr bool Contig3(uint32_t reg) {
     return Ix(reg, 3, 1) == Ix(reg, 3, 0) + 1 && Ix(reg, 3, 2) == Ix(reg, 3, 0) + 2;
 }
@@ -90,6 +93,18 @@ constexpr bool ContigM4T(uint32_t reg) {
 static LEAN_INLINE float& V(uint32_t i) { return g_cpu.vfpu[i]; }
 static LEAN_INLINE float F(uint32_t bits) { return __builtin_bit_cast(float, bits); }
 static LEAN_INLINE uint32_t B(float x) { return __builtin_bit_cast(uint32_t, x); }
+
+#if defined(__ARM_NEON)
+static LEAN_INLINE float32x4_t Load3(const float* p) {
+    const float32x2_t lo = vld1_f32(p);
+    const float32x2_t hi = vld1_lane_f32(p + 2, vdup_n_f32(0.0f), 0);
+    return vcombine_f32(lo, hi);
+}
+static LEAN_INLINE void Store3(float* p, float32x4_t v) {
+    vst1_f32(p, vget_low_f32(v));
+    vst1q_lane_f32(p + 2, v, 2);
+}
+#endif
 
 // ---------------------------------------------------------------------------------------------------- lane access
 template <uint32_t R, uint32_t L> static LEAN_INLINE void Rd(float (&v)[4]) {
@@ -247,6 +262,18 @@ template <uint32_t W, uint32_t S, uint32_t T, uint32_t D, bool DoEat = true> sta
         vst1q_f32(&V(Ix(vd, 4, 0)), o == 0u ? vaddq_f32(a, b) : (o == 1u ? vsubq_f32(a, b) : vmulq_f32(a, b)));
         return;
     }
+#if defined(__ARM_NEON)
+    if constexpr (L == 3u && S == kS0 && T == kT0 && D == kD0 && o <= 2u && Contig3(vs) && Contig3(vt) && Contig3(vd)) {
+        const float32x4_t a = Load3(&V(Ix(vs, 3, 0))), b = Load3(&V(Ix(vt, 3, 0)));
+        Store3(&V(Ix(vd, 3, 0)), o == 0u ? vaddq_f32(a, b) : (o == 1u ? vsubq_f32(a, b) : vmulq_f32(a, b)));
+        return;
+    }
+    if constexpr (L == 2u && S == kS0 && T == kT0 && D == kD0 && o <= 2u && Contig2(vs) && Contig2(vt) && Contig2(vd)) {
+        const float32x2_t a = vld1_f32(&V(Ix(vs, 2, 0))), b = vld1_f32(&V(Ix(vt, 2, 0)));
+        vst1_f32(&V(Ix(vd, 2, 0)), o == 0u ? vadd_f32(a, b) : (o == 1u ? vsub_f32(a, b) : vmul_f32(a, b)));
+        return;
+    }
+#endif
 #endif
     float s[4] = {0.0f, 0.0f, 0.0f, 0.0f}, t[4] = {0.0f, 0.0f, 0.0f, 0.0f}, r[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     Rd<vs, L>(s); Spfx<S, L>(s);
@@ -276,6 +303,26 @@ template <uint32_t W, uint32_t S, uint32_t T, uint32_t D, bool DoEat = true> sta
             r += vgetq_lane_f32(p, 0); r += vgetq_lane_f32(p, 1); r += vgetq_lane_f32(p, 2); r += vgetq_lane_f32(p, 3);
 #endif
         } else
+#if defined(__ARM_NEON)
+        if constexpr (L == 3u && Contig3(vs) && Contig3(vt)) {
+            const float32x4_t p = vmulq_f32(Load3(&V(Ix(vs, 3, 0))), Load3(&V(Ix(vt, 3, 0))));
+#if defined(__arm__)
+            float32x2_t s = vadd_f32(vget_low_f32(p), vget_high_f32(p));
+            s = vpadd_f32(s, s);
+            r = vget_lane_f32(s, 0);
+#else
+            r += vgetq_lane_f32(p, 0); r += vgetq_lane_f32(p, 1); r += vgetq_lane_f32(p, 2);
+#endif
+        } else if constexpr (L == 2u && Contig2(vs) && Contig2(vt)) {
+            const float32x2_t p = vmul_f32(vld1_f32(&V(Ix(vs, 2, 0))), vld1_f32(&V(Ix(vt, 2, 0))));
+#if defined(__arm__)
+            const float32x2_t s = vpadd_f32(p, p);
+            r = vget_lane_f32(s, 0);
+#else
+            r += vget_lane_f32(p, 0); r += vget_lane_f32(p, 1);
+#endif
+        } else
+#endif
 #endif
         {
             // lanes >= L are +0 on both sides, their products +0, and r (which starts at +0) is never -0: skipping them is exact
@@ -308,6 +355,20 @@ template <uint32_t W, uint32_t S, uint32_t T, uint32_t D, bool DoEat = true> sta
         if constexpr (DoEat) Eat<S, T, D>();             // T may carry a pending prefix whose swizzle selects lane 0 anyway
         return;
     }
+#if defined(__ARM_NEON)
+    if constexpr (L == 3u && S == kS0 && Tm == 0u && D == kD0 && Contig3(vs) && Contig3(vd)) {
+        const float k = V(Ix(vt, 1, 0));
+        Store3(&V(Ix(vd, 3, 0)), vmulq_n_f32(Load3(&V(Ix(vs, 3, 0))), k));
+        if constexpr (DoEat) Eat<S, T, D>();
+        return;
+    }
+    if constexpr (L == 2u && S == kS0 && Tm == 0u && D == kD0 && Contig2(vs) && Contig2(vd)) {
+        const float k = V(Ix(vt, 1, 0));
+        vst1_f32(&V(Ix(vd, 2, 0)), vmul_n_f32(vld1_f32(&V(Ix(vs, 2, 0))), k));
+        if constexpr (DoEat) Eat<S, T, D>();
+        return;
+    }
+#endif
 #endif
     float s[4] = {0.0f, 0.0f, 0.0f, 0.0f}, r[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     Rd<vs, L>(s); Spfx<S, L>(s);
@@ -409,6 +470,32 @@ template <uint32_t W, uint32_t S, uint32_t T, uint32_t D, bool DoEat = true> sta
         if constexpr (DoEat) Eat<S, T, D>();
         return;
     }
+#if defined(__ARM_NEON)
+    if constexpr (L == 3u && S == kS0 && D == kD0 && (op <= 2u || op == 4u || op == 5u) && Contig3(vs) && Contig3(vd)) {
+        const float32x4_t a = Load3(&V(Ix(vs, 3, 0)));
+        float32x4_t out;
+        if constexpr (op == 0u) out = a;
+        else if constexpr (op == 1u) out = vabsq_f32(a);
+        else if constexpr (op == 2u) out = vnegq_f32(a);
+        else if constexpr (op == 4u) out = vminq_f32(vmaxq_f32(a, vdupq_n_f32(0.0f)), vdupq_n_f32(1.0f));
+        else out = vminq_f32(vmaxq_f32(a, vdupq_n_f32(-1.0f)), vdupq_n_f32(1.0f));
+        Store3(&V(Ix(vd, 3, 0)), out);
+        if constexpr (DoEat) Eat<S, T, D>();
+        return;
+    }
+    if constexpr (L == 2u && S == kS0 && D == kD0 && (op <= 2u || op == 4u || op == 5u) && Contig2(vs) && Contig2(vd)) {
+        const float32x2_t a = vld1_f32(&V(Ix(vs, 2, 0)));
+        float32x2_t out;
+        if constexpr (op == 0u) out = a;
+        else if constexpr (op == 1u) out = vabs_f32(a);
+        else if constexpr (op == 2u) out = vneg_f32(a);
+        else if constexpr (op == 4u) out = vmin_f32(vmax_f32(a, vdup_n_f32(0.0f)), vdup_n_f32(1.0f));
+        else out = vmin_f32(vmax_f32(a, vdup_n_f32(-1.0f)), vdup_n_f32(1.0f));
+        vst1_f32(&V(Ix(vd, 2, 0)), out);
+        if constexpr (DoEat) Eat<S, T, D>();
+        return;
+    }
+#endif
 #endif
     float s[4] = {0.0f, 0.0f, 0.0f, 0.0f}, r[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     Rd<vs, L>(s); Spfx<S, L>(s);

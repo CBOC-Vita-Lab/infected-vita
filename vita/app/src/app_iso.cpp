@@ -7,6 +7,7 @@
 #include <exception>
 #include <filesystem>
 #include <memory>
+#include <utility>
 
 #if defined(__vita__)
 #include <psp2/io/stat.h>
@@ -21,6 +22,7 @@
 #include "platform.h"
 #include "sha256_stream.h"
 
+#include "hle/hle_io.hpp"
 #include "kernel/iso_image.hpp"
 #include "profile.hpp"
 #include "psprecomp/sha256.hpp"
@@ -107,52 +109,50 @@ IsoCheck iso_check(const char* rel_path) {
     ui::boot_line("Disc image: %s (%llu MiB)", full, (unsigned long long)(r.size >> 20));
 
     ui::loading_phase("Reading your game disc", 0.03f, 0.07f, false, 2.0f);
-    // Open IsoImage once for BOOT.BIN + boot_art refresh.
-    {
-        std::unique_ptr<portablekit::IsoImage> iso;
-        try {
-            iso = std::make_unique<portablekit::IsoImage>(std::filesystem::path(full));
-            const auto entry = iso->find("PSP_GAME/SYSDIR/BOOT.BIN");
-            if (!entry || entry->directory) {
-                r.status = IsoStatus::NoExecutable;
-                r.message = std::string(full) + " is an ISO but has no PSP_GAME/SYSDIR/BOOT.BIN: not a PSP game disc (or the wrong game).";
-                return r;
-            }
-            r.boot_bin.resize(entry->size);
-            ui::boot_line("Reading PSP_GAME/SYSDIR/BOOT.BIN (%u KiB)", (unsigned)(entry->size / 1024));
-            const size_t got = iso->read((uint64_t)entry->lba * portablekit::IsoImage::kSectorSize, {r.boot_bin.data(), r.boot_bin.size()});
-            if (got != r.boot_bin.size()) {
-                r.status = IsoStatus::Unreadable;
-                r.message = std::string("Short read of BOOT.BIN from ") + full + " (the file is truncated or the memory card failed).";
-                r.boot_bin.clear();
-                return r;
-            }
-        } catch (const std::exception& e) {
-            r.status = IsoStatus::NotAnIso;
-            r.message = std::string("Cannot open ") + full + " as a PSP disc image: " + e.what();
+    // Open IsoImage once for BOOT.BIN, boot_art refresh, LiveArea autogen, and HLE disc0: handoff.
+    std::shared_ptr<portablekit::IsoImage> iso;
+    try {
+        iso = std::make_shared<portablekit::IsoImage>(std::filesystem::path(full));
+        const auto entry = iso->find("PSP_GAME/SYSDIR/BOOT.BIN");
+        if (!entry || entry->directory) {
+            r.status = IsoStatus::NoExecutable;
+            r.message = std::string(full) + " is an ISO but has no PSP_GAME/SYSDIR/BOOT.BIN: not a PSP game disc (or the wrong game).";
             return r;
         }
-
-        const std::string want = portablekit::game().executable_sha256;
-        if (!cfg_bool("verify_boot_every_time", false) &&
-            verify_stamp_matches(r.size, iso_mtime, (uint32_t)r.boot_bin.size(), want)) {
-            r.boot_sha256 = want;
-            plat::logf("iso: BOOT.BIN sha256 cached (%s; verify_boot_every_time=1 to re-hash)", want.c_str());
-        } else {
-            r.boot_sha256 = psprecomp::sha256_bytes({r.boot_bin.data(), r.boot_bin.size()});
-            plat::logf("iso: BOOT.BIN sha256 %s (expected %s)", r.boot_sha256.c_str(), want.c_str());
-            if (r.boot_sha256 != want) {
-                r.status = IsoStatus::WrongExecutable;
-                r.message = "The executable on the disc is not the one this build was generated from (Infected ULUS-10054 v1.02).\n"
-                            "SHA-256 " + r.boot_sha256 + "\nexpected " + want;
-                r.boot_bin.clear();
-                return r;
-            }
-            write_verify_stamp(r.size, iso_mtime, (uint32_t)r.boot_bin.size(), want);
+        r.boot_bin.resize(entry->size);
+        ui::boot_line("Reading PSP_GAME/SYSDIR/BOOT.BIN (%u KiB)", (unsigned)(entry->size / 1024));
+        const size_t got = iso->read((uint64_t)entry->lba * portablekit::IsoImage::kSectorSize, {r.boot_bin.data(), r.boot_bin.size()});
+        if (got != r.boot_bin.size()) {
+            r.status = IsoStatus::Unreadable;
+            r.message = std::string("Short read of BOOT.BIN from ") + full + " (the file is truncated or the memory card failed).";
+            r.boot_bin.clear();
+            return r;
         }
-        ui::boot_line("BOOT.BIN matches ULUS-10054 1.02 (sha256 %.16s...)", r.boot_sha256.c_str());
-        boot_art::refresh_from_disc(*iso, r.size, iso_mtime);   // reuse already-open IsoImage
+    } catch (const std::exception& e) {
+        r.status = IsoStatus::NotAnIso;
+        r.message = std::string("Cannot open ") + full + " as a PSP disc image: " + e.what();
+        return r;
     }
+
+    const std::string want = portablekit::game().executable_sha256;
+    if (!cfg_bool("verify_boot_every_time", false) &&
+        verify_stamp_matches(r.size, iso_mtime, (uint32_t)r.boot_bin.size(), want)) {
+        r.boot_sha256 = want;
+        plat::logf("iso: BOOT.BIN sha256 cached (%s; verify_boot_every_time=1 to re-hash)", want.c_str());
+    } else {
+        r.boot_sha256 = psprecomp::sha256_bytes({r.boot_bin.data(), r.boot_bin.size()});
+        plat::logf("iso: BOOT.BIN sha256 %s (expected %s)", r.boot_sha256.c_str(), want.c_str());
+        if (r.boot_sha256 != want) {
+            r.status = IsoStatus::WrongExecutable;
+            r.message = "The executable on the disc is not the one this build was generated from (Infected ULUS-10054 v1.02).\n"
+                        "SHA-256 " + r.boot_sha256 + "\nexpected " + want;
+            r.boot_bin.clear();
+            return r;
+        }
+        write_verify_stamp(r.size, iso_mtime, (uint32_t)r.boot_bin.size(), want);
+    }
+    ui::boot_line("BOOT.BIN matches ULUS-10054 1.02 (sha256 %.16s...)", r.boot_sha256.c_str());
+    boot_art::refresh_from_disc(*iso, r.size, iso_mtime);   // reuse already-open IsoImage
 
 #if defined(__vita__)
     if (cfg_bool("livearea_autogen", true)) {
@@ -163,7 +163,7 @@ IsoCheck iso_check(const char* rel_path) {
         la_opts.force = (cfg_str("livearea_autogen", "1") == "force");
         la_opts.compose.gate_border = {150, 28, 24};
         la_opts.log_fn = [](const char* msg) { plat::logf("%s", msg); };
-        psp_livearea::apply_from_iso_if_needed(full, la_opts);
+        psp_livearea::apply_from_iso_if_needed(full, la_opts, iso.get());
     }
 #endif
 
@@ -220,6 +220,7 @@ IsoCheck iso_check(const char* rel_path) {
         }
         ui::boot_line("Disc image SHA-256 %.16s... %s", r.image_sha256.c_str(), expect.empty() ? "(no iso_sha256 to compare)" : "matches");
     }
+    portablekit::set_preopened_disc(std::move(iso));
     r.status = IsoStatus::Ok;
     return r;
 }

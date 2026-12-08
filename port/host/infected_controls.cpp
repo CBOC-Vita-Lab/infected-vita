@@ -87,14 +87,16 @@ std::atomic<float> g_ry{0.0f};
 std::atomic<bool> g_fire_held{false};
 // Last time/frame the twin-stick hook really drove the player. The PSP stick is only zeroed for the game while this is
 // fresh, so a hook that never fires cannot leave the game with a dead stick, and pausing/cutscenes reset it immediately.
-std::atomic<std::int64_t> g_drive_ms{-1000000};
-std::atomic<std::uint64_t> g_frame_seq{1u};
-std::atomic<std::uint64_t> g_drive_frame{0u};
+std::atomic<bool> g_drive_ever{false};
+std::atomic<std::uint32_t> g_drive_ms{0u};
+std::atomic<std::uint32_t> g_frame_seq{1u};
+std::atomic<std::uint32_t> g_drive_frame{0u};
 
-std::int64_t fast_ms() noexcept {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-               portablekit::fast_clock::now().time_since_epoch())
-        .count();
+std::uint32_t fast_ms_u32() noexcept {
+    return static_cast<std::uint32_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            portablekit::fast_clock::now().time_since_epoch())
+            .count());
 }
 
 psprecomp::LeanEntry g_orig_ctrl = nullptr;
@@ -161,9 +163,10 @@ void player_ctrl_wrapper(psprecomp::CorpusRuntime &, psprecomp::AllegrexContext 
             const float rx = g_rx.load(std::memory_order_relaxed);
 
             if ((lock_state == 0u || lock_state == 3u) && flip_state == 0u) {
-                g_drive_ms.store(fast_ms(), std::memory_order_relaxed);
-                const std::uint64_t seq = g_frame_seq.load(std::memory_order_relaxed);
+                g_drive_ms.store(fast_ms_u32(), std::memory_order_relaxed);
+                const std::uint32_t seq = g_frame_seq.load(std::memory_order_relaxed);
                 g_drive_frame.store(seq > 0u ? seq : 1u, std::memory_order_relaxed);
+                g_drive_ever.store(true, std::memory_order_release);
                 if (std::fabs(rx) < 0.40f) g_flick_armed = true;
                 g_flick_cooldown = 0.0f;
 
@@ -294,7 +297,8 @@ void install(psprecomp::Runtime &runtime) {
     g_orig_cam = nullptr;
     g_turn_fn = nullptr;
     g_cycle_fn = nullptr;
-    g_drive_ms.store(-1000000, std::memory_order_relaxed);
+    g_drive_ever.store(false, std::memory_order_relaxed);
+    g_drive_ms.store(0u, std::memory_order_relaxed);
     g_frame_seq.store(1u, std::memory_order_relaxed);
     g_drive_frame.store(0u, std::memory_order_relaxed);
     g_live_gameplay.store(false, std::memory_order_release);
@@ -372,7 +376,8 @@ void frame(psprecomp::Runtime &) {
     }
 
     if (!live || !unlocked || portablekit::port::control_layout() != portablekit::port::ControlLayout::Modern) {
-        g_drive_ms.store(-1000000, std::memory_order_relaxed);
+        g_drive_ever.store(false, std::memory_order_relaxed);
+        g_drive_ms.store(0u, std::memory_order_relaxed);
         g_drive_frame.store(0u, std::memory_order_relaxed);
     }
 
@@ -401,13 +406,17 @@ bool is_unlocked_gameplay() noexcept {
 }
 
 bool hook_drive_fresh() noexcept {
-    const std::uint64_t drive_frame = g_drive_frame.load(std::memory_order_relaxed);
-    const std::uint64_t frame_seq = g_frame_seq.load(std::memory_order_relaxed);
-    if (drive_frame > 0u && frame_seq >= drive_frame && (frame_seq - drive_frame) <= 2u) {
+    if (!g_drive_ever.load(std::memory_order_acquire)) {
+        return false;
+    }
+    const std::uint32_t drive_frame_u32 = g_drive_frame.load(std::memory_order_relaxed);
+    const std::uint32_t seq_u32 = g_frame_seq.load(std::memory_order_relaxed);
+    if (drive_frame_u32 > 0u && (seq_u32 - drive_frame_u32) <= 2u) {
         return true;
     }
-    const std::int64_t drive_ms = g_drive_ms.load(std::memory_order_relaxed);
-    return drive_ms >= 0 && (fast_ms() - drive_ms) < 250;
+    const std::uint32_t drive_u32 = g_drive_ms.load(std::memory_order_relaxed);
+    const std::uint32_t now_u32 = fast_ms_u32();
+    return (now_u32 - drive_u32) < 250u;
 }
 
 bool hooks_installed() noexcept {

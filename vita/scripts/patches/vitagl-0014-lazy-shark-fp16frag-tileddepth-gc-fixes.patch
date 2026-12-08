@@ -1,0 +1,1609 @@
+diff --git a/source/buffers.c b/source/buffers.c
+index f58dac2..5f6d50e 100644
+--- a/source/buffers.c
++++ b/source/buffers.c
+@@ -305,7 +305,9 @@ inline __attribute__((always_inline)) void glGenBuffers(GLsizei n, GLuint *res)
+ 			vgl_log("%s:%d glGenBuffers failed to alloc a buffer (%d/%lu).\n", __FILE__, __LINE__, i, n);
+ #endif
+ 		gpu_buf->ptr = NULL;
++		gpu_buf->size = 0;
+ 		gpu_buf->last_frame = OBJ_NOT_USED;
++		gpu_buf->mapped = GL_FALSE;
+ #if !defined(DISABLE_CIRCULAR_POOL)
+ 		gpu_buf->scratch = GL_FALSE;
+ #endif
+@@ -356,6 +358,16 @@ void glDeleteBuffers(GLsizei n, const GLuint *gl_buffers) {
+ 				} else {
+ 					vgl_free(gpu_buf->ptr);
+ 				}
++				if ((vbo *)vertex_array_unit == gpu_buf) {
++					vertex_array_unit = 0;
++				}
++				if ((vbo *)uniform_array_unit == gpu_buf) {
++					uniform_array_unit = 0;
++				}
++				if ((vbo *)cur_vao->index_array_unit == gpu_buf) {
++					cur_vao->index_array_unit = 0;
++				}
++				gpu_buf->ptr = NULL;
+ 			}
+ 			vgl_free(gpu_buf);
+ 		}
+@@ -521,7 +533,6 @@ inline void glNamedBufferSubData(GLuint buffer, GLintptr offset, GLsizeiptr size
+ 			vgl_fast_memcpy(ptr + offset, data, size);
+ 			if (gpu_buf->size - size - offset > 0)
+ 				vgl_fast_memcpy(ptr + offset + size, (uint8_t *)gpu_buf->ptr + offset + size, gpu_buf->size - size - offset);
+-			vglStreamMarkDirty(ptr, (uint32_t)gpu_buf->size);
+ 		} else
+ #endif
+ 		{
+@@ -703,7 +714,6 @@ void glFlushMappedNamedBufferRange(GLuint buffer, GLintptr offset, GLsizeiptr le
+ void glFlushMappedBufferRange(GLenum target, GLintptr offset, GLsizeiptr length) {
+ 	THREAD_SAFE()
+ 
+-#ifndef SKIP_ERROR_HANDLING
+ 	vbo *gpu_buf;
+ 	switch (target) {
+ 	case GL_ARRAY_BUFFER:
+@@ -716,15 +726,24 @@ void glFlushMappedBufferRange(GLenum target, GLintptr offset, GLsizeiptr length)
+ 		gpu_buf = (vbo *)uniform_array_unit;
+ 		break;
+ 	default:
++#ifndef SKIP_ERROR_HANDLING
+ 		SET_GL_ERROR_WITH_VALUE(GL_INVALID_ENUM, target)
++#else
++		return;
++#endif
+ 	}
+ 
++#ifndef SKIP_ERROR_HANDLING
+ 	if (!gpu_buf || !gpu_buf->mapped) {
+ 		SET_GL_ERROR(GL_INVALID_OPERATION)
+ 	} else if (offset < 0 || offset + length > gpu_buf->size) {
+ 		SET_GL_ERROR(GL_INVALID_VALUE)
+ 	}
+ #endif
++#if !defined(DISABLE_CIRCULAR_POOL) && !defined(CIRCULAR_POOL_SPEEDHACK)
++	if (offset >= 0 && length > 0 && gpu_buf && gpu_buf->ptr && offset <= gpu_buf->size && length <= gpu_buf->size - offset && vgl_stream_is_cached_addr((uint8_t *)gpu_buf->ptr + offset))
++		vglStreamMarkDirty((uint8_t *)gpu_buf->ptr + offset, (uint32_t)length);
++#endif
+ }
+ 
+ inline void glGetNamedBufferParameteriv(GLuint buffer, GLenum pname, GLint *params) {
+diff --git a/source/custom_shaders.c b/source/custom_shaders.c
+index fe91ce8..bd9fd27 100644
+--- a/source/custom_shaders.c
++++ b/source/custom_shaders.c
+@@ -415,6 +415,8 @@ typedef union {
+ int32_t compiler_fastmath = GL_TRUE;
+ int32_t compiler_fastprecision = GL_FALSE;
+ int32_t compiler_fastint = GL_TRUE;
++static int32_t compiler_frag_fastprecision = 0; // Fragment-only fastprecision
++static int32_t compiler_frag_fastint = 0; // Fragment-only fastint
+ shark_opt compiler_opts = SHARK_OPT_FAST;
+ 
+ GLuint cur_program = 0; // Current in use custom program (0 = No custom program)
+@@ -434,6 +436,8 @@ typedef struct {
+ 	void *fptr;
+ 	void *vptr;
+ 	uniform_type type;
++	SceGxmParameterType param_type;
++	SceGxmParameterType frag_param_type;
+ 	uint8_t sampler_index;
+ } uniform;
+ 
+@@ -521,6 +525,7 @@ typedef struct {
+ #define VGL_UNI_HIST 4
+ 	void *unif_hptr[2][VGL_UNI_HIST];
+ 	uint32_t unif_hgen[2][VGL_UNI_HIST];
++	uint32_t unif_htag[2][VGL_UNI_HIST];
+ 	uint8_t *unif_hdata[2];
+ 	uint32_t unif_hsize[2];
+ 	uint8_t unif_hnext[2];
+@@ -848,11 +853,20 @@ static inline __attribute__((always_inline)) int uni_hist_eq(const void *a, cons
+ 	return 1;
+ }
+ 
++static inline __attribute__((always_inline)) uint32_t uni_hist_tag(const void *buf, uint32_t n) {
++	const uint32_t *w = (const uint32_t *)buf;
++	const uint32_t nwords = n >> 2;
++	if (!nwords)
++		return 0;
++	return w[0] ^ (w[nwords >> 1] * 2654435761u) ^ (w[nwords - 1] * 2246822519u);
++}
++
+ static inline __attribute__((always_inline)) void *uni_hist_find(program *p, int st, const void *buf, uint32_t n) {
+ 	if (!p->unif_hdata[st] || p->unif_hsize[st] != n || (vgl_uni_hist_cap && n > vgl_uni_hist_cap))
+ 		return NULL;
++	const uint32_t tag = uni_hist_tag(buf, n);
+ 	for (int i = 0; i < VGL_UNI_HIST; i++) {
+-		if (p->unif_hgen[st][i] == vgl_unif_pool_gen && uni_hist_eq(p->unif_hdata[st] + (size_t)i * n, buf, n))
++		if (p->unif_hgen[st][i] == vgl_unif_pool_gen && p->unif_htag[st][i] == tag && uni_hist_eq(p->unif_hdata[st] + (size_t)i * n, buf, n))
+ 			return p->unif_hptr[st][i];
+ 	}
+ 	return NULL;
+@@ -870,6 +884,7 @@ static inline __attribute__((always_inline)) void uni_hist_add(program *p, int s
+ 		p->unif_hsize[st] = n;
+ 		vgl_uni_hist_bytes += n * VGL_UNI_HIST;
+ 		vgl_memset(p->unif_hgen[st], 0, sizeof(p->unif_hgen[st]));
++		vgl_memset(p->unif_htag[st], 0, sizeof(p->unif_htag[st]));
+ 		p->unif_hnext[st] = 0;
+ 	}
+ 	if (p->unif_hsize[st] != n)
+@@ -878,6 +893,7 @@ static inline __attribute__((always_inline)) void uni_hist_add(program *p, int s
+ 	vgl_fast_memcpy(p->unif_hdata[st] + (size_t)i * n, buf, n);
+ 	p->unif_hptr[st][i] = ring;
+ 	p->unif_hgen[st][i] = vgl_unif_pool_gen;
++	p->unif_htag[st][i] = uni_hist_tag(buf, n);
+ 	p->unif_hnext[st] = (uint8_t)((i + 1) % VGL_UNI_HIST);
+ }
+ 
+@@ -894,6 +910,7 @@ static inline __attribute__((always_inline)) void vgl_reset_draw_caches(program
+ 		p->unif_hsize[st] = 0;
+ 		p->unif_hnext[st] = 0;
+ 		vgl_memset(p->unif_hgen[st], 0, sizeof(p->unif_hgen[st]));
++		vgl_memset(p->unif_htag[st], 0, sizeof(p->unif_htag[st]));
+ 	}
+ }
+ 
+@@ -1176,10 +1193,10 @@ void *serialize_shader(void *out, size_t *sz, shader *s, GLboolean save_bindings
+ #include "utils/shader_candidate.h"
+ #include "utils/shader_binary.h"
+ 
+-GLboolean unserialize_shader(void *in, size_t sz, shader *s, GLboolean load_bindings) {
++GLboolean unserialize_shader(const void *in, size_t sz, shader *s, GLboolean load_bindings) {
+ 	if (!in || sz < sizeof(uint32_t) || s->prog)
+ 		return GL_FALSE;
+-	uint8_t *buf = (uint8_t *)in;
++	const uint8_t *buf = (const uint8_t *)in;
+ 	uint32_t matrix_uniforms_num;
+ 	vgl_fast_memcpy(&matrix_uniforms_num, buf, sizeof(uint32_t));
+ 	if (matrix_uniforms_num > (sz - sizeof(uint32_t)) / sizeof(uint32_t))
+@@ -1276,6 +1293,60 @@ static GLboolean load_shader_cache(SceUID f, shader *s, GLboolean bindings) {
+ }
+ #endif
+ 
++static const SceGxmProgram *vgl_shark_compile_with_retry(const char *src, uint32_t *out_size, shark_type stype, int32_t use_fp, int32_t use_fi) {
++	if (!src || !out_size)
++		return NULL;
++	const uint32_t src_len = (uint32_t)strlen(src);
++	*out_size = src_len;
++	const SceGxmProgram *output = shark_compile_shader_extended(src, out_size, stype, compiler_opts, compiler_fastmath, use_fp, use_fi);
++	if (output && *out_size)
++		return output;
++
++	/* On spill / warning 7203 / optimizer failure: prepend #pragma warning (disable:7203) and retry, then fall back to SHARK_OPT_SAFE + FP32. */
++	static const char kDisable7203[] = "#pragma warning (disable:7203)\n";
++	const GLboolean has_pragma = strncmp(src, kDisable7203, sizeof(kDisable7203) - 1) == 0;
++	const char *retry_src = src;
++	uint32_t retry_len = src_len;
++	char *prefixed = NULL;
++	if (!has_pragma) {
++		retry_len = src_len + (uint32_t)(sizeof(kDisable7203) - 1);
++		prefixed = (char *)vglMalloc(retry_len + 1);
++		if (prefixed) {
++			vgl_fast_memcpy(prefixed, kDisable7203, sizeof(kDisable7203) - 1);
++			vgl_fast_memcpy(prefixed + sizeof(kDisable7203) - 1, src, src_len + 1);
++			retry_src = prefixed;
++		} else {
++			retry_len = src_len;
++		}
++	}
++
++	if (prefixed && compiler_opts != SHARK_OPT_SAFE) {
++#ifdef HAVE_SHARK_LOG
++		if (shark_log) {
++			vgl_free(shark_log);
++			shark_log = NULL;
++		}
++#endif
++		shark_clear_output();
++		*out_size = retry_len;
++		output = shark_compile_shader_extended(retry_src, out_size, stype, compiler_opts, compiler_fastmath, use_fp, use_fi);
++	}
++	if ((!output || !*out_size) && (compiler_opts != SHARK_OPT_SAFE || use_fp || prefixed)) {
++#ifdef HAVE_SHARK_LOG
++		if (shark_log) {
++			vgl_free(shark_log);
++			shark_log = NULL;
++		}
++#endif
++		shark_clear_output();
++		*out_size = retry_len;
++		output = shark_compile_shader_extended(retry_src, out_size, stype, SHARK_OPT_SAFE, compiler_fastmath, 0, use_fi);
++	}
++	if (prefixed)
++		vgl_free(prefixed);
++	return (output && *out_size) ? output : NULL;
++}
++
+ #ifdef HAVE_SHADER_CACHE
+ #define vgl_compile_shader(shd, sv) compile_shader(shd, sv, fname)
+ #include "utils/shader_cache_io.h"
+@@ -1286,14 +1357,22 @@ static inline __attribute__((always_inline)) void compile_shader(shader *s, GLbo
+ #endif
+ 	if (s->prog || !s->source)
+ 		return;
++	vgl_compiler_lock();
++	if (!__atomic_load_n(&is_shark_online, __ATOMIC_ACQUIRE) && !vgl_ensure_shader_compiler()) {
++		vgl_compiler_unlock();
++		SET_GL_ERROR(GL_INVALID_OPERATION)
++	}
+ 	// Compiling shader source
+ 	vgl_stats_cur.shader_compiles++; // Infected port (patch 0005)
+ #ifdef HAVE_SHADER_CACHE
+ 	GLboolean cache_ready = GL_FALSE;
+ #endif
+ 	shader candidate = {0};
+-	candidate.size = (uint32_t)strlen((const char *)s->source);
+-	const SceGxmProgram *output = shark_compile_shader_extended((const char *)s->source, &candidate.size, s->type == GL_FRAGMENT_SHADER ? SHARK_FRAGMENT_SHADER : SHARK_VERTEX_SHADER, compiler_opts, compiler_fastmath, compiler_fastprecision, compiler_fastint);
++	const GLboolean is_frag = (s->type == GL_FRAGMENT_SHADER || s->type == GL_CG_FRAGMENT_SHADER_EXT);
++	const GLboolean force_fp32 = s->force_fp32;
++	const int32_t use_fp = (is_frag && !force_fp32) ? (compiler_fastprecision || compiler_frag_fastprecision) : 0;
++	const int32_t use_fi = force_fp32 ? 0 : (is_frag ? (compiler_fastint || compiler_frag_fastint) : compiler_fastint);
++	const SceGxmProgram *output = vgl_shark_compile_with_retry((const char *)s->source, &candidate.size, is_frag ? SHARK_FRAGMENT_SHADER : SHARK_VERTEX_SHADER, use_fp, use_fi);
+ 	if (output && candidate.size) {
+ 		SceGxmProgram *res = (SceGxmProgram *)vglMalloc(candidate.size);
+ 		if (!res)
+@@ -1356,6 +1435,7 @@ done:
+ 	shark_log = NULL;
+ #endif
+ 	shark_clear_output();
++	vgl_compiler_unlock();
+ #ifdef HAVE_SHADER_CACHE
+ 	if (cache_ready)
+ 		vgl_cache_compiled_shader(s, save_bindings, cache_fname);
+@@ -2452,10 +2532,12 @@ void shark_log_cb(const char *msg, shark_log_level msg_level, int line) {
+ }
+ #endif
+ 
+-static inline __attribute__((always_inline)) float *get_uniform_alias_data_ptr(uniform *src, uint32_t cnt, const char *name) {
++static inline __attribute__((always_inline)) float *get_uniform_alias_data_ptr(uniform *src, uint32_t cnt, const char *name, SceGxmParameterType *frag_type) {
+ 	for (int i = 0; i < cnt; i++) {
+ 		uniform *u = &src[i];
+ 		if (!strcmp(name, sceGxmProgramParameterGetName(u->ptr))) {
++			if (frag_type)
++				*frag_type = u->param_type;
+ 			return u->fptr;
+ 		}
+ 	}
+@@ -2493,6 +2575,13 @@ void vglSetupRuntimeShaderCompiler(shark_opt opt_level, int32_t use_fastmath, in
+ 	compiler_fastint = use_fastint;
+ }
+ 
++void vglSetupRuntimeShaderCompilerFrag(shark_opt opt_level, int32_t use_fastmath, int32_t frag_fastprecision, int32_t frag_fastint) {
++	compiler_opts = opt_level;
++	compiler_fastmath = use_fastmath;
++	compiler_frag_fastprecision = frag_fastprecision ? 1 : 0;
++	compiler_frag_fastint = frag_fastint ? 1 : 0;
++}
++
+ GLuint glCreateShader(GLenum shaderType) {
+ #ifndef SKIP_ERROR_HANDLING
+ 	if (shaderType != GL_FRAGMENT_SHADER && shaderType != GL_VERTEX_SHADER && shaderType != GL_CG_FRAGMENT_SHADER_EXT && shaderType != GL_CG_VERTEX_SHADER_EXT) {
+@@ -2584,7 +2673,7 @@ void glGetShaderInfoLog(GLuint handle, GLsizei maxLength, GLsizei *length, GLcha
+ 	GLsizei len = 0;
+ #ifdef HAVE_SHARK_LOG
+ 	shader *s = shaders[handle - 1];
+-	if (s->log) {
++	if (s->log && maxLength > 0) {
+ 		len = min(strlen(s->log), maxLength - 1);
+ 		vgl_fast_memcpy(infoLog, s->log, len);
+ 		infoLog[len] = 0;
+@@ -2607,11 +2696,12 @@ void glGetShaderSource(GLuint handle, GLsizei bufSize, GLsizei *length, GLchar *
+ 	shader *s = shaders[handle - 1];
+ 
+ 	GLsizei size = 0;
+-	if (s->source) {
++	if (s->source && bufSize > 0) {
+ 		GLsizei src_len = strlen(s->source);
+ 		if (bufSize <= src_len)
+ 			src_len = bufSize - 1;
+-		strncpy(source, s->source, src_len);
++		vgl_fast_memcpy(source, s->source, src_len);
++		source[src_len] = 0;
+ 		size = src_len;
+ 	}
+ 	if (length)
+@@ -2660,6 +2750,7 @@ void glShaderSource(GLuint handle, GLsizei count, const GLchar *const *string, c
+ 	vgl_free(s->source);
+ 	s->source = source;
+ 	s->size = size;
++	s->force_fp32 = (strstr(source, "VGL_FP32") != NULL) ? GL_TRUE : GL_FALSE;
+ }
+ 
+ void glShaderBinary(GLsizei count, const GLuint *handles, GLenum binaryFormat, const void *binary, GLsizei length) {
+@@ -2684,6 +2775,11 @@ void glCompileShader(GLuint handle) {
+ 	// If we use VGL_MODE_POSTPONED, we compile shaders in glLinkProgram
+ 	if (s->is_glsl && glsl_sema_mode == VGL_MODE_POSTPONED)
+ 		return;
++
++	// If vitaShaRK is not enabled, we try to initialize it (unless deferred until uncached compile)
++	if (!__atomic_load_n(&vgl_lazy_shader_compiler, __ATOMIC_ACQUIRE) && !__atomic_load_n(&is_shark_online, __ATOMIC_ACQUIRE) && !vgl_ensure_shader_compiler()) {
++		SET_GL_ERROR(GL_INVALID_OPERATION)
++	}
+ 	
+ #ifdef HAVE_SHADER_CACHE
+ 	char fname[256];
+@@ -2693,7 +2789,7 @@ void glCompileShader(GLuint handle) {
+ 	{
+ 		uint32_t psz = 0;
+ 		const void *pb = vgl_pack_find(s->type == GL_FRAGMENT_SHADER, hash, &psz);
+-		if (pb && unserialize_shader((void *)pb, psz, s, GL_FALSE)) {
++		if (pb && unserialize_shader(pb, psz, s, GL_FALSE)) {
+ 			vgl_stats_cur.shader_cache_hits++;
+ 			vgl_free(s->source);
+ 			s->source = NULL;
+@@ -2709,7 +2805,7 @@ void glCompileShader(GLuint handle) {
+ #endif
+ 
+ 	// If vitaShaRK is not enabled, we try to initialize it
+-	if (!is_shark_online && !start_shader_compiler()) {
++	if (!__atomic_load_n(&is_shark_online, __ATOMIC_ACQUIRE) && !vgl_ensure_shader_compiler()) {
+ 		SET_GL_ERROR(GL_INVALID_OPERATION)
+ 	}
+ 
+@@ -3124,7 +3220,7 @@ void glLinkProgram(GLuint progr) {
+ 		}
+ #endif
+ 		if (!p->vshader->prog || !p->fshader->prog) {
+-			if (!is_shark_online && !start_shader_compiler()) {
++			if (!__atomic_load_n(&is_shark_online, __ATOMIC_ACQUIRE) && !vgl_ensure_shader_compiler()) {
+ 				glsl_sema_mode = VGL_MODE_POSTPONED;
+ 				SET_GL_ERROR(GL_INVALID_OPERATION)
+ 			}
+@@ -3232,6 +3328,8 @@ void glLinkProgram(GLuint progr) {
+ 				uniform *u = &p->frag_uniforms[j++];
+ 				u->ptr = param;
+ 				u->type = sceGxmProgramParameterIsSamplerCube(param) ? UNIFORM_CUBE_SAMPLER : UNIFORM_SAMPLER;
++				u->param_type = sceGxmProgramParameterGetType(param);
++				u->frag_param_type = u->param_type;
+ 				u->sampler_index = 0;
+ 				p->frag_texunits[texunit_idx - 1] = u;
+ #ifdef HAVE_GLSL_TEXTURE_SIZE
+@@ -3256,6 +3354,8 @@ void glLinkProgram(GLuint progr) {
+ 				u->vptr = NULL;
+ 				u->fptr = (uint8_t *)p->unif_fbuffer + sceGxmProgramParameterGetResourceIndex(param) * 4;
+ 				u->type = UNIFORM_DATA;
++				u->param_type = sceGxmProgramParameterGetType(param);
++				u->frag_param_type = u->param_type;
+ #ifdef HAVE_GLSL_TEXTURE_SIZE
+ 				u->sampler = NULL;
+ 				const char *pname = sceGxmProgramParameterGetName(param);
+@@ -3348,6 +3448,8 @@ void glLinkProgram(GLuint progr) {
+ 				uniform *u = &p->vert_uniforms[j++];
+ 				u->ptr = param;
+ 				u->type = sceGxmProgramParameterIsSamplerCube(param) ? UNIFORM_CUBE_SAMPLER : UNIFORM_SAMPLER;
++				u->param_type = sceGxmProgramParameterGetType(param);
++				u->frag_param_type = u->param_type;
+ 				u->sampler_index = 0;
+ 				p->vert_texunits[texunit_idx - 1] = u;
+ 			} else if (cat == SCE_GXM_PARAMETER_CATEGORY_UNIFORM && sceGxmProgramParameterGetContainerIndex(param) == UBOS_NUM) {
+@@ -3356,8 +3458,10 @@ void glLinkProgram(GLuint progr) {
+ 				uniform *u = &p->vert_uniforms[j++];
+ 				u->ptr = param;
+ 				u->type = UNIFORM_DATA;
++				u->param_type = sceGxmProgramParameterGetType(param);
++				u->frag_param_type = u->param_type;
+ 				u->vptr = (uint8_t *)p->unif_vbuffer + sceGxmProgramParameterGetResourceIndex(param) * 4;
+-				u->fptr = get_uniform_alias_data_ptr(p->frag_uniforms, p->frag_uniforms_num, sceGxmProgramParameterGetName(param));
++				u->fptr = get_uniform_alias_data_ptr(p->frag_uniforms, p->frag_uniforms_num, sceGxmProgramParameterGetName(param), &u->frag_param_type);
+ 			}
+ 			ptr += 4;
+ 		}
+@@ -3480,6 +3584,11 @@ void glUniformBlockBinding(GLuint prog, GLuint uniformBlockIndex, GLuint uniform
+ }
+ 
+ GLint glGetUniformLocation(GLuint prog, const GLchar *name) {
++#ifndef SKIP_ERROR_HANDLING
++	if (!prog || prog > MAX_CUSTOM_PROGRAMS || progs[prog - 1].status != PROG_LINKED) {
++		SET_GL_ERROR_WITH_RET(GL_INVALID_OPERATION, -1)
++	}
++#endif
+ 	// Grabbing passed program
+ 	program *p = &progs[prog - 1];
+ 
+@@ -3553,34 +3662,47 @@ GLint glGetUniformLocation(GLuint prog, const GLchar *name) {
+ 
+ #define vgl_fill_uniform_data(p, type, size, count) { \
+ 	vgl_note_unif_write(u->vptr, u->fptr); \
++	const SceGxmParameterType dst_type = u->param_type; \
++	const SceGxmParameterType frag_type = u->frag_param_type; \
+ 	if (count == 1 && size >= 1 && size <= 4 && offs == 0 && (type == SCE_GXM_PARAMETER_TYPE_F32 || type == SCE_GXM_PARAMETER_TYPE_S32)) { \
+-		const SceGxmParameterType dst_type = sceGxmProgramParameterGetType(u->ptr); \
+-		if (dst_type == type) { \
+-			if (u->vptr) { \
++		if (u->vptr) { \
++			if (dst_type == type) \
+ 				__builtin_memcpy(u->vptr, p, size * sizeof(uint32_t)); \
+-				dirty_shader_vert_unifs = GL_TRUE; \
+-			} \
+-			if (u->fptr) { \
++			else \
++				vglSetUniformData(u->vptr, dst_type, offs, count, size, p, type); \
++			dirty_shader_vert_unifs = GL_TRUE; \
++		} \
++		if (u->fptr) { \
++			if (frag_type == type) \
+ 				__builtin_memcpy(u->fptr, p, size * sizeof(uint32_t)); \
+-				dirty_shader_frag_unifs = GL_TRUE; \
+-			} \
+-		} else { \
+-			if (u->vptr) { \
++			else \
++				vglSetUniformData(u->fptr, frag_type, offs, count, size, p, type); \
++			dirty_shader_frag_unifs = GL_TRUE; \
++		} \
++	} else if (type == SCE_GXM_PARAMETER_TYPE_F32 && size == 4 && count > 0 && (dst_type == SCE_GXM_PARAMETER_TYPE_F32 || frag_type == SCE_GXM_PARAMETER_TYPE_F32)) { \
++		const uint32_t bytes = (uint32_t)count * 16u; \
++		const uint32_t byte_offs = (uint32_t)offs * 16u; \
++		if (u->vptr) { \
++			if (dst_type == SCE_GXM_PARAMETER_TYPE_F32) \
++				vgl_fast_memcpy((uint8_t *)u->vptr + byte_offs, p, bytes); \
++			else \
+ 				vglSetUniformData(u->vptr, dst_type, offs, count, size, p, type); \
+-				dirty_shader_vert_unifs = GL_TRUE; \
+-			} \
+-			if (u->fptr) { \
+-				vglSetUniformData(u->fptr, dst_type, offs, count, size, p, type); \
+-				dirty_shader_frag_unifs = GL_TRUE; \
+-			} \
++			dirty_shader_vert_unifs = GL_TRUE; \
++		} \
++		if (u->fptr) { \
++			if (frag_type == SCE_GXM_PARAMETER_TYPE_F32) \
++				vgl_fast_memcpy((uint8_t *)u->fptr + byte_offs, p, bytes); \
++			else \
++				vglSetUniformData(u->fptr, frag_type, offs, count, size, p, type); \
++			dirty_shader_frag_unifs = GL_TRUE; \
+ 		} \
+ 	} else { \
+ 		if (u->vptr) { \
+-			vglSetUniformData(u->vptr, sceGxmProgramParameterGetType(u->ptr), offs, count, size, p, type); \
++			vglSetUniformData(u->vptr, dst_type, offs, count, size, p, type); \
+ 			dirty_shader_vert_unifs = GL_TRUE; \
+ 		} \
+ 		if (u->fptr) { \
+-			vglSetUniformData(u->fptr, sceGxmProgramParameterGetType(u->ptr), offs, count, size, p, type); \
++			vglSetUniformData(u->fptr, frag_type, offs, count, size, p, type); \
+ 			dirty_shader_frag_unifs = GL_TRUE; \
+ 		} \
+ 	} \
+@@ -4437,24 +4559,34 @@ void glGetActiveAttrib(GLuint prog, GLuint index, GLsizei bufSize, GLsizei *leng
+ 
+ 	int i, cnt = sceGxmProgramGetParameterCount(p->vshader->prog);
+ 	uint32_t *ptr = vglProgramGetParameterBase(p->vshader->prog);
+-	SceGxmProgramParameter *param;
++	SceGxmProgramParameter *param = NULL;
+ 	for (i = 0; i < cnt; i++) {
+-		param = (SceGxmProgramParameter *)ptr;
+-		if (sceGxmProgramParameterGetCategory(param) == SCE_GXM_PARAMETER_CATEGORY_ATTRIBUTE && (sceGxmProgramParameterGetResourceIndex(param) / 4) == index)
++		SceGxmProgramParameter *cand = (SceGxmProgramParameter *)ptr;
++		if (sceGxmProgramParameterGetCategory(cand) == SCE_GXM_PARAMETER_CATEGORY_ATTRIBUTE && (sceGxmProgramParameterGetResourceIndex(cand) / 4) == index) {
++			param = cand;
+ 			break;
++		}
+ 		ptr += 4;
+ 	}
++	if (!param)
++		return;
+ 
+ 	// Copying attribute name
+ 	const char *pname = sceGxmProgramParameterGetName(param);
++	if (type)
++		*type = gxm_attr_type_to_gl(sceGxmProgramParameterGetComponentCount(param), sceGxmProgramParameterGetArraySize(param));
++	if (size)
++		*size = 1;
++	if (bufSize == 0 || !name) {
++		if (length)
++			*length = 0;
++		return;
++	}
+ 	bufSize = min(strlen(pname), bufSize - 1);
+ 	if (length)
+ 		*length = bufSize;
+ 	strncpy(name, pname, bufSize);
+ 	name[bufSize] = 0;
+-
+-	*type = gxm_attr_type_to_gl(sceGxmProgramParameterGetComponentCount(param), sceGxmProgramParameterGetArraySize(param));
+-	*size = 1;
+ }
+ 
+ void glGetActiveUniform(GLuint prog, GLuint index, GLsizei bufSize, GLsizei *length, GLint *size, GLenum *type, GLchar *name) {
+diff --git a/source/ffp.c b/source/ffp.c
+index c03a924..1db4665 100644
+--- a/source/ffp.c
++++ b/source/ffp.c
+@@ -834,8 +834,8 @@ uint8_t reload_ffp_shaders(SceGxmVertexAttribute *attrs, SceGxmVertexStream *str
+ 			sceIoClose(f);
+ 		} else {
+ 			// Restarting vitaShaRK if we released it before
+-			if (!is_shark_online)
+-				start_shader_compiler();
++			if (!__atomic_load_n(&is_shark_online, __ATOMIC_ACQUIRE))
++				vgl_ensure_shader_compiler();
+ 
+ 			// Compiling the new shader
+ 			char vshader[8192];
+@@ -1062,8 +1062,8 @@ uint8_t reload_ffp_shaders(SceGxmVertexAttribute *attrs, SceGxmVertexStream *str
+ 			sceIoClose(f);
+ 		} else {
+ 			// Restarting vitaShaRK if we released it before
+-			if (!is_shark_online)
+-				start_shader_compiler();
++			if (!__atomic_load_n(&is_shark_online, __ATOMIC_ACQUIRE))
++				vgl_ensure_shader_compiler();
+ 
+ 			// Compiling the new shader
+ 			char fshader[8192];
+diff --git a/source/framebuffers.c b/source/framebuffers.c
+index 13ad83d..5f8468b 100644
+--- a/source/framebuffers.c
++++ b/source/framebuffers.c
+@@ -63,6 +63,7 @@ static void update_framebuffer_msaa(framebuffer *fb, SceGxmMultisampleMode mode)
+ 		mark_depth_stencil_as_dirty(fb->depthbuffer_ptr);
+ #endif
+ 		fb->depthbuffer_ptr = NULL;
++		fb->depth_tiled = GL_FALSE;
+ 	}
+ 	fb->depthbuffer_state &= ~DEPTHBUFFER_READY;
+ 	fb->msaa_mode = mode;
+@@ -150,6 +151,9 @@ GLboolean _glReadPixels_gpu(GLint x, GLint y, GLsizei width, GLsizei height, GLe
+ 	
+ 	void *dst;
+ 	if (active_read_fb) {
++		if (!active_read_fb->data) {
++			return GL_FALSE;
++		}
+ 		SceGxmTransferFormat src_fmt = tex_format_to_transfer(active_read_fb->format);
+ 		if (src_fmt == 0xFFFFFFFF) {
+ 			return GL_FALSE;
+@@ -262,6 +266,8 @@ inline __attribute__((always_inline)) void glGenFramebuffers(GLsizei n, GLuint *
+ #endif
+ 			framebuffers[i].depthbuffer_state = DEPTHBUFFER_MISSING;
+ 			framebuffers[i].depthbuffer_ptr = NULL;
++			framebuffers[i].depth_sampled = GL_FALSE;
++			framebuffers[i].depth_tiled = GL_FALSE;
+ 			framebuffers[i].target = NULL;
+ 			framebuffers[i].tex = NULL;
+ 		}
+@@ -329,6 +335,8 @@ void glDeleteFramebuffers(GLsizei n, const GLuint *ids) {
+ #ifndef DEPTH_STENCIL_HACK
+ 			if (fb->depthbuffer_ptr) {
+ 				mark_depth_stencil_as_dirty(fb->depthbuffer_ptr);
++				fb->depthbuffer_ptr = NULL;
++				fb->depth_tiled = GL_FALSE;
+ 			}
+ #endif
+ 		}
+@@ -416,6 +424,7 @@ void glFramebufferRenderbuffer(GLenum target, GLenum attachment, GLenum renderbu
+ #endif
+ 	}
+ 	fb->depthbuffer_ptr = NULL;
++	fb->depth_tiled = GL_FALSE;
+ 
+ 	switch (attachment) {
+ 	case GL_DEPTH_STENCIL_ATTACHMENT:
+@@ -447,6 +456,7 @@ void glNamedFramebufferRenderbuffer(GLuint target, GLenum attachment, GLenum ren
+ 		mark_depth_stencil_as_dirty(fb->depthbuffer_ptr);
+ #endif
+ 		fb->depthbuffer_ptr = NULL;
++		fb->depth_tiled = GL_FALSE;
+ 	}
+ 
+ 	switch (attachment) {
+@@ -700,6 +710,10 @@ void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format
+ 	uint8_t *src;
+ 	int stride, src_bpp, dst_bpp;
+ 	if (active_read_fb) {
++		// Double check that colorsurface and source texture are synced
++		if (active_read_fb->tex && sceGxmColorSurfaceGetData(&active_read_fb->colorbuffer) != active_read_fb->tex->data) {
++			_glFramebufferTexture2D(active_read_fb, GL_COLOR_ATTACHMENT0, active_read_fb->tex, 1);
++		}
+ 		switch (active_read_fb->format) {
+ 		case SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR:
+ 			if ((format == GL_RGBA || format == GL_RGBA8) && type == GL_UNSIGNED_BYTE) {
+@@ -912,6 +926,11 @@ void vglReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum forma
+ 		return;
+ 	}
+ 
++	// Double check that colorsurface and source texture are synced
++	if (active_read_fb && active_read_fb->tex && sceGxmColorSurfaceGetData(&active_read_fb->colorbuffer) != active_read_fb->tex->data) {
++		_glFramebufferTexture2D(active_read_fb, GL_COLOR_ATTACHMENT0, active_read_fb->tex, 1);
++	}
++
+ 	GLboolean res = _glReadPixels_gpu(x, y, width, height, format, type, data, GL_TRUE);
+ #ifndef SKIP_ERROR_HANDLING
+ 	if (!res) {
+@@ -931,9 +950,16 @@ void glBlitNamedFramebuffer(GLuint readFramebuffer, GLuint drawFramebuffer, GLin
+ 	case GL_COLOR_BUFFER_BIT:
+ 		break;
+ 	default:
++		active_write_fb = real_write_fb;
+ 		SET_GL_ERROR_WITH_VALUE(GL_INVALID_OPERATION, mask)
+ 	}
+ 
++	framebuffer *read_fb = (framebuffer *)readFramebuffer;
++	if (readFramebuffer && !read_fb->tex) {
++		active_write_fb = real_write_fb;
++		return;
++	}
++
+ 	scene_reset();
+ 
+ 	// Invalidating viewport and culling
+@@ -961,7 +987,6 @@ void glBlitNamedFramebuffer(GLuint readFramebuffer, GLuint drawFramebuffer, GLin
+ 	}
+ 	
+ 	// Set fragment texture to read framebuffer bound color attachment
+-	framebuffer *read_fb = (framebuffer *)readFramebuffer;
+ 	SceGxmTexture *tex = readFramebuffer ? &read_fb->tex->gxm_tex : &gxm_color_surfaces[display_read_mode == GL_BACK ? gxm_back_buffer_index : gxm_front_buffer_index].backgroundTex;
+ 	if (filter == GL_LINEAR) {
+ 		vglSetTexMagFilter(tex, SCE_GXM_TEXTURE_FILTER_LINEAR);
+@@ -1062,6 +1087,11 @@ void vglTexImageDepthBuffer(GLenum target) {
+ 	switch (target) {
+ 	case GL_TEXTURE_2D: {
+ 		if (active_read_fb) {
++			const GLboolean was_tiled = active_read_fb->depth_tiled;
++			vglSetFramebufferDepthSampled((GLuint)active_read_fb, GL_TRUE);
++			if (was_tiled || !active_read_fb->depthbuffer_ptr) {
++				return;
++			}
+ 			sceGxmDepthStencilSurfaceSetForceStoreMode(active_read_fb->depthbuffer_ptr, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED);
+ 			sceGxmTextureInitLinear(&tex->gxm_tex, active_read_fb->depthbuffer_ptr->depthData, SCE_GXM_TEXTURE_FORMAT_DF32M, active_read_fb->width, active_read_fb->height, 0);
+ 		} else {
+diff --git a/source/gxm.c b/source/gxm.c
+index 521a7dc..e1235fb 100644
+--- a/source/gxm.c
++++ b/source/gxm.c
+@@ -67,6 +67,7 @@ GLboolean dirty_query = GL_FALSE; // Flag whether occlusion queries needs result
+ static GLboolean needs_end_scene = GL_FALSE; // Flag for gxm end scene requirement at scene reset
+ static GLboolean needs_scene_reset = GL_TRUE; // Flag for when a scene reset is required
+ static GLboolean scene_not_flushed = GL_FALSE; // Flag for when a scene had been forcibly flushed as last operation
++GLboolean is_gxm_state_safe = GL_TRUE; // Flag guarding glFinish() vs sceGxmFinish() during depth/stencil recovery
+ 
+ SceGxmContext *gxm_context; // sceGxm context instance
+ GLenum vgl_error = GL_NO_ERROR; // Error returned by glGetError
+@@ -448,20 +449,87 @@ int garbage_collector(unsigned int args, void *arg) {
+ #endif
+ }
+ 
++static SceKernelLwMutexWork vgl_compiler_mutex;
++static int vgl_compiler_mutex_state = 0; /* 0 = uninit, 1 = initing, 2 = ready */
++GLboolean vgl_lazy_shader_compiler = GL_FALSE;
++static GLboolean vgl_compiler_init_failed = GL_FALSE;
++
++void vgl_compiler_lock(void) {
++	int st = __atomic_load_n(&vgl_compiler_mutex_state, __ATOMIC_ACQUIRE);
++	if (st != 2) {
++		int expected = 0;
++		if (__atomic_compare_exchange_n(&vgl_compiler_mutex_state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++			int r = sceKernelCreateLwMutex(&vgl_compiler_mutex, "vgl compiler", SCE_KERNEL_MUTEX_ATTR_RECURSIVE, 0, NULL);
++			__atomic_store_n(&vgl_compiler_mutex_state, (r >= 0) ? 2 : 0, __ATOMIC_RELEASE);
++			if (r < 0)
++				return;
++		} else {
++			while (__atomic_load_n(&vgl_compiler_mutex_state, __ATOMIC_ACQUIRE) == 1)
++				sceKernelDelayThread(10);
++			if (__atomic_load_n(&vgl_compiler_mutex_state, __ATOMIC_ACQUIRE) != 2)
++				return;
++		}
++	}
++	sceKernelLockLwMutex(&vgl_compiler_mutex, 1, NULL);
++}
++
++void vgl_compiler_unlock(void) {
++	if (__atomic_load_n(&vgl_compiler_mutex_state, __ATOMIC_ACQUIRE) == 2)
++		sceKernelUnlockLwMutex(&vgl_compiler_mutex, 1);
++}
++
++void vglSetLazyShaderCompiler(GLboolean enable) {
++	__atomic_store_n(&vgl_lazy_shader_compiler, enable ? GL_TRUE : GL_FALSE, __ATOMIC_RELEASE);
++}
++
++GLboolean vglHasRuntimeShaderCompiler(void) {
++	if (__atomic_load_n(&is_shark_online, __ATOMIC_ACQUIRE))
++		return GL_TRUE;
++	if (__atomic_load_n(&vgl_lazy_shader_compiler, __ATOMIC_ACQUIRE) &&
++		!__atomic_load_n(&vgl_compiler_init_failed, __ATOMIC_ACQUIRE))
++		return GL_TRUE;
++	return GL_FALSE;
++}
++
+ GLboolean start_shader_compiler(void) {
++	if (__atomic_load_n(&is_shark_online, __ATOMIC_ACQUIRE))
++		return GL_TRUE;
+ 	shark_set_allocators(vglMalloc, vglFree);
+-	is_shark_online = shark_init(NULL) >= 0;
++	GLboolean online = shark_init(NULL) >= 0;
+ 
+ 	// If standard path failed to init we try to init it with ScePiglet path
+-	if (!is_shark_online) {
+-		is_shark_online = shark_init("ur0:data/external/libshacccg.suprx") >= 0;
++	if (!online) {
++		online = shark_init("ur0:data/external/libshacccg.suprx") >= 0;
+ #ifdef LOG_ERRORS
+-		if (!is_shark_online)
++		if (!online)
+ 			vgl_log("%s:%d Fatal error: SceShaccCg not found.\n", __FILE__, __LINE__);
+ #endif
+ 	}
++	if (online) {
++#if defined(HAVE_SHARK_LOG) || defined(LOG_ERRORS)
++		shark_install_log_cb(shark_log_cb);
++		shark_set_warnings_level(SHARK_WARN_HIGH);
++#endif
++		__atomic_store_n(&vgl_compiler_init_failed, GL_FALSE, __ATOMIC_RELEASE);
++		__atomic_store_n(&is_shark_online, GL_TRUE, __ATOMIC_RELEASE);
++	} else {
++		__atomic_store_n(&vgl_compiler_init_failed, GL_TRUE, __ATOMIC_RELEASE);
++	}
+ 
+-	return is_shark_online;
++	return online;
++}
++
++GLboolean vgl_ensure_shader_compiler(void) {
++	if (__atomic_load_n(&is_shark_online, __ATOMIC_ACQUIRE))
++		return GL_TRUE;
++	if (__atomic_load_n(&vgl_compiler_init_failed, __ATOMIC_ACQUIRE))
++		return GL_FALSE;
++	vgl_compiler_lock();
++	GLboolean ok = __atomic_load_n(&is_shark_online, __ATOMIC_ACQUIRE)
++		? GL_TRUE
++		: (__atomic_load_n(&vgl_compiler_init_failed, __ATOMIC_ACQUIRE) ? GL_FALSE : start_shader_compiler());
++	vgl_compiler_unlock();
++	return ok;
+ }
+ 
+ void init_gxm(void) {
+@@ -485,12 +553,9 @@ void init_gxm(void) {
+ 	sceRazorGpuCaptureEnableSalvage("ux0:data/vitagl_gpucrash.sgx");
+ #endif
+ 
+-	// Initializing runtime shader compiler
+-	if (start_shader_compiler()) {
+-#if defined(HAVE_SHARK_LOG) || defined(LOG_ERRORS)
+-		shark_install_log_cb(shark_log_cb);
+-		shark_set_warnings_level(SHARK_WARN_HIGH);
+-#endif
++	// Initializing runtime shader compiler (unless deferred until first uncached compile)
++	if (!__atomic_load_n(&vgl_lazy_shader_compiler, __ATOMIC_ACQUIRE)) {
++		start_shader_compiler();
+ 	}
+ 
+ #ifndef HAVE_SINGLE_THREADED_GC
+@@ -622,7 +687,33 @@ void init_display_color_surfaces(GLboolean is_swap) {
+ 	}
+ }
+ 
+-static void init_depth_stencil_buffer(uint32_t w, uint32_t h, SceGxmDepthStencilSurface *surface, GLboolean has_stencil, SceGxmMultisampleMode samples) {
++static GLboolean vgl_tiled_offscreen_depth = GL_FALSE;
++
++void vglSetTiledOffscreenDepth(GLboolean enable) {
++	vgl_tiled_offscreen_depth = enable ? GL_TRUE : GL_FALSE;
++}
++
++void vglSetFramebufferDepthSampled(GLuint fb, GLboolean sampled) {
++	if (!fb)
++		return;
++	framebuffer *f = (framebuffer *)fb;
++	f->depth_sampled = sampled ? GL_TRUE : GL_FALSE;
++	if (f->depth_sampled && f->depth_tiled && f->depthbuffer_ptr) {
++#ifndef DEPTH_STENCIL_HACK
++		mark_depth_stencil_as_dirty(f->depthbuffer_ptr);
++#endif
++		f->depthbuffer_ptr = NULL;
++		f->depthbuffer_state &= ~DEPTHBUFFER_READY;
++		f->depth_tiled = GL_FALSE;
++	} else if (f->depthbuffer_ptr) {
++#ifndef STORE_DEPTH_STENCIL
++		sceGxmDepthStencilSurfaceSetForceStoreMode(f->depthbuffer_ptr,
++			f->depth_sampled ? SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_STORE_DISABLED);
++#endif
++	}
++}
++
++static GLboolean init_depth_stencil_buffer_ex(uint32_t w, uint32_t h, SceGxmDepthStencilSurface *surface, GLboolean has_stencil, SceGxmMultisampleMode samples, GLboolean tiled) {
+ 	// Calculating sizes for depth and stencil surfaces
+ 	unsigned int depth_stencil_width = VGL_ALIGN(w, SCE_GXM_TILE_SIZEX);
+ #ifndef DEPTH_STENCIL_HACK
+@@ -634,8 +725,15 @@ static void init_depth_stencil_buffer(uint32_t w, uint32_t h, SceGxmDepthStencil
+ 		depth_stencil_samples *= 4;
+ 	}
+ 
++	is_gxm_state_safe = GL_FALSE;
++
+ 	// Allocating depth surface
+ 	void *depth_buffer = gpu_alloc_mapped_aligned_for_gpu(SCE_GXM_DEPTHSTENCIL_SURFACE_ALIGNMENT, 4 * depth_stencil_samples);
++	if (!depth_buffer) {
++		is_gxm_state_safe = GL_TRUE;
++		vgl_log("%s:%d Failed to allocate a depth surface of %u bytes.\n", __FILE__, __LINE__, 4 * depth_stencil_samples);
++		return GL_FALSE;
++	}
+ 
+ #ifdef STORE_DEPTH_STENCIL
+ 	// Initializing mask update bit to 1
+@@ -646,12 +744,19 @@ static void init_depth_stencil_buffer(uint32_t w, uint32_t h, SceGxmDepthStencil
+ 	// Allocating stencil surface
+ #ifndef DEPTH_STENCIL_HACK
+ 	void *stencil_buffer = has_stencil ? gpu_alloc_mapped_aligned_for_gpu(SCE_GXM_DEPTHSTENCIL_SURFACE_ALIGNMENT, depth_stencil_samples) : NULL;
++	if (has_stencil && !stencil_buffer) {
++		is_gxm_state_safe = GL_TRUE;
++		vgl_log("%s:%d Failed to allocate a stencil surface of %u bytes.\n", __FILE__, __LINE__, depth_stencil_samples);
++		vgl_free(depth_buffer); // Never submitted: free it right away
++		return GL_FALSE;
++	}
+ #endif
+ 
+ 	// Initializing depth and stencil surfaces
+-	vglDepthStencilSurfaceInit(surface,
++	SceGxmDepthStencilSurface new_surface = *surface;
++	vglDepthStencilSurfaceInit(&new_surface,
+ 		has_stencil ? SCE_GXM_DEPTH_STENCIL_FORMAT_DF32M_S8 : SCE_GXM_DEPTH_STENCIL_FORMAT_DF32M,
+-		SCE_GXM_DEPTH_STENCIL_SURFACE_LINEAR,
++		tiled ? SCE_GXM_DEPTH_STENCIL_SURFACE_TILED : SCE_GXM_DEPTH_STENCIL_SURFACE_LINEAR,
+ 		samples == SCE_GXM_MULTISAMPLE_4X ? depth_stencil_width * 2 : depth_stencil_width,
+ #ifdef DEPTH_STENCIL_HACK
+ 		// Vita's GPU can run without actual depth/stencil memory as far as no partial rendering is hit
+@@ -661,9 +766,18 @@ static void init_depth_stencil_buffer(uint32_t w, uint32_t h, SceGxmDepthStencil
+ #endif
+ 
+ #ifdef STORE_DEPTH_STENCIL
+-	sceGxmDepthStencilSurfaceSetForceLoadMode(surface, SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED);
+-	sceGxmDepthStencilSurfaceSetForceStoreMode(surface, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED);
++	sceGxmDepthStencilSurfaceSetForceLoadMode(&new_surface, SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED);
++	sceGxmDepthStencilSurfaceSetForceStoreMode(&new_surface, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED);
+ #endif
++	*surface = new_surface;
++#ifndef DEPTH_STENCIL_HACK
++	is_gxm_state_safe = GL_TRUE;
++#endif
++	return GL_TRUE;
++}
++
++static void init_depth_stencil_buffer(uint32_t w, uint32_t h, SceGxmDepthStencilSurface *surface, GLboolean has_stencil, SceGxmMultisampleMode samples) {
++	init_depth_stencil_buffer_ex(w, h, surface, has_stencil, samples, GL_FALSE);
+ }
+ 
+ void init_display_depth_stencil_surfaces(void) {
+@@ -857,12 +971,23 @@ void scene_reset(void) {
+ 			
+ 			// If the depthbuffer is dirty, we re-gen it
+ 			if (!(active_write_fb->depthbuffer_state & DEPTHBUFFER_READY)) {
+-				init_depth_stencil_buffer(active_write_fb->width, active_write_fb->height, &active_write_fb->depthbuffer, active_write_fb->depthbuffer_state == DEPTHBUFFER_WANTS_STENCIL, VGL_FRAMEBUFFER_MSAA(active_write_fb));
++				const GLboolean use_tiled = vgl_tiled_offscreen_depth && !active_write_fb->depth_sampled;
++				if (!init_depth_stencil_buffer_ex(active_write_fb->width, active_write_fb->height, &active_write_fb->depthbuffer, active_write_fb->depthbuffer_state == DEPTHBUFFER_WANTS_STENCIL, VGL_FRAMEBUFFER_MSAA(active_write_fb), use_tiled)) {
++					needs_scene_reset = GL_TRUE;
++					needs_end_scene = GL_FALSE;
++					in_use_framebuffer = NULL;
++					return;
++				}
+ 				active_write_fb->depthbuffer_ptr = &active_write_fb->depthbuffer;
+ 				vgl_stats_cur.depth_buffers_made++;
+ 				active_write_fb->depthbuffer_state |= DEPTHBUFFER_READY;
++				active_write_fb->depth_tiled = use_tiled;
+ 			}
+ 
++#ifndef STORE_DEPTH_STENCIL
++			sceGxmDepthStencilSurfaceSetForceStoreMode(active_write_fb->depthbuffer_ptr,
++				active_write_fb->depth_sampled ? SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_STORE_DISABLED);
++#endif
+ #ifdef STORE_DEPTH_STENCIL
+ 			// Infected port (patch 0007): the depth is loaded from memory at the start of the scene only when something may be in
+ 			// it: not when the renderer said the scene's first operation clears the whole depth buffer
+@@ -1250,10 +1375,12 @@ void glFinish(void) {
+ void glReleaseShaderCompiler(void) {
+ 	THREAD_SAFE()
+ 
+-	if (is_shark_online) {
++	vgl_compiler_lock();
++	if (__atomic_load_n(&is_shark_online, __ATOMIC_ACQUIRE)) {
+ 		shark_end();
+-		is_shark_online = GL_FALSE;
++		__atomic_store_n(&is_shark_online, GL_FALSE, __ATOMIC_RELEASE);
+ 	}
++	vgl_compiler_unlock();
+ }
+ 
+ void glFlush(void) {
+diff --git a/source/misc.c b/source/misc.c
+index 4443fa3..b09cc91 100644
+--- a/source/misc.c
++++ b/source/misc.c
+@@ -194,6 +194,7 @@ void update_polygon_offset() {
+ }
+ 
+ static enum {
++	GL_CW_FRONT = GL_CW + GL_FRONT,
+ 	GL_CW_BACK = GL_CW + GL_BACK,
+ 	GL_CCW_BACK = GL_CCW + GL_BACK,
+ #ifndef HAVE_UNFLIPPED_FBOS
+@@ -210,6 +211,7 @@ void change_cull_mode() {
+ 			no_polygons_mode = GL_FALSE;
+ 			sceGxmSetCullMode(gxm_context, SCE_GXM_CULL_CCW);
+ 			break;
++		case GL_CW_FRONT:
+ 		case GL_CCW_BACK:
+ 			no_polygons_mode = GL_FALSE;
+ 			sceGxmSetCullMode(gxm_context, SCE_GXM_CULL_CW);
+@@ -225,6 +227,7 @@ void change_cull_mode() {
+ 			no_polygons_mode = GL_FALSE;
+ 			sceGxmSetCullMode(gxm_context, SCE_GXM_CULL_CW);
+ 			break;
++		case GL_CW_FRONT:
+ 		case GL_CCW_BACK:
+ 			no_polygons_mode = GL_FALSE;
+ 			sceGxmSetCullMode(gxm_context, SCE_GXM_CULL_CCW);
+@@ -662,7 +665,8 @@ void glClear(GLbitfield mask) {
+ 
+ 	invalidate_depth_test();
+ 	// Enable depth write if both depth mask is true and the depth buffer bit is active.
+-	change_depth_write(depth_mask_state && (mask & GL_DEPTH_BUFFER_BIT) ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED);
++	if (depth_mask_state && (mask & GL_DEPTH_BUFFER_BIT))
++		change_depth_write(SCE_GXM_DEPTH_WRITE_ENABLED);
+ 
+ 	sceGxmSetFrontDepthBias(gxm_context, 0, 0);
+ 	sceGxmSetBackDepthBias(gxm_context, 0, 0);
+@@ -730,7 +734,6 @@ void glClear(GLbitfield mask) {
+ 		sceGxmDrawPrecomputed(gxm_context, &clear_draw_state);
+ 
+ 	validate_depth_test();
+-	change_depth_write((depth_mask_state && depth_test_state) ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED);
+ 
+ 	refresh_stencil_settings();
+ 
+diff --git a/source/shared.h b/source/shared.h
+index 92998a6..a04c844 100644
+--- a/source/shared.h
++++ b/source/shared.h
+@@ -620,6 +620,8 @@ static inline __attribute__((always_inline)) void mark_depth_stencil_as_dirty(Sc
+ typedef struct {
+ 	GLboolean active;
+ 	GLboolean is_float;
++	GLboolean depth_sampled;
++	GLboolean depth_tiled;
+ 	uint8_t depthbuffer_state;
+ 	SceGxmRenderTarget *target;
+ 	SceGxmColorSurface colorbuffer;
+@@ -846,6 +848,7 @@ typedef struct {
+ 	uint16_t slot;
+ 	GLboolean dirty;
+ 	GLboolean is_glsl;
++	GLboolean force_fp32;
+ 	binds_map semantics;
+ #ifdef HAVE_GLSL_TEXTURE_SIZE
+ 	glsl_samplers_info sized_samplers[SCE_GXM_MAX_TEXTURE_UNITS];
+@@ -1251,6 +1254,7 @@ extern GLboolean fast_perspective_correction_hint;
+ extern GLfloat point_size; // Size of points for fixed function pipeline
+ 
+ /* gxm.c */
++extern GLboolean is_gxm_state_safe;
+ void init_gxm(void); // Inits sceGxm
+ void init_gxm_context(SceGxmContext **ctx, uint8_t ctx_slot); // Inits sceGxm context
+ void create_display_render_target(void); // Creates render target for the display
+@@ -1259,6 +1263,10 @@ void init_display_depth_stencil_surfaces(void); // Creates depth and stencil sur
+ void start_shader_patcher(void); // Creates a shader patcher instance
+ void scene_reset(void); // Resets drawing scene if required
+ GLboolean start_shader_compiler(void); // Starts a shader compiler instance
++extern GLboolean vgl_lazy_shader_compiler; // Defer loading libshacccg until first uncached compile
++GLboolean vgl_ensure_shader_compiler(void); // Thread-safe lazy shader compiler startup
++void vgl_compiler_lock(void);
++void vgl_compiler_unlock(void);
+ 
+ /* framebuffers.c */
+ uint32_t get_alpha_channel_size(SceGxmColorFormat type); // Get alpha channel size in bits
+@@ -1410,7 +1418,7 @@ static inline __attribute__((always_inline)) void _glFramebufferTexture2D(frameb
+ 		fb->format = tex->format;
+ 
+ 		// Clearing previously attached texture
+-		if (fb->tex) {
++		if (fb->tex && (fb->tex != tex || tex_id == 0)) {
+ 			fb->tex->ref_counter--;
+ 			if (fb->tex->dirty && fb->tex->ref_counter == 0) {
+ 				gpu_free_texture(fb->tex);
+@@ -1424,6 +1432,7 @@ static inline __attribute__((always_inline)) void _glFramebufferTexture2D(frameb
+ 				fb->target = NULL;
+ 			}
+ 			fb->tex = NULL;
++			fb->data = NULL;
+ 			return;
+ 		} else if (old_w != fb->width || old_h != fb->height) {
+ 			if (fb->target) {
+@@ -1436,12 +1445,15 @@ static inline __attribute__((always_inline)) void _glFramebufferTexture2D(frameb
+ #endif
+ 				fb->depthbuffer_ptr = NULL;
+ 				fb->depthbuffer_state &= ~DEPTHBUFFER_READY;
++				fb->depth_tiled = GL_FALSE;
+ 			}
+ 		}
+ 
+ 		// Increasing texture reference counter
+-		fb->tex = tex;
+-		tex->ref_counter++;
++		if (fb->tex != tex) {
++			fb->tex = tex;
++			tex->ref_counter++;
++		}
+ 
+ 		// Checking if the framebuffer requires extended register size
+ 		fb->is_float = tex->format == SCE_GXM_TEXTURE_FORMAT_F16F16F16F16_RGBA;
+diff --git a/source/tests.c b/source/tests.c
+index f8200d9..5ca7ef0 100644
+--- a/source/tests.c
++++ b/source/tests.c
+@@ -33,6 +33,7 @@ GLboolean dirty_scissor_state = GL_FALSE; // Flag for when scissor test update m
+ 
+ // Scissor Test
+ scissor_region region; // Current scissor test region setup
++static uint32_t region_target_w = 0, region_target_h = 0; // Target dimensions for last scissor update
+ GLboolean scissor_test_state = GL_FALSE; // Current state for GL_SCISSOR_TEST
+ SceGxmFragmentProgram *scissor_test_fragment_program; // Scissor test fragment program
+ vector4f *scissor_test_vertices = NULL; // Scissor test region vertices
+@@ -275,6 +276,8 @@ void update_scissor_test() {
+ 		active_w = in_use_framebuffer->width;
+ 		active_h = in_use_framebuffer->height;		
+ 	}
++	region_target_w = active_w;
++	region_target_h = active_h;
+ 	
+ 	// Converting openGL scissor test region to sceGxm one
+ 	region.x = region.gl_x < 0 ? 0 : region.gl_x;
+@@ -398,6 +401,7 @@ void reset_scissor_test_region(void) {
+ 	region.x = region.y = region.gl_x = region.gl_y = 0;
+ 	region.w = region.gl_w = DISPLAY_WIDTH;
+ 	region.h = region.gl_h = DISPLAY_HEIGHT;
++	region_target_w = region_target_h = 0;
+ }
+ 
+ /*
+@@ -416,6 +420,11 @@ void glScissor(GLint x, GLint y, GLsizei width, GLsizei height) {
+ 	}
+ #endif
+ 
++	const uint32_t cur_w = active_write_fb ? active_write_fb->width : DISPLAY_WIDTH;
++	const uint32_t cur_h = active_write_fb ? active_write_fb->height : DISPLAY_HEIGHT;
++	if (region_target_w == cur_w && region_target_h == cur_h && x == region.gl_x && y == region.gl_y && width == region.gl_w && height == region.gl_h)
++		return;
++
+ 	region.gl_x = x;
+ 	region.gl_y = y;
+ 	region.gl_w = width;
+@@ -494,8 +503,12 @@ void glDepthMask(GLboolean flag) {
+ 	}
+ #endif
+ 
++	const GLboolean normalized = flag ? GL_TRUE : GL_FALSE;
++	if (normalized == depth_mask_state)
++		return;
++
+ 	// Set current in use depth mask and invoking a depth write mode update
+-	depth_mask_state = flag;
++	depth_mask_state = normalized;
+ 	change_depth_write((depth_mask_state && depth_test_state) ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED);
+ }
+ 
+diff --git a/source/textures.c b/source/textures.c
+index 6f7196f..7d9efd9 100644
+--- a/source/textures.c
++++ b/source/textures.c
+@@ -608,7 +608,7 @@ static inline __attribute__((always_inline)) void _glTexImage2D_FlatIMPL(texture
+ 	case GL_ALPHA:
+ 		switch (type) {
+ 		case GL_UNSIGNED_BYTE:
+-			if (internalFormat == GL_RED || internalFormat == GL_ALPHA)
++			if (internalFormat == GL_RED || internalFormat == GL_R8 || internalFormat == GL_ALPHA)
+ 				fast_store = GL_TRUE;
+ 			else
+ 				read_cb = read_r8;
+@@ -1000,11 +1000,27 @@ static inline __attribute__((always_inline)) void _glTexSubImage2D(texture *tex,
+ 			size = orig_h * VGL_ALIGN(orig_w, 8) * bpp;
+ 		}
+ 		void *texture_data = gpu_alloc_mapped_for_gpu(size);
+-		// Infected port: an update that replaces the whole of a single-level texture does not need the old texels. The copy
+-		// reads them back from GPU memory (usually CDRAM, uncached for the CPU: tens of ms for a 512x512 RGBA picture), so a
+-		// movie or an animated texture paid it on every frame.
+-		if (!(level == 0 && xoffset == 0 && yoffset == 0 && width == orig_w && height == orig_h && tex->mip_count <= 1))
++		// Infected port: an update that replaces the whole of a single-level linear texture with a compatible format does not need the old texels.
++		const GLboolean full_overwrite =
++			target == GL_TEXTURE_2D && pixels != NULL && level == 0 &&
++			xoffset == 0 && yoffset == 0 && width > 0 && height > 0 &&
++			(uint32_t)width == orig_w && (uint32_t)height == orig_h &&
++			tex->mip_count <= 1 &&
++			sceGxmTextureGetType(&tex->gxm_tex) == SCE_GXM_TEXTURE_LINEAR &&
++			((type == GL_UNSIGNED_BYTE &&
++			  (format == GL_RGBA || format == GL_RGB || format == GL_BGRA || format == GL_BGR ||
++			   format == GL_RED || format == GL_ALPHA || format == GL_LUMINANCE ||
++			   format == GL_LUMINANCE_ALPHA || format == GL_RG || format == GL_RG8)) ||
++			 (format == GL_RGB && type == GL_UNSIGNED_SHORT_5_6_5) ||
++			 (format == GL_RGBA &&
++			  (type == GL_UNSIGNED_SHORT_5_5_5_1 || type == GL_UNSIGNED_SHORT_4_4_4_4 ||
++			   type == GL_UNSIGNED_SHORT_1_5_5_5_REV)) ||
++			 (format == GL_BGRA &&
++			  (type == GL_UNSIGNED_INT_8_8_8_8_REV || type == GL_UNSIGNED_INT_8_8_8_8 ||
++			   type == GL_UNSIGNED_SHORT_1_5_5_5_REV)));
++		if (!full_overwrite) {
+ 			vgl_fast_memcpy(texture_data, tex->data, size);
++		}
+ 		gpu_free_texture_data(tex);
+ 		sceGxmTextureSetData(&tex->gxm_tex, texture_data);
+ 		tex->data = texture_data;
+@@ -1837,12 +1853,14 @@ void glDeleteTextures(GLsizei n, const GLuint *gl_textures) {
+ #endif
+ 								fb->depthbuffer_ptr = NULL;
+ 								fb->depthbuffer_state = DEPTHBUFFER_MISSING;
++								fb->depth_tiled = GL_FALSE;
+ 							}
+ 							if (fb->target) {
+ 								mark_rt_as_dirty(fb->target);
+ 								fb->target = NULL;
+ 							}
+ 							fb->tex = NULL;
++							fb->data = NULL;
+ 						} else {
+ 							texture_slots[i].dirty = GL_TRUE;
+ 						}
+@@ -2183,14 +2201,7 @@ void glActiveTexture(GLenum texture) {
+ 	}
+ }
+ 
+-void glGenerateMipmap(GLenum target) {
+-	THREAD_SAFE()
+-
+-	// Setting some aliases to make code more readable
+-	texture_unit *tex_unit = &texture_units[server_texture_unit];
+-	int texture2d_idx = tex_unit->tex_id[0];
+-	texture *tex = &texture_slots[texture2d_idx];
+-
++static void _glGenerateMipmapTex(texture *tex, GLboolean generate) {
+ #ifndef SKIP_ERROR_HANDLING
+ 	// Checking if current texture is valid
+ 	if (tex->status != TEX_VALID)
+@@ -2199,63 +2210,53 @@ void glGenerateMipmap(GLenum target) {
+ 	else {
+ 		SceGxmTextureFormat fmt = vglGetTexFormat(&tex->gxm_tex);
+ 		if ((fmt >= SCE_GXM_TEXTURE_BASE_FORMAT_PVRT2BPP && fmt <= SCE_GXM_TEXTURE_BASE_FORMAT_UBC3)
+-			|| fmt >= SCE_GXM_TEXTURE_BASE_FORMAT_YUV420P2 && fmt <= SCE_GXM_TEXTURE_BASE_FORMAT_YUV420P3) {
++			|| (fmt >= SCE_GXM_TEXTURE_BASE_FORMAT_YUV420P2 && fmt <= SCE_GXM_TEXTURE_BASE_FORMAT_YUV420P3)) {
+ 			SET_GL_ERROR(GL_INVALID_OPERATION)
+ 		}
+ 	}
+ #endif
+ 
+-	switch (target) {
+-	case GL_TEXTURE_2D:
+-		// Generating mipmaps to the max possible level
+-		gpu_alloc_mipmaps(-1, tex);
++	// Allocating (and optionally generating) mipmaps to the max possible level
++	gpu_alloc_mipmaps_ex(-1, tex, generate);
+ 
+-		// Setting texture parameters
+-		vglSetTexUMode(&tex->gxm_tex, tex->u_mode);
+-		vglSetTexVMode(&tex->gxm_tex, tex->v_mode);
+-		vglSetTexMinFilter(&tex->gxm_tex, tex->min_filter);
+-		vglSetTexMagFilter(&tex->gxm_tex, tex->mag_filter);
+-		vglSetTexMipFilter(&tex->gxm_tex, tex->mip_filter);
+-		vglSetTexLodBias(&tex->gxm_tex, tex->lod_bias);
+-		vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 0);
++	// Setting texture parameters
++	vglSetTexUMode(&tex->gxm_tex, tex->u_mode);
++	vglSetTexVMode(&tex->gxm_tex, tex->v_mode);
++	vglSetTexMinFilter(&tex->gxm_tex, tex->min_filter);
++	vglSetTexMagFilter(&tex->gxm_tex, tex->mag_filter);
++	vglSetTexMipFilter(&tex->gxm_tex, tex->mip_filter);
++	vglSetTexLodBias(&tex->gxm_tex, tex->lod_bias);
++	vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 0);
++}
+ 
++static void _glGenerateMipmap(GLenum target, GLboolean generate) {
++	// Setting some aliases to make code more readable
++	texture_unit *tex_unit = &texture_units[server_texture_unit];
++	int texture2d_idx = tex_unit->tex_id[0];
++	texture *tex = &texture_slots[texture2d_idx];
++
++	switch (target) {
++	case GL_TEXTURE_2D:
++		_glGenerateMipmapTex(tex, generate);
+ 		break;
+ 	default:
+ 		SET_GL_ERROR_WITH_VALUE(GL_INVALID_ENUM, target)
+ 	}
+ }
+ 
+-void glGenerateTextureMipmap(GLuint target) {
++void glGenerateMipmap(GLenum target) {
+ 	THREAD_SAFE()
++	_glGenerateMipmap(target, GL_TRUE);
++}
+ 
+-	// Setting some aliases to make code more readable
+-	texture *tex = &texture_slots[target];
+-
+-#ifndef SKIP_ERROR_HANDLING
+-	// Checking if current texture is valid
+-	if (tex->status != TEX_VALID)
+-		return;
+-	// Checking if current texture is compressed
+-	else {
+-		SceGxmTextureFormat fmt = vglGetTexFormat(&tex->gxm_tex);
+-		if ((fmt >= SCE_GXM_TEXTURE_BASE_FORMAT_PVRT2BPP && fmt <= SCE_GXM_TEXTURE_BASE_FORMAT_UBC3)
+-			|| fmt >= SCE_GXM_TEXTURE_BASE_FORMAT_YUV420P2 && fmt <= SCE_GXM_TEXTURE_BASE_FORMAT_YUV420P3) {
+-			SET_GL_ERROR(GL_INVALID_OPERATION)
+-		}
+-	}
+-#endif
+-
+-	// Generating mipmaps to the max possible level
+-	gpu_alloc_mipmaps(-1, tex);
++void vglAllocTextureMips(GLenum target) {
++	THREAD_SAFE()
++	_glGenerateMipmap(target, GL_FALSE);
++}
+ 
+-	// Setting texture parameters
+-	vglSetTexUMode(&tex->gxm_tex, tex->u_mode);
+-	vglSetTexVMode(&tex->gxm_tex, tex->v_mode);
+-	vglSetTexMinFilter(&tex->gxm_tex, tex->min_filter);
+-	vglSetTexMagFilter(&tex->gxm_tex, tex->mag_filter);
+-	vglSetTexMipFilter(&tex->gxm_tex, tex->mip_filter);
+-	vglSetTexLodBias(&tex->gxm_tex, tex->lod_bias);
+-	vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 0);
++void glGenerateTextureMipmap(GLuint target) {
++	THREAD_SAFE()
++	_glGenerateMipmapTex(&texture_slots[target], GL_TRUE);
+ }
+ 
+ void glCopyTexImage2D(GLenum target, GLint level, GLenum internalformat, GLint x, GLint y, GLsizei width, GLsizei height, GLint border) {
+diff --git a/source/utils/gpu_utils.c b/source/utils/gpu_utils.c
+index c01943a..576cfa7 100644
+--- a/source/utils/gpu_utils.c
++++ b/source/utils/gpu_utils.c
+@@ -200,7 +200,10 @@ void *gpu_alloc_mapped_aligned_unsafe_for_cpu(size_t alignment, size_t size) {
+ 	// Performing a garbage collection cycle prior to attempting to allocate the memory again
+ 	unsafe_allocator_counter++;
+ 	if (unsafe_allocator_counter == 1) {
+-		glFinish();
++		if (is_gxm_state_safe)
++			glFinish();
++		else
++			sceGxmFinish(gxm_context);
+ 	}
+ #if defined(HAVE_SINGLE_THREADED_GC) && !defined(HAVE_PTHREAD)
+ 	garbage_collector(0, NULL);
+@@ -226,8 +229,11 @@ void *gpu_alloc_mapped_aligned_unsafe_for_gpu(size_t alignment, size_t size) {
+ 	// Performing a garbage collection cycle prior to attempting to allocate the memory again
+ 	unsafe_allocator_counter++;
+ 	if (unsafe_allocator_counter == 1) {
+-		// Ideally we'd want glFinish here, but this would cause a circular dependency if the allocation failing is related to a depthstencil surface allocation
+-		sceGxmFinish(gxm_context);
++		// Avoid recursive depth/stencil allocation inside glFinish when GXM state is mid-transition
++		if (is_gxm_state_safe)
++			glFinish();
++		else
++			sceGxmFinish(gxm_context);
+ 	}
+ #if defined(HAVE_SINGLE_THREADED_GC) && !defined(HAVE_PTHREAD)
+ 	garbage_collector(0, NULL);
+@@ -673,7 +679,7 @@ void gpu_alloc_compressed_cube_texture(uint32_t w, uint32_t h, SceGxmTextureForm
+ 				case SCE_GXM_TEXTURE_FORMAT_UBC2_ABGR:
+ 				case SCE_GXM_TEXTURE_FORMAT_UBC3_ABGR:
+ 				case SCE_GXM_TEXTURE_FORMAT_UBC5_GR:
+-					if (aligned_width == w && aligned_height == h && h <= 2048 && w <= 2048) {
++					if (aligned_width == w && aligned_height == h && w >= 4 && h >= 4 && h <= 2048 && w <= 2048) {
+ #ifdef TEXTURE_UPLOADS_SPEEDHACK
+ 						void *mapped_src = data;
+ #else
+@@ -691,7 +697,7 @@ void gpu_alloc_compressed_cube_texture(uint32_t w, uint32_t h, SceGxmTextureForm
+ 					SwizzleTexDataETC1((uint8_t *)mip_data, (uint8_t *)data, 0, 0, ALIGNBLOCK(w, 4), ALIGNBLOCK(h, 4), ALIGNBLOCK(w, 4), ALIGNBLOCK(MIN(aligned_width, aligned_height), 4));
+ 					break;
+ 				case SCE_GXM_TEXTURE_FORMAT_PVRTII2BPP_ABGR:
+-					if (aligned_width == w && aligned_height == h && h <= 2048) {
++					if (aligned_width == w && aligned_height == h && w >= 8 && h >= 4 && h <= 2048) {
+ #ifdef TEXTURE_UPLOADS_SPEEDHACK
+ 						void *mapped_src = data;
+ #else
+@@ -706,7 +712,7 @@ void gpu_alloc_compressed_cube_texture(uint32_t w, uint32_t h, SceGxmTextureForm
+ 					}
+ 					break;
+ 				default:
+-					if (aligned_width == w && aligned_height == h && h <= 2048) {
++					if (aligned_width == w && aligned_height == h && w >= 4 && h >= 4 && h <= 2048) {
+ #ifdef TEXTURE_UPLOADS_SPEEDHACK
+ 						void *mapped_src = data;
+ #else
+@@ -838,7 +844,7 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
+ 				case SCE_GXM_TEXTURE_FORMAT_UBC2_ABGR:
+ 				case SCE_GXM_TEXTURE_FORMAT_UBC3_ABGR:
+ 				case SCE_GXM_TEXTURE_FORMAT_UBC5_GR:
+-					if (aligned_width == w && aligned_height == h && h <= 2048 && w <= 2048) {
++					if (aligned_width == w && aligned_height == h && w >= 4 && h >= 4 && h <= 2048 && w <= 2048) {
+ #ifdef TEXTURE_UPLOADS_SPEEDHACK
+ 						void *mapped_src = data;
+ #else
+@@ -856,7 +862,7 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
+ 					SwizzleTexDataETC1((uint8_t *)mip_data, (uint8_t *)data, 0, 0, ALIGNBLOCK(w, 4), ALIGNBLOCK(h, 4), ALIGNBLOCK(w, 4), ALIGNBLOCK(MIN(aligned_width, aligned_height), 4));
+ 					break;
+ 				case SCE_GXM_TEXTURE_FORMAT_PVRTII2BPP_ABGR:
+-					if (aligned_width == w && aligned_height == h && h <= 2048) {
++					if (aligned_width == w && aligned_height == h && w >= 8 && h >= 4 && h <= 2048) {
+ #ifdef TEXTURE_UPLOADS_SPEEDHACK
+ 						void *mapped_src = data;
+ #else
+@@ -871,7 +877,7 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
+ 					}
+ 					break;
+ 				default:
+-					if (aligned_width == w && aligned_height == h && h <= 2048) {
++					if (aligned_width == w && aligned_height == h && w >= 4 && h >= 4 && h <= 2048) {
+ #ifdef TEXTURE_UPLOADS_SPEEDHACK
+ 						void *mapped_src = data;
+ #else
+@@ -906,15 +912,18 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
+ 	}
+ }
+ 
+-void gpu_alloc_mipmaps(int level, texture *tex) {
++void gpu_alloc_mipmaps_ex(int level, texture *tex, GLboolean generate) {
+ 	// Getting current mipmap count in passed texture
+ 	int count = tex->mip_count - 1;
+ 
+ 	// Checking if we need at least one more new mipmap level
+ 	if ((level > count) || (level < 0)) { // Note: level < 0 means we will use max possible mipmaps level
++		SceGxmTextureFormat format = vglGetTexFormat(&tex->gxm_tex);
++		if (tex->status != TEX_VALID || !tex->data || sceGxmTextureGetType(&tex->gxm_tex) != SCE_GXM_TEXTURE_LINEAR || tex->palette_data != NULL ||
++			(format & 0x9F000000U) == SCE_GXM_TEXTURE_BASE_FORMAT_P4 || (format & 0x9F000000U) == SCE_GXM_TEXTURE_BASE_FORMAT_P8)
++			return;
+ 
+ 		// Getting textures info and calculating bpp
+-		SceGxmTextureFormat format = vglGetTexFormat(&tex->gxm_tex);
+ 		uint32_t bpp = tex_format_to_bytespp(format);
+ 		uint32_t orig_w, orig_h;
+ 		vglGetTexSizes(&tex->gxm_tex, &orig_w, &orig_h);
+@@ -926,7 +935,7 @@ void gpu_alloc_mipmaps(int level, texture *tex) {
+ 		uint32_t size = 0;
+ 		if (level < 0 || count <= 0) {
+ 			int mips = 0;
+-			while ((w > 1) && (h > 1)) {
++			while ((w > 1) && (h > 1) && mips < 15) {
+ 				jumps[mips] = MAX(w, 8) * h * bpp;
+ 				size += jumps[mips];
+ 				w /= 2;
+@@ -936,10 +945,12 @@ void gpu_alloc_mipmaps(int level, texture *tex) {
+ 			jumps[mips] = MAX(w, 8) * h * bpp;
+ 			size += jumps[mips];
+ 			if (level < 0)
+-				level = mips;
++				level = mips + 1;
+ 			else
+-				level++;
++				level = (level < 15) ? (level + 1) : 16;
+ 		} else {
++			if (level >= 16)
++				level = 15;
+ 			for (int j = 0; j < level; j++) {
+ 				jumps[j] = MAX(w, 8) * h * bpp;
+ 				w /= 2;
+@@ -948,62 +959,80 @@ void gpu_alloc_mipmaps(int level, texture *tex) {
+ 			level++;
+ 		}
+ 
+-		// Calculating needed sceGxmTransfer format for the downscale process
+-		SceGxmTransferFormat fmt = tex_format_to_transfer(format);
+-
+-		// Reallocating texture with full mipchain size
+-		void *texture_data = count <= 0 ? vgl_realloc(tex->data, size) : tex->data;
+-		if (count <= 0 && !texture_data) {
+-			// Reallocation in the same mspace failed, try manually.
++		// Reallocating texture with full mipchain size (deferring free if still in-flight; never relocate via 8-byte-aligned vgl_realloc)
++#ifndef TEXTURES_SPEEDHACK
++		const GLboolean can_realloc_in_place = (tex->last_frame == OBJ_NOT_USED || (vgl_framecount - tex->last_frame > FRAME_PURGE_FREQ));
++#else
++		const GLboolean can_realloc_in_place = GL_FALSE;
++#endif
++		void *old_data = tex->data;
++		void *texture_data = old_data;
++		if (size > 0 && !(can_realloc_in_place && vgl_malloc_usable_size(old_data) >= size)) {
+ 			texture_data = gpu_alloc_mapped_for_gpu(size);
+-			vgl_memcpy(texture_data, tex->data, VGL_ALIGN(orig_w, 8) * orig_h * bpp);
++			if (!texture_data)
++				return;
++			uint32_t copy_bytes = VGL_ALIGN(orig_w, 8) * orig_h * bpp;
++			if (count > 0) {
++				size_t usable = vgl_malloc_usable_size(old_data);
++				if (usable > copy_bytes)
++					copy_bytes = (usable < size) ? (uint32_t)usable : size;
++			}
++			if (copy_bytes > size)
++				copy_bytes = size;
++			vgl_memcpy(texture_data, old_data, copy_bytes);
+ 			gpu_free_texture_data(tex);
+ 		}
+ 
+ 		// Performing a chain downscale process to generate requested mipmaps
+-		uint8_t *curPtr = (uint8_t *)texture_data;
+-		uint32_t curWidth = orig_w;
+-		uint32_t curHeight = orig_h;
+-		if (curWidth % 2)
+-			curWidth--;
+-		if (curHeight % 2)
+-			curHeight--;
+-		for (int j = 0; j < level - 1; j++) {
+-			if (curWidth <= 1 || curHeight <= 1)
+-				break;
+-			uint32_t curSrcStride = VGL_ALIGN(curWidth, 8);
+-			uint32_t curDstStride = VGL_ALIGN(curWidth >> 1, 8);
+-			uint8_t *dstPtr = curPtr + jumps[j];
+-			if (curWidth <= 1024 && curHeight <= 1024) {
+-				sceGxmTransferDownscale(
+-					fmt, curPtr, 0, 0,
+-					curWidth, curHeight,
+-					curSrcStride * bpp,
+-					fmt, dstPtr, 0, 0,
+-					curDstStride * bpp,
+-					NULL, 0, NULL);
+-			} else { // sceGxmTransferDownscale doesn't support higher sizes, so we go for CPU downscaling
+-				for (int y = 0, y2 = 0; y < curHeight; y += 2, y2++) {
+-					uint8_t *srcLine = curPtr + curSrcStride * bpp * y;
+-					uint8_t *dstLine = dstPtr + curDstStride * bpp * y2;
+-					for (int x = 0, x2 = 0; x < curWidth; x += 2, x2++) {
+-						sceClibMemcpy(dstLine + x2 * bpp, srcLine + x * bpp, bpp);
++		if (generate) {
++			SceGxmTransferFormat fmt = tex_format_to_transfer(format);
++			uint8_t *curPtr = (uint8_t *)texture_data;
++			uint32_t curWidth = orig_w;
++			uint32_t curHeight = orig_h;
++			if (curWidth % 2)
++				curWidth--;
++			if (curHeight % 2)
++				curHeight--;
++			for (int j = 0; j < level - 1; j++) {
++				if (curWidth <= 1 || curHeight <= 1)
++					break;
++				uint32_t curSrcStride = VGL_ALIGN(curWidth, 8);
++				uint32_t curDstStride = VGL_ALIGN(curWidth >> 1, 8);
++				uint8_t *dstPtr = curPtr + jumps[j];
++				if (curWidth <= 1024 && curHeight <= 1024) {
++					sceGxmTransferDownscale(
++						fmt, curPtr, 0, 0,
++						curWidth, curHeight,
++						curSrcStride * bpp,
++						fmt, dstPtr, 0, 0,
++						curDstStride * bpp,
++						NULL, 0, NULL);
++				} else { // sceGxmTransferDownscale doesn't support higher sizes, so we go for CPU downscaling
++					for (int y = 0, y2 = 0; y < curHeight; y += 2, y2++) {
++						uint8_t *srcLine = curPtr + curSrcStride * bpp * y;
++						uint8_t *dstLine = dstPtr + curDstStride * bpp * y2;
++						for (int x = 0, x2 = 0; x < curWidth; x += 2, x2++) {
++							sceClibMemcpy(dstLine + x2 * bpp, srcLine + x * bpp, bpp);
++						}
+ 					}
+ 				}
++				curPtr = dstPtr;
++				curWidth /= 2;
++				curHeight /= 2;
+ 			}
+-			curPtr = dstPtr;
+-			curWidth /= 2;
+-			curHeight /= 2;
+ 		}
+ 
+ 		// Initializing texture in sceGxm
++		SceGxmTextureGammaMode gamma = sceGxmTextureGetGammaMode(&tex->gxm_tex);
+ 		tex->mip_count = level;
+ 		vglInitLinearTexture(&tex->gxm_tex, texture_data, format, orig_w, orig_h, tex->use_mips ? tex->mip_count : 0);
++		sceGxmTextureSetGammaMode(&tex->gxm_tex, gamma);
+ 		tex->palette_data = NULL;
+ 		tex->status = TEX_VALID;
+ 		tex->data = texture_data;
+ #ifndef TEXTURES_SPEEDHACK
+-		tex->last_frame = OBJ_NOT_USED;
++		if (texture_data != old_data)
++			tex->last_frame = OBJ_NOT_USED;
+ #endif
+ #ifdef HAVE_TEX_CACHE
+ 		mark_as_cacheable(tex)
+@@ -1011,6 +1040,10 @@ void gpu_alloc_mipmaps(int level, texture *tex) {
+ 	}
+ }
+ 
++void gpu_alloc_mipmaps(int level, texture *tex) {
++	gpu_alloc_mipmaps_ex(level, tex, GL_TRUE);
++}
++
+ void gpu_free_palette(void *pal) {
+ 	// Deallocating palette memblock and object
+ 	if (pal != NULL)
+diff --git a/source/utils/gpu_utils.h b/source/utils/gpu_utils.h
+index 8abf57b..3bccec6 100644
+--- a/source/utils/gpu_utils.h
++++ b/source/utils/gpu_utils.h
+@@ -180,7 +180,7 @@ static inline __attribute__((always_inline)) void gpu_free_texture_data(texture
+ 		}
+ #endif
+ #ifndef TEXTURES_SPEEDHACK
+-		if (vgl_framecount - tex->last_frame > FRAME_PURGE_FREQ) {
++		if (tex->last_frame == OBJ_NOT_USED || (vgl_framecount - tex->last_frame > FRAME_PURGE_FREQ)) {
+ 			vgl_free(tex->data);
+ 		} else
+ #endif
+@@ -191,7 +191,7 @@ static inline __attribute__((always_inline)) void gpu_free_texture_data(texture
+ 	}
+ 	if (tex->palette_data != NULL) {
+ #ifndef TEXTURES_SPEEDHACK
+-		if (vgl_framecount - tex->last_frame > FRAME_PURGE_FREQ) {
++		if (tex->last_frame == OBJ_NOT_USED || (vgl_framecount - tex->last_frame > FRAME_PURGE_FREQ)) {
+ 			vgl_free(tex->palette_data);
+ 		} else
+ #endif
+@@ -214,7 +214,8 @@ void *gpu_alloc_palette(const void *data, uint32_t w, uint32_t bpe);
+ // Dealloc a palette
+ void gpu_free_palette(void *pal);
+ 
+-// Generate mipmaps for a given texture
++// Generate or allocate mipmaps for a given texture
+ void gpu_alloc_mipmaps(int level, texture *tex);
++void gpu_alloc_mipmaps_ex(int level, texture *tex, GLboolean generate);
+ 
+ #endif
+diff --git a/source/utils/shader_cache_io.h b/source/utils/shader_cache_io.h
+index 89e0b94..d10a67d 100644
+--- a/source/utils/shader_cache_io.h
++++ b/source/utils/shader_cache_io.h
+@@ -3,6 +3,7 @@
+ 
+ /* Called only by the GL-owning thread after successful program registration. */
+ static void vgl_cache_compiled_shader(shader *s, GLboolean save_bindings, const char *filename) {
++	static char last_dir[256];
+ 	char parent[256], temporary[260];
+ 	if (!filename || !s->prog || s->size < sizeof(uint32_t))
+ 		return;
+@@ -17,7 +18,13 @@ static void vgl_cache_compiled_shader(shader *s, GLboolean save_bindings, const
+ 		return;
+ 
+ 	/* Parents exist from initialization; only the bucket is created on a miss. */
+-	sceIoMkdir(parent, 0777);
++	vgl_compiler_lock();
++	if (strcmp(last_dir, parent) != 0) {
++		int mk = sceIoMkdir(parent, 0777);
++		if (mk >= 0 || mk == (int)0x80010011) /* SCE_ERROR_ERRNO_EEXIST */
++			strcpy(last_dir, parent);
++	}
++	vgl_compiler_unlock();
+ 	SceUID f = sceIoOpen(temporary, SCE_O_CREAT | SCE_O_WRONLY | SCE_O_TRUNC, 0777);
+ 	if (f < 0)
+ 		return;
+diff --git a/source/vitaGL.h b/source/vitaGL.h
+index c721bea..c427729 100644
+--- a/source/vitaGL.h
++++ b/source/vitaGL.h
+@@ -1361,6 +1361,15 @@ void vglSetupShaderPatcher(uint32_t buffer_mem_size, uint32_t vertex_usse_mem_si
+ // Change optimizations configuration for the runtime shader compiler.
+ void vglSetupRuntimeShaderCompiler(shark_opt opt_level, int32_t use_fastmath, int32_t use_fastprecision, int32_t use_fastint);
+ 
++// Fragment-only compiler fastprecision/fastint (vertex shaders stay full-precision FP32).
++void vglSetupRuntimeShaderCompilerFrag(shark_opt opt_level, int32_t use_fastmath, int32_t frag_fastprecision, int32_t frag_fastint);
++
++// Defer loading the runtime shader compiler until the first uncached shader compile. Must be called before vglInit*. Default value: GL_FALSE.
++void vglSetLazyShaderCompiler(GLboolean enable);
++
++// Returns GL_TRUE when the runtime shader compiler is online or configured for lazy initialization and has not failed to load.
++GLboolean vglHasRuntimeShaderCompiler(void);
++
+ // Load a precompiled gxp binary to a given shader handle
+ void vglShaderGxpBinary(GLsizei count, const GLuint *handles, const void *binary, GLsizei length);
+ 
+@@ -1423,6 +1432,13 @@ GLboolean vglTexMakeTiledTarget(void);
+ void vglTiledStats(uint32_t *made, uint32_t *refused);
+ GLboolean vglTexIsTiled(void);
+ 
++// Allocate full mip-chain storage for the bound texture (copies level 0 only, skipping mipmap downsample passes).
++void vglAllocTextureMips(GLenum target);
++
++// Tiled offscreen depth/stencil surfaces for framebuffers whose depth buffer is not sampled as a texture.
++void vglSetTiledOffscreenDepth(GLboolean enable);
++void vglSetFramebufferDepthSampled(GLuint fb, GLboolean sampled);
++
+ // Cached stream arena for GL_STREAM_DRAW buffers (0 = VGL_STREAM_CACHED).
+ typedef void (*vglCacheFlushFn)(void *addr, uint32_t size);
+ enum {

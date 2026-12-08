@@ -84,10 +84,10 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # -fshort-enums is the vitasdk default and the whole runtime is built with it; FFmpeg headers are only seen by the two decoder TUs
 # (atrac_decoder.cpp, avc_decoder.cpp), which are compiled with -fno-short-enums (see below).
 set(ARCH_FLAGS "-mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb -fomit-frame-pointer -munaligned-access -ffunction-sections -fdata-sections")
-set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${ARCH_FLAGS} -O2 -g")
+set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${ARCH_FLAGS} -O2 -g -fno-math-errno")
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${ARCH_FLAGS} -O2 -g -fno-math-errno -fno-rtti")
 set(CMAKE_ASM_FLAGS "${CMAKE_ASM_FLAGS} -mfpu=neon -mfloat-abi=hard")
-set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,-q -Wl,--no-enum-size-warning")
+set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,-q -Wl,-O2 -Wl,--no-enum-size-warning")
 if(NOT INFECTED_PGO STREQUAL "GEN")
   set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,--gc-sections")
 endif()
@@ -144,6 +144,11 @@ set(_pk_hot_single_owner
   "${PK}/host/audio/audio_sink.cpp")
 set_property(SOURCE ${_pk_hot_general} TARGET_DIRECTORY pk_runtime APPEND PROPERTY COMPILE_OPTIONS "-O3;-funroll-loops")
 set_property(SOURCE ${_pk_hot_single_owner} TARGET_DIRECTORY pk_runtime APPEND PROPERTY COMPILE_OPTIONS "-O3;-funroll-loops;-fno-threadsafe-statics")
+set_property(SOURCE
+  "${PK}/host/hle/hle_io.cpp"
+  "${PK}/host/kernel/iso_read_cache.cpp"
+  "${PK}/host/kernel/iso_image.cpp"
+  TARGET_DIRECTORY pk_runtime APPEND PROPERTY COMPILE_OPTIONS "-O3")
 set(_pk_pgo_sources ${_pk_hot_general} ${_pk_hot_single_owner})
 if(INFECTED_PGO STREQUAL "GEN")
   set(_pk_pgo_flags "-fprofile-generate;-fno-profile-values;-fprofile-update=atomic;-fprofile-info-section=gcov_info")
@@ -203,10 +208,16 @@ set(APP_SOURCES
   src/vita_fasttls.c
   src/vita_rend_arena.cpp
   src/vita_neon_memops.cpp
+  src/vita_aeabi_memops.S
+  src/fast_gettimeofday_vita.cpp
+  src/vita_shader_sentinel.cpp
   src/vita_runtime_fixes.cpp
   src/vita_diag_tstat.cpp
   src/vita_pgo_rt.cpp
   src/text_pad.cpp)
+set_source_files_properties(
+  src/vita_aeabi_memops.S
+  PROPERTIES COMPILE_OPTIONS "-mthumb;-mcpu=cortex-a9")
 set_source_files_properties(
   src/vita_fasttls.c
   PROPERTIES COMPILE_OPTIONS "-fno-unwind-tables;-fno-asynchronous-unwind-tables")
@@ -296,6 +307,7 @@ target_compile_definitions(infected PRIVATE ${PK_DEFS}
   PORTABLEKIT_VITAGL_SKIP_REDUNDANT=1
   # and patch 0004: the HD textures' compressed mip chains are reserved at level 0 (no wait for the GPU between levels).
   PORTABLEKIT_VITAGL_RESERVE_MIPS=1
+  PORTABLEKIT_VITAGL_ALLOC_MIPS=1
   # and patches 0005 (bounded wait for the garbage collector, counters) and 0006/0007 (scene begin checked, scene counters and options).
   PORTABLEKIT_VITAGL_STATS=1 PORTABLEKIT_VITAGL_SCENE=1)
 if(VITAGL_VARIANT STREQUAL "debug")
@@ -400,7 +412,7 @@ target_link_options(infected PRIVATE
   "LINKER:--wrap,vfprintf" "LINKER:--wrap,fputs" "LINKER:--wrap,fputc" "LINKER:--wrap,putc" "LINKER:--wrap,fwrite"
   "LINKER:--wrap,fflush" "LINKER:--wrap,fopen" "LINKER:--wrap,freopen" "LINKER:--wrap,fdopen" "LINKER:--wrap,fclose"
   "LINKER:--wrap,__getreent" "LINKER:--wrap,pte_osTlsGetValue" "LINKER:--wrap,__emutls_get_address"
-  "LINKER:--wrap,malloc" "LINKER:--wrap,free" "LINKER:--wrap,realloc" "LINKER:--wrap,calloc" "LINKER:--wrap,setvbuf"
+  "LINKER:--wrap,malloc" "LINKER:--wrap,free" "LINKER:--wrap,_free_r" "LINKER:--wrap,realloc" "LINKER:--wrap,calloc" "LINKER:--wrap,malloc_usable_size" "LINKER:--wrap,setvbuf"
   "LINKER:--wrap,memcpy" "LINKER:--wrap,memmove" "LINKER:--wrap,memset"
   "LINKER:--wrap,__aeabi_memcpy" "LINKER:--wrap,__aeabi_memcpy4" "LINKER:--wrap,__aeabi_memcpy8"
   "LINKER:--wrap,__aeabi_memmove" "LINKER:--wrap,__aeabi_memmove4" "LINKER:--wrap,__aeabi_memmove8"
@@ -408,7 +420,7 @@ target_link_options(infected PRIVATE
   "LINKER:--wrap,__aeabi_memclr" "LINKER:--wrap,__aeabi_memclr4" "LINKER:--wrap,__aeabi_memclr8"
   "LINKER:--wrap,pte_osSemaphoreCancellablePend"
   "LINKER:--wrap,__sfp" "LINKER:--wrap,__sfp_lock_acquire" "LINKER:--wrap,__sfp_lock_release"
-  "LINKER:--wrap,remove" "LINKER:--wrap,_lseek_r" "LINKER:--wrap,pthread_create")
+  "LINKER:--wrap,remove" "LINKER:--wrap,_lseek_r" "LINKER:--wrap,pthread_create" "LINKER:--wrap,shark_compile_shader_extended")
 add_custom_command(TARGET infected POST_BUILD
   COMMAND sh -c "if ${CMAKE_NM} \"$1\" | grep -E '^ +w (pthread_|sched_)'; then echo 'error: pthread functions above are weak and undefined: add them to the -u list (vita/app/CMakeLists.txt)'; exit 1; fi" sh "$<TARGET_FILE:infected>"
   VERBATIM)

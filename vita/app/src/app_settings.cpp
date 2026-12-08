@@ -23,7 +23,8 @@ int g_applied_vsync = -1;
 // after the settings list is logged and after the first menu frame: look now, so the log and the menu are right from the start.
 void lift_hd_reason() {
     port::Settings& s = port::settings();
-    if (s.unavailable_reason(port::Key::GfxHdTextures) != nullptr && portablekit::gpu::hd_pack_present(portablekit::gpu::hd_data_root()))
+    if (s.unavailable_reason(port::Key::GfxHdTextures) != nullptr &&
+        (portablekit::gpu::hd_pack_present(portablekit::gpu::hd_data_root()) || portablekit::gpu::hd_live_enabled()))
         s.set_unavailable(port::Key::GfxHdTextures, nullptr);
 }
 

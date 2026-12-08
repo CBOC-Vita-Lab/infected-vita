@@ -22,6 +22,12 @@
 #include <string>
 #include <vector>
 
+#if defined(PSP_LIVEAREA_WITH_ISO)
+namespace portablekit {
+class IsoImage;
+}
+#endif
+
 namespace psp_livearea {
 
 constexpr uint32_t kFormatVersion = 1;
@@ -84,6 +90,14 @@ bool build_from_png_bytes(const uint8_t* icon0_png, size_t icon0_len,
                           const ComposeOptions& opts = ComposeOptions{});
 
 #if defined(PSP_LIVEAREA_WITH_ISO)
+// Read PSP_GAME/ICON0.PNG, PSP_GAME/PIC1.PNG, and optional PSP_GAME/PIC0.PNG from an
+// already-open portablekit::IsoImage and compose all Vita LiveArea & bubble assets.
+bool build_from_iso(portablekit::IsoImage& iso,
+                    BuiltAssets* out,
+                    uint32_t* out_source_crc,
+                    char* err, size_t err_cap,
+                    const ComposeOptions& opts = ComposeOptions{});
+
 // Read PSP_GAME/ICON0.PNG, PSP_GAME/PIC1.PNG, and optional PSP_GAME/PIC0.PNG from a PSP ISO
 // using portablekit::IsoImage and compose all Vita LiveArea & bubble assets.
 bool build_from_iso(const char* iso_path,
@@ -98,7 +112,9 @@ bool build_from_iso(const char* iso_path,
 // + ScePromoterUtil LiveArea refresh (link -lScePromoterUtil_stub_weak).
 // Safe to call once right after the player's PSP ISO is verified on boot, or on a low-priority
 // background thread. Never overwrites custom user-installed bubble artwork.
-ApplyResult apply_from_iso_if_needed(const char* iso_path, const ApplyOptions& opts);
+ApplyResult apply_from_iso_if_needed(const char* iso_path,
+                                     const ApplyOptions& opts,
+                                     portablekit::IsoImage* preopened_iso = nullptr);
 #endif
 
 }  // namespace psp_livearea

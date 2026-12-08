@@ -26,11 +26,53 @@ inline int16_t resample_clip16(float v) {
 inline size_t resample_cubic(const int16_t* s, uint32_t n, uint32_t& pos, uint32_t step, int16_t* out, size_t max_out) {
     size_t i = 0;
 #if defined(__ARM_NEON)
-    const float32x2_t zero = vdup_n_f32(0.0f);
-    const float32x2_t half_pos = vdup_n_f32(0.5f);
-    const float32x2_t half_neg = vdup_n_f32(-0.5f);
-    const float32x2_t min_v = vdup_n_f32(-32768.0f);
-    const float32x2_t max_v = vdup_n_f32(32767.0f);
+    const float32x4_t zero_q = vdupq_n_f32(0.0f);
+    const float32x4_t half_pos_q = vdupq_n_f32(0.5f);
+    const float32x4_t half_neg_q = vdupq_n_f32(-0.5f);
+    const float32x4_t min_q = vdupq_n_f32(-32768.0f);
+    const float32x4_t max_q = vdupq_n_f32(32767.0f);
+    const float32x4_t three_half_q = vdupq_n_f32(1.5f);
+    const float32x4_t two_q = vdupq_n_f32(2.0f);
+    const float32x4_t two_half_q = vdupq_n_f32(2.5f);
+    // Process 2 stereo output frames [L0, R0, L1, R1] per iteration in 128-bit Q-registers via Horner Catmull-Rom.
+    for (; i + 2 <= max_out; i += 2) {
+        const uint32_t pos0 = pos;
+        const uint32_t pos1 = pos0 + step;
+        const uint32_t idx0 = pos0 >> 16;
+        const uint32_t idx1 = pos1 >> 16;
+        if (idx1 + 4 > n || idx0 + 4 > n) break;
+        const int16_t* pA = s + 2 * (size_t)idx0;
+        const int16_t* pB = s + 2 * (size_t)idx1;
+        const int32x2_t a01 = vreinterpret_s32_s16(vld1_s16(pA));
+        const int32x2_t a23 = vreinterpret_s32_s16(vld1_s16(pA + 4));
+        const int32x2_t b01 = vreinterpret_s32_s16(vld1_s16(pB));
+        const int32x2_t b23 = vreinterpret_s32_s16(vld1_s16(pB + 4));
+        const int32x2x2_t t01 = vzip_s32(a01, b01);
+        const int32x2x2_t t23 = vzip_s32(a23, b23);
+        const float32x4_t x0 = vcvtq_f32_s32(vmovl_s16(vreinterpret_s16_s32(t01.val[0])));
+        const float32x4_t x1 = vcvtq_f32_s32(vmovl_s16(vreinterpret_s16_s32(t01.val[1])));
+        const float32x4_t x2 = vcvtq_f32_s32(vmovl_s16(vreinterpret_s16_s32(t23.val[0])));
+        const float32x4_t x3 = vcvtq_f32_s32(vmovl_s16(vreinterpret_s16_s32(t23.val[1])));
+        const float32x4_t c0 = x1;
+        const float32x4_t c1 = vmulq_f32(half_pos_q, vsubq_f32(x2, x0));
+        const float32x4_t c2 = vsubq_f32(vmlaq_f32(x0, two_q, x2), vmlaq_f32(vmulq_f32(half_pos_q, x3), two_half_q, x1));
+        const float32x4_t c3 = vaddq_f32(vmulq_f32(half_pos_q, vsubq_f32(x3, x0)), vmulq_f32(three_half_q, vsubq_f32(x1, x2)));
+        const float fA = (float)(pos0 & 0xFFFFu) * (1.0f / 65536.0f);
+        const float fB = (float)(pos1 & 0xFFFFu) * (1.0f / 65536.0f);
+        const float32x4_t f = vcombine_f32(vdup_n_f32(fA), vdup_n_f32(fB));
+        float32x4_t acc = vmlaq_f32(c2, c3, f);
+        acc = vmlaq_f32(c1, acc, f);
+        acc = vmlaq_f32(c0, acc, f);
+        acc = vmaxq_f32(min_q, vminq_f32(max_q, vaddq_f32(acc, vbslq_f32(vcltq_f32(acc, zero_q), half_neg_q, half_pos_q))));
+        const int16x4_t res = vqmovn_s32(vcvtq_s32_f32(acc));
+        vst1_s16(out + 2 * i, res);
+        pos = pos1 + step;
+    }
+    const float32x2_t zero = vget_low_f32(zero_q);
+    const float32x2_t half_pos = vget_low_f32(half_pos_q);
+    const float32x2_t half_neg = vget_low_f32(half_neg_q);
+    const float32x2_t min_v = vget_low_f32(min_q);
+    const float32x2_t max_v = vget_low_f32(max_q);
 #endif
     for (; i < max_out; i++) {
         const uint32_t idx = pos >> 16;

@@ -216,3 +216,9 @@
 0x4892118e
 0x8900126
 0x8900186
+# edge-adaptive picture variants (gfx.movie_filter=edge): through + texture + rect clamp + sharpen + edge, modulate, texture alpha
+0x11e9
+# edge-adaptive still-image variants (gfx.image_filter=edge): modulate/replace x texture rgb/alpha
+0x21e9
+0x17e9
+0x27e9

@@ -1060,15 +1060,13 @@ bool build_from_png_bytes(const uint8_t* icon0_png, size_t icon0_len,
 }
 
 #if defined(PSP_LIVEAREA_WITH_ISO)
-bool build_from_iso(const char* iso_path,
+bool build_from_iso(portablekit::IsoImage& iso,
                     BuiltAssets* out,
                     uint32_t* out_source_crc,
                     char* err, size_t err_cap,
                     const ComposeOptions& opts) {
-    if (!iso_path || !*iso_path) { set_err(err, err_cap, "empty ISO path"); return false; }
     std::vector<uint8_t> icon0, pic1, pic0;
     try {
-        portablekit::IsoImage iso{std::filesystem::path(iso_path)};
         read_iso_png(iso, "PSP_GAME/ICON0.PNG", &icon0);
         read_iso_png(iso, "PSP_GAME/PIC1.PNG", &pic1);
         read_iso_png(iso, "PSP_GAME/PIC0.PNG", &pic0);
@@ -1087,12 +1085,29 @@ bool build_from_iso(const char* iso_path,
                                 pic0.data(), pic0.size(),
                                 out, err, err_cap, opts);
 }
+
+bool build_from_iso(const char* iso_path,
+                    BuiltAssets* out,
+                    uint32_t* out_source_crc,
+                    char* err, size_t err_cap,
+                    const ComposeOptions& opts) {
+    if (!iso_path || !*iso_path) { set_err(err, err_cap, "empty ISO path"); return false; }
+    try {
+        portablekit::IsoImage iso{std::filesystem::path(iso_path)};
+        return build_from_iso(iso, out, out_source_crc, err, err_cap, opts);
+    } catch (const std::exception& e) {
+        set_err(err, err_cap, e.what());
+        return false;
+    }
+}
 #endif
 
 #if defined(__vita__) && defined(PSP_LIVEAREA_WITH_ISO)
-ApplyResult apply_from_iso_if_needed(const char* iso_path, const ApplyOptions& opts) {
+ApplyResult apply_from_iso_if_needed(const char* iso_path,
+                                     const ApplyOptions& opts,
+                                     portablekit::IsoImage* preopened_iso) {
     ApplyResult res;
-    if (!opts.enabled || !iso_path || !*iso_path) return res;
+    if (!opts.enabled || (!preopened_iso && (!iso_path || !*iso_path))) return res;
     if (opts.cancel && *opts.cancel) return res;
 
     char title_id[32] = {};
@@ -1136,7 +1151,10 @@ ApplyResult apply_from_iso_if_needed(const char* iso_path, const ApplyOptions& o
     BuiltAssets art;
     uint32_t iso_crc = 0;
     char err[128] = {};
-    if (!build_from_iso(iso_path, &art, &iso_crc, err, sizeof(err), opts.compose)) {
+    const bool built = preopened_iso
+        ? build_from_iso(*preopened_iso, &art, &iso_crc, err, sizeof(err), opts.compose)
+        : build_from_iso(iso_path, &art, &iso_crc, err, sizeof(err), opts.compose);
+    if (!built) {
         log_line(opts, "[livearea] autogen skipped for %s: %s", title_id, err[0] ? err : "build failed");
         return res;
     }

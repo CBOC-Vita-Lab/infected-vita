@@ -3,6 +3,7 @@
 // entries a flip makes, how many of them came through pk_guest_call (indirect calls and runtime-to-guest calls) and which
 // functions are entered most. A corpus built without -DLEAN_TRACE never calls it and nothing is printed.
 #include "perf/bench.hpp"
+#include "perf/fast_clock.hpp"
 #include "psprecomp/allegrex_context.hpp"
 #include "psprecomp/exec.hpp"
 
@@ -41,14 +42,14 @@ void ubench() {
     if (psprecomp::exec_classify(kLeaf) != psprecomp::TargetKind::Lean) return;
     const psprecomp::AllegrexContext saved = g_cpu;
     constexpr int kRounds = 5'000'000;
-    const auto start = std::chrono::steady_clock::now();
+    const auto start = portablekit::fast_clock::now();
     std::uint32_t sink = 0;
     for (int i = 0; i < kRounds; ++i) {
         g_cpu.gpr[4] = 0x200u + static_cast<std::uint32_t>(i & 0xFF);
         pk_guest_call(kLeaf);
         sink += g_cpu.gpr[2];
     }
-    const double ns = static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+    const double ns = static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(portablekit::fast_clock::now() - start).count());
     g_cpu = saved;
     portablekit::bench::out("[bench] pk_guest_call round trip to a ten-instruction leaf: %.1f ns (check %u)\n", ns / kRounds, sink & 1u);
 }

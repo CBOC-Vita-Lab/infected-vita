@@ -13,6 +13,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <array>
+#include <cstddef>
 #include <string>
 #include <unordered_map>
 #include <chrono>
@@ -398,11 +400,12 @@ void frame(Runtime &runtime, std::uint64_t flip) {
     const std::uint32_t heap_free = mem.load32(kHeapState + 8u) + mem.load32(kHeapState + 0xCu);
     if (heap_free < kHeapFloor) room = 0u;
 
-    std::unordered_map<std::uint32_t, bool> seen;
+    std::array<std::uint32_t, 64> seen{};
+    std::size_t seen_count = 0u;
     for (std::uint32_t p = begin; p < end; p += 4u) {
         const std::uint32_t cell = mem.load32(p);
         if (!view::in_ram(cell) || mem.load32(cell + 4u) != kCellVtable) continue;
-        seen[cell] = true;
+        if (seen_count < seen.size()) seen[seen_count++] = cell;
         Cell &c = s.cells[cell];
         const std::uint32_t cap_now = mem.load32(cell + kCellMax);
         const bool fresh = c.written_cap == 0u;
@@ -447,7 +450,16 @@ void frame(Runtime &runtime, std::uint64_t flip) {
             c.written_b = wb;
         }
     }
-    for (auto it = s.cells.begin(); it != s.cells.end();) it = seen.count(it->first) ? std::next(it) : s.cells.erase(it);
+    for (auto it = s.cells.begin(); it != s.cells.end();) {
+        bool found = false;
+        for (std::size_t i = 0u; i < seen_count; ++i) {
+            if (seen[i] == it->first) {
+                found = true;
+                break;
+            }
+        }
+        it = found ? std::next(it) : s.cells.erase(it);
+    }
 }
 
 // developer probe: INFECTED_TUNE_CELLS=N prints every N flips, per cell, id, cap, NPCs alive (two lists), state, overload timer and the remaining

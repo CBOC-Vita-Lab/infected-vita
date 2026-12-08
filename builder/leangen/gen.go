@@ -69,6 +69,7 @@ type Emitter struct {
 	Fallbacks   []Fallback
 	NoVfpuFast  bool
 	NoAlias     bool
+	Rodata      *RodataMap
 	vfpuForms   *ordCounter
 	vfpuGeneric *ordCounter
 	vfpuIssues  []vfpuIssueRec
@@ -238,6 +239,9 @@ func (E *Emitter) function(e uint32) ([]string, *mInfo, string, error) {
 	if err != nil {
 		return nil, nil, "", err
 	}
+	if E.Rodata != nil {
+		lines = FoldRodataLines(lines, E.Rodata, E.stats)
+	}
 	if fg.hasVfpu {
 		for _, is := range fg.vissues {
 			E.vfpuIssues = append(E.vfpuIssues, vfpuIssueRec{e, is})
@@ -331,10 +335,22 @@ func writeIfChanged(path string, data []byte) error {
 	return os.WriteFile(path, data, 0o644)
 }
 
+// GenerateOptions configures optional codegen passes of GenerateWithOptions.
+type GenerateOptions struct {
+	NoVfpuFast bool
+	NoAlias    bool
+	FoldRodata bool
+}
+
 // Generate runs the whole recompiler: image is the relocated load image of the game's PRX (psp.BuildImage), boot the bytes of
 // BOOT.BIN, profile the generator profile JSON (recomp/infected_profile.json). The generated C++ is written into outDir.
 // progress, if not nil, is called with (done, total) over the whole run.
 func Generate(image, boot []byte, profile []byte, outDir string, progress func(done, total int)) (err error) {
+	return GenerateWithOptions(image, boot, profile, outDir, GenerateOptions{}, progress)
+}
+
+// GenerateWithOptions runs the whole recompiler with explicit codegen options.
+func GenerateWithOptions(image, boot []byte, profile []byte, outDir string, opts GenerateOptions, progress func(done, total int)) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if ge, ok := r.(genError); ok {
@@ -381,6 +397,11 @@ func Generate(image, boot []byte, profile []byte, outDir string, progress func(d
 		return err
 	}
 	E := newEmitter(P, L, prof)
+	E.NoVfpuFast = opts.NoVfpuFast
+	E.NoAlias = opts.NoAlias
+	if opts.FoldRodata {
+		E.Rodata = NewRodataMap(P.Im)
+	}
 	entries := P.Keys
 	ntu := 0
 	var cur []string

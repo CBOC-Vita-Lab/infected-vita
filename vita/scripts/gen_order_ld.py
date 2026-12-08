@@ -8,8 +8,8 @@ Always preserves Vita crt0 startup sections at the very front:
   *(.text._init_vita_newlib)
   *(.text._free_vita_newlib)
 
-And emits each hot function using the GCC PGO .text.hot. + .text. pair:
-  *(.text.hot.<sym> .text.<sym>)
+And emits each hot function using the GCC PGO .text.hot. + .text. + .text.unlikely. group:
+  *(.text.hot.<sym> .text.<sym> .text.unlikely.<sym>)
 
 Examples:
   python3 vita/scripts/gen_order_ld.py --sampler-bin sampler.bin --elf infected.elf --out order.ld
@@ -71,6 +71,18 @@ RE_LLVM_MAX = re.compile(r"^\s*Maximum\s+function\s+count:\s*(\d+)")
 RE_LLVM_TOTAL = re.compile(r"^\s*Function\s+count:\s*(\d+)")
 RE_READELF_SEC = re.compile(r"\[\s*\d+\]\s+(\.text(?:\.hot)?\.(\S+))\s+PROGBITS\s+([0-9A-Fa-f]+)\s+([0-9A-Fa-f]+)\s+([0-9A-Fa-f]+)")
 
+# Cold / diagnostic / destructor / STL boilerplate symbols excluded from hot .text ordering.
+CPP_EXCLUDE_RX = re.compile(
+    r"verify_|_verify|print_stats|dump_|init_cfg|init_mode|init_once|init_slow|_GLOBAL__sub_I_|nonvol_eq|"
+    r"jrec|rec_range|finish_journal|verify_journaled|verify_single_exec|"
+    r"load_slow|store_slow|D0Ev|D1Ev|D2Ev|_ZGVZ|"
+    r"fast_init|save_index_cache|load_index_cache|maybe_dump|log_window|"
+    r"_ZNSt10_Hashtable|_ZNSt5deque|_ZNSt6thread|"
+    r"_ZNSt23_Sp_counted|_ZNSt13unordered_map|_ZNSt10unique_ptr|_ZNSt6vector|"
+    r"_veneer$|L6verifyE|13verify_mirror|maybe_selftest|skip_nonvol|dispatch_.*_slow|dispatch_slow|"
+    r"launch_batch_slow|do_copy_slow|call_vm_slow|vm_post_copy_cold|LazyConst"
+)
+
 
 def pick_tool(explicit: Optional[str], candidates: Tuple[str, ...]) -> str:
     if explicit:
@@ -92,6 +104,8 @@ def is_valid_sym(sym: str) -> bool:
     if not sym or sym in CRT0_FIRST:
         return False
     if sym.startswith("$") or sym.startswith(".L"):
+        return False
+    if CPP_EXCLUDE_RX.search(sym):
         return False
     return bool(RE_SAFE_SYM.match(sym))
 
@@ -407,6 +421,8 @@ def emit_order_ld(
     header_comment: str,
     top_n: int,
     min_count: float,
+    coverage: float = 0.96,
+    min_funcs: int = 64,
 ) -> int:
     lines = [
         f"/* {header_comment} */",
@@ -417,17 +433,27 @@ def emit_order_ld(
         "  *(.text._free_vita_newlib)",
     ]
     seen = set(CRT0_FIRST)
-    emitted = 0
+    eligible: List[Tuple[str, float]] = []
     for sym, weight in ranked_syms:
         if weight < min_count:
             continue
         if sym in seen or not is_valid_sym(sym):
             continue
         seen.add(sym)
-        lines.append(f"  *(.text.hot.{sym} .text.{sym})")
+        eligible.append((sym, weight))
+
+    total_weight = sum(w for _, w in eligible)
+    cum_weight = 0.0
+    emitted = 0
+    for sym, weight in eligible:
+        lines.append(f"  *(.text.hot.{sym} .text.{sym} .text.unlikely.{sym})")
         emitted += 1
+        cum_weight += weight
         if top_n > 0 and emitted >= top_n:
             break
+        if 0.0 < coverage < 1.0 and total_weight > 0.0 and emitted >= min_funcs:
+            if (cum_weight / total_weight) >= coverage:
+                break
     lines.append("}")
     out_file = Path(out_path)
     out_file.parent.mkdir(parents=True, exist_ok=True)
@@ -437,44 +463,75 @@ def emit_order_ld(
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Generate GNU ld --section-ordering-file (order.ld)")
-    src = ap.add_mutually_exclusive_group(required=True)
-    src.add_argument("--sampler-bin", help="Path to sampler.bin (IFSAMP01 / NHSAMP01)")
-    src.add_argument("--sampler-txt", help="Path to pre-symbolized sampler text/JSON profile")
-    src.add_argument("--pgo", help="Path to merged PGO .gcda dir, gcov-dump text, llvm-profdata show text, or JSON")
-    src.add_argument("--pgo-elf", help="Path to PGO-built ELF to extract .text.hot.<sym> sections")
+    ap.add_argument("--sampler-bin", help="Path to sampler.bin (IFSAMP01 / NHSAMP01)")
+    ap.add_argument("--sampler-txt", help="Path to pre-symbolized sampler text/JSON profile")
+    ap.add_argument("--pgo", help="Path to merged PGO .gcda dir, gcov-dump text, llvm-profdata show text, or JSON")
+    ap.add_argument("--pgo-elf", help="Path to PGO-built ELF to extract .text.hot.<sym> sections")
     ap.add_argument("--elf", help="Path to unstripped ELF (required with --sampler-bin)")
     ap.add_argument("--gcno-dir", help="Optional .gcno directory matching --pgo .gcda dir")
     ap.add_argument("--out", required=True, help="Output order.ld path")
     ap.add_argument("--top", type=int, default=1000, help="Max hot symbols to emit (0 = all, default 1000)")
+    ap.add_argument("--coverage", type=float, default=0.96, help="Cumulative weight coverage cutoff in (0, 1); 0 or 1 disables (default 0.96)")
+    ap.add_argument("--min-funcs", type=int, default=64, help="Minimum symbols emitted before --coverage stops (default 64)")
     ap.add_argument("--min-count", type=float, default=1.0, help="Minimum sample/profile count (default 1)")
-    ap.add_argument("--lr-weight", type=float, default=0.0, help="Optional LR caller weight for sampler.bin (default 0)")
+    ap.add_argument("--lr-weight", type=float, default=0.5, help="Optional LR caller weight for sampler.bin (default 0.5)")
     ap.add_argument("--nm", help="Override nm executable")
     ap.add_argument("--gcov-dump", help="Override gcov-dump executable")
     ap.add_argument("--readelf", help="Override readelf executable")
     ap.add_argument("--summary", action="store_true", help="Print top 25 ranked functions to stderr")
     args = ap.parse_args()
 
-    meta_note = ""
+    if not any((args.sampler_bin, args.sampler_txt, args.pgo, args.pgo_elf)):
+        ap.error("one of --sampler-bin, --sampler-txt, --pgo, or --pgo-elf is required")
+    if args.coverage < 0.0 or args.coverage > 1.0:
+        ap.error("--coverage must be between 0.0 and 1.0")
+    if args.min_funcs < 0:
+        ap.error("--min-funcs must be non-negative")
+
+    source_counts: List[collections.Counter] = []
+    meta_notes: List[str] = []
     if args.sampler_bin:
         if not args.elf:
             ap.error("--sampler-bin requires --elf")
-        counts, meta = symbolize_sampler_bin(args.sampler_bin, args.elf, args.nm, args.lr_weight)
-        meta_note = (
-            f"Generated by vita/scripts/gen_order_ld.py from sampler.bin "
-            f"(slide={meta['slide']:#x}, run={meta['run_samples']}, sym={meta['symbolized_samples']})"
+        c, meta = symbolize_sampler_bin(args.sampler_bin, args.elf, args.nm, args.lr_weight)
+        source_counts.append(c)
+        meta_notes.append(
+            f"sampler.bin (slide={meta['slide']:#x}, run={meta['run_samples']}, sym={meta['symbolized_samples']})"
         )
-    elif args.sampler_txt:
-        counts = parse_text_profile(args.sampler_txt)
-        meta_note = f"Generated by vita/scripts/gen_order_ld.py from {os.path.basename(args.sampler_txt)}"
-    elif args.pgo:
-        counts = parse_gcov_dir_or_file(args.pgo, args.gcno_dir, args.gcov_dump)
-        meta_note = f"Generated by vita/scripts/gen_order_ld.py from PGO {os.path.basename(args.pgo)}"
+    if args.sampler_txt:
+        source_counts.append(parse_text_profile(args.sampler_txt))
+        meta_notes.append(os.path.basename(args.sampler_txt))
+    if args.pgo:
+        source_counts.append(parse_gcov_dir_or_file(args.pgo, args.gcno_dir, args.gcov_dump))
+        meta_notes.append(f"PGO {os.path.basename(args.pgo)}")
+    if args.pgo_elf:
+        source_counts.append(parse_pgo_elf_hot_sections(args.pgo_elf, args.readelf))
+        meta_notes.append(f".text.hot in {os.path.basename(args.pgo_elf)}")
+
+    if len(source_counts) == 1:
+        counts = source_counts[0]
     else:
-        counts = parse_pgo_elf_hot_sections(args.pgo_elf, args.readelf)
-        meta_note = f"Generated by vita/scripts/gen_order_ld.py from .text.hot in {os.path.basename(args.pgo_elf)}"
+        counts = collections.Counter()
+        totals = [sum(c.values()) for c in source_counts]
+        ref_total = max((t for t in totals if t > 0.0), default=0.0)
+        for c, tot in zip(source_counts, totals):
+            if tot <= 0.0:
+                continue
+            scale = ref_total / tot
+            for sym, val in c.items():
+                counts[sym] += val * scale
+    meta_note = "Generated by vita/scripts/gen_order_ld.py from " + " + ".join(meta_notes)
 
     ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
-    emitted = emit_order_ld(ranked, args.out, meta_note, args.top, args.min_count)
+    emitted = emit_order_ld(
+        ranked,
+        args.out,
+        meta_note,
+        args.top,
+        args.min_count,
+        coverage=args.coverage,
+        min_funcs=args.min_funcs,
+    )
     print(f"gen_order_ld: wrote {emitted} hot section rules to {args.out}", file=sys.stderr)
 
     if args.summary:

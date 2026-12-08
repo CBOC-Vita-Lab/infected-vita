@@ -37,6 +37,7 @@
 #include "app_ui.h"
 #include "loading/loading_screen.hpp"
 #include "platform.h"
+#include "shader_sentinel.h"
 #include "vita_diag_tstat.h"
 #include "vita_fasttls.h"
 #include "vita_rend_arena.h"
@@ -177,7 +178,7 @@ plat::GlParams gl_params_from_config(bool safe_mode) {
     p.vertex_ring_kib = (int)app::cfg_int("gl_vertex_kib", 2048);
     p.fragment_ring_kib = (int)app::cfg_int("gl_fragment_kib", 1024);
     p.usse_ring_kib = (int)app::cfg_int("gl_usse_kib", 64);
-    p.scratch_for_stream = !safe_mode && app::cfg_bool("gl_cached_stream", false);
+    p.scratch_for_stream = !safe_mode && app::cfg_bool("gl_cached_stream", true);
     p.unihist = app::cfg_bool("gl_unihist", true);
     {
         const int stream_kib = (int)app::cfg_int("gl_cached_stream_kib", 3072);
@@ -360,6 +361,14 @@ int main(int, char**) {
     plat::logf("%s", app::memory_line().c_str());
 
     // ---- the screen first, so every later failure can be shown
+    {
+        plat::dir_make(plat::Root::Data, "shader_cache");
+        char shader_cache_dir[256];
+        if (!plat::path_resolve(plat::Root::Data, "shader_cache", shader_cache_dir, sizeof(shader_cache_dir))) {
+            snprintf(shader_cache_dir, sizeof(shader_cache_dir), "ux0:data/infected/shader_cache");
+        }
+        app::shader_sentinel::init(shader_cache_dir);
+    }
     const bool gl_ok = plat::gl_init(gl_params_from_config(safe_mode));
     if (!gl_ok) plat::logf("vitaGL did not start; nothing can be shown on screen");
     app::ui::init();

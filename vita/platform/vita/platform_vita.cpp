@@ -52,7 +52,7 @@ static SceUID g_core3_module = -1;        // infected_core3.skprx while this app
 static bool g_core3_wrote_pending = false;
 static int core_mask(int core);
 
-// Starts a thread on the CPU 3 mask and reads back where it ran plus a ~10 ms busy-spin share check to verify Core 3
+// Starts a thread on the CPU 3 mask and reads back where it ran plus a ~2 ms busy-spin share check to verify Core 3
 // actually executes work rather than getting scheduled once and starved by the system.
 static std::atomic<int> g_probe_cpu{-1};
 static std::atomic<uint64_t> g_probe_rate_per_ms{0};
@@ -77,7 +77,7 @@ static int core3_probe_main(SceSize, void*) {
     const int cpu = (int)sceKernelGetCpuId();
     g_probe_cpu.store(cpu, std::memory_order_release);
     if (cpu == 3) {
-        g_probe_rate_per_ms.store(spin_chunk_rate_per_ms(10000), std::memory_order_release);
+        g_probe_rate_per_ms.store(spin_chunk_rate_per_ms(2000), std::memory_order_release);
     }
     return 0;
 }
@@ -112,7 +112,7 @@ static bool core3_probe_once() {
     const int cpu = g_probe_cpu.load(std::memory_order_acquire);
     int spin_share_permille = 0;
     if (ok && cpu == 3) {
-        const uint64_t base_rate = spin_chunk_rate_per_ms(2000);
+        const uint64_t base_rate = spin_chunk_rate_per_ms(1000);
         const uint64_t probe_rate = g_probe_rate_per_ms.load(std::memory_order_acquire);
         spin_share_permille = base_rate > 0 ? (int)((probe_rate * 1000ull + base_rate / 2) / base_rate) : 1000;
         if (spin_share_permille > 1000) spin_share_permille = 1000;
@@ -421,7 +421,11 @@ static void log_writer_main(void*) {
 bool log_async_start(int core) {
     if (g_log_async.load() || g_log_sync) return g_log_async.load();
     if (!g_log_mtx_ok) return false;
-    if (!g_drain_mtx_ok && sceKernelCreateLwMutex(&g_drain_mtx, "plat-log-drain", 0, 0, nullptr) >= 0) g_drain_mtx_ok = true;
+    if (!g_drain_mtx_ok &&
+        (sceKernelCreateLwMutex(&g_drain_mtx, "plat-log-drain", SCE_KERNEL_ATTR_THREAD_PRIO, 0, nullptr) >= 0 ||
+         sceKernelCreateLwMutex(&g_drain_mtx, "plat-log-drain", 0, 0, nullptr) >= 0)) {
+        g_drain_mtx_ok = true;
+    }
     if (!g_logq.ready() && !g_logq.init(256)) {
         logf("log: no memory for the log queue, lines are written by their callers");
         return false;
@@ -866,16 +870,16 @@ ClockReport clocks_read() {
 
 int clock_measure_mhz() {
     // subs+bne on the Cortex-A9 is one cycle an iteration (the taken branch is folded), so iterations per microsecond are MHz.
-    // Another thread on this core can only make a run slower: the best of three.
+    // Another thread on this core can only make a run slower: the best of two.
     int best = 0;
-    for (int run = 0; run < 3; ++run) {
-        uint32_t n = 2000000;
+    for (int run = 0; run < 2; ++run) {
+        uint32_t n = 500000;
         const uint64_t t0 = now_us();
         // Align the 2x16-bit Thumb loop to an 8-byte fetch boundary so Cortex-A9 dual-issue fetches and folds it in 1 cycle/iter.
         asm volatile(".balign 8\n1: subs %0, %0, #1\n\tbne 1b" : "+r"(n) : : "cc");
         const uint64_t dt = now_us() - t0;
         if (dt == 0) continue;
-        const int mhz = (int)((2000000ull + dt / 2) / dt);
+        const int mhz = (int)((500000ull + dt / 2) / dt);
         if (mhz > best) best = mhz;
     }
     return best;
@@ -1114,7 +1118,13 @@ void thread_join(Thread* t) {
         if (g_helpers[i] == t) g_helpers[i] = nullptr;
     helpers_unlock();
     int stat = 0;
-    sceKernelWaitThreadEnd(t->thid, &stat, nullptr);
+    SceUInt timeout = 2000000u;
+    const int rc = sceKernelWaitThreadEnd(t->thid, &stat, &timeout);
+    if (rc < 0) {
+        logf("thread_join: thid=0x%08X timed out / failed (0x%08X) after 2s; leaving thread running",
+             (unsigned)t->thid, (unsigned)rc);
+        return;
+    }
     sceKernelDeleteThread(t->thid);
     delete t;
 }
@@ -1174,30 +1184,68 @@ void mutex_destroy(Mutex* m) {
 
 struct Event {
     SceUID evid = -1;
+    std::atomic<uint32_t> state{0};
+    std::atomic<uint32_t> waiters{0};
     bool auto_reset = true;
 };
 Event* event_create(bool auto_reset, bool initially_signalled) {
     Event* e = new Event();
     e->auto_reset = auto_reset;
-    e->evid = sceKernelCreateEventFlag("plat-event", SCE_EVENT_WAITMULTIPLE, initially_signalled ? 1 : 0, nullptr);
+    e->state.store(initially_signalled ? 1u : 0u, std::memory_order_relaxed);
+    e->evid = sceKernelCreateEventFlag("plat-event", SCE_EVENT_WAITMULTIPLE, 0, nullptr);
     if (e->evid < 0) { delete e; return nullptr; }
     return e;
 }
-void event_signal(Event* e) { sceKernelSetEventFlag(e->evid, 1); }
-void event_reset(Event* e) { sceKernelClearEventFlag(e->evid, ~1u); }  // the argument is the pattern that is ANDed (PSP/Vita semantics)
-bool event_wait(Event* e, int64_t timeout_us) {
-    unsigned int out = 0;
-    unsigned int mode = SCE_EVENT_WAITOR | (e->auto_reset ? SCE_EVENT_WAITCLEAR : 0);
-    int rc;
-    if (timeout_us == 0) {
-        rc = sceKernelPollEventFlag(e->evid, 1, mode, &out);
-    } else if (timeout_us < 0) {
-        rc = sceKernelWaitEventFlag(e->evid, 1, mode, &out, nullptr);
-    } else {
-        SceUInt to = timeout_us > 0x7FFFFFFF ? 0x7FFFFFFF : (SceUInt)timeout_us;
-        rc = sceKernelWaitEventFlag(e->evid, 1, mode, &out, &to);
+void event_signal(Event* e) {
+    e->state.store(1u, std::memory_order_seq_cst);
+    if (e->waiters.load(std::memory_order_seq_cst) != 0u) {
+        sceKernelSetEventFlag(e->evid, 1);
     }
-    return rc >= 0;
+}
+void event_reset(Event* e) {
+    e->state.store(0u, std::memory_order_seq_cst);
+    sceKernelClearEventFlag(e->evid, ~1u);  // the argument is the pattern that is ANDed (PSP/Vita semantics)
+}
+static bool event_try_consume(Event* e) {
+    if (e->auto_reset) {
+        uint32_t expected = 1u;
+        return e->state.compare_exchange_strong(expected, 0u, std::memory_order_acq_rel, std::memory_order_acquire);
+    }
+    return e->state.load(std::memory_order_acquire) != 0u;
+}
+bool event_wait(Event* e, int64_t timeout_us) {
+    if (event_try_consume(e)) return true;
+    if (timeout_us == 0) return false;
+    for (int i = 0; i < 64; ++i) {
+        asm volatile("yield" ::: "memory");
+        if (event_try_consume(e)) return true;
+    }
+    const unsigned int mode = SCE_EVENT_WAITOR | (e->auto_reset ? SCE_EVENT_WAITCLEAR : 0u);
+    const uint64_t deadline_us = (timeout_us > 0) ? (now_us() + static_cast<uint64_t>(timeout_us)) : 0ull;
+    for (;;) {
+        e->waiters.fetch_add(1u, std::memory_order_seq_cst);
+        if (event_try_consume(e)) {
+            e->waiters.fetch_sub(1u, std::memory_order_acq_rel);
+            return true;
+        }
+        unsigned int out = 0;
+        int rc;
+        if (timeout_us < 0) {
+            rc = sceKernelWaitEventFlag(e->evid, 1, mode, &out, nullptr);
+        } else {
+            const uint64_t now = now_us();
+            if (now >= deadline_us) {
+                e->waiters.fetch_sub(1u, std::memory_order_acq_rel);
+                return event_try_consume(e);
+            }
+            const uint64_t rem = deadline_us - now;
+            SceUInt to = rem > 0x7FFFFFFFull ? 0x7FFFFFFFu : static_cast<SceUInt>(rem);
+            rc = sceKernelWaitEventFlag(e->evid, 1, mode, &out, &to);
+        }
+        e->waiters.fetch_sub(1u, std::memory_order_acq_rel);
+        if (event_try_consume(e)) return true;
+        if (rc < 0) return false;
+    }
 }
 void event_destroy(Event* e) {
     if (!e) return;
@@ -1725,8 +1773,14 @@ bool init(const InitParams& p) {
     thread_register_self("main");
     clock_sync_wide();
     g_t0 = now_us();
-    if (sceKernelCreateLwMutex(&g_log_mtx, "plat-log", 0, 0, nullptr) >= 0) g_log_mtx_ok = true;
-    if (sceKernelCreateLwMutex(&g_drain_mtx, "plat-log-drain", 0, 0, nullptr) >= 0) g_drain_mtx_ok = true;
+    if (sceKernelCreateLwMutex(&g_log_mtx, "plat-log", SCE_KERNEL_ATTR_THREAD_PRIO, 0, nullptr) >= 0 ||
+        sceKernelCreateLwMutex(&g_log_mtx, "plat-log", 0, 0, nullptr) >= 0) {
+        g_log_mtx_ok = true;
+    }
+    if (sceKernelCreateLwMutex(&g_drain_mtx, "plat-log-drain", SCE_KERNEL_ATTR_THREAD_PRIO, 0, nullptr) >= 0 ||
+        sceKernelCreateLwMutex(&g_drain_mtx, "plat-log-drain", 0, 0, nullptr) >= 0) {
+        g_drain_mtx_ok = true;
+    }
     bool ok = dir_make(Root::Data, "");
     if (p.log_file) {
         char full[256];

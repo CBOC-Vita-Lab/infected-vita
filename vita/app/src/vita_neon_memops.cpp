@@ -1,9 +1,12 @@
-// vita_neon_memops.cpp: ARMv7 Cortex-A9 NEON wrappers for all 15 memcpy/memmove/memset/__aeabi_* symbols.
+// vita_neon_memops.cpp: ARMv7 Cortex-A9 NEON wrappers for memcpy/memmove/memset.
 //
-// VitaSDK's libc.a links slow soft-ARM aeabi_memmove-soft.o / aeabi_memset-soft.o. Replacing all 15 symbols with
-// branchless overlapping NEON 1..64 B fast paths (zero callee-saved pushes), out-of-line big paths with A32 :256
-// aligned streaming NEON stores (avoiding Cortex-A9 write-allocate RFOs), and an uncached/GPU partition guard
-// speeds up vertex/state/texture/CRT copies across Core 0, Core 1, and Core 2.
+// Replacing memcpy/memmove/memset with branchless overlapping NEON 1..64 B fast paths (zero callee-saved pushes),
+// out-of-line big paths with A32 :256 aligned streaming NEON stores (avoiding Cortex-A9 write-allocate RFOs), and an
+// uncached/GPU partition guard speeds up vertex/state/texture/CRT copies across Core 0, Core 1, and Core 2.
+//
+// Per ARM RTABI §5.3.4, __aeabi_memcpy{,4,8}, __aeabi_memmove{,4,8}, __aeabi_memset{,4,8}, and __aeabi_memclr{,4,8}
+// MUST preserve all VFP/NEON registers (q0..q15). On Vita, all 12 __wrap___aeabi_* symbols live in pure-integer Thumb-2
+// assembly (vita_aeabi_memops.S) so ZERO __aeabi_* paths ever touch caller VFP/NEON registers.
 #if defined(__vita__) || defined(INFECTED_NEON_MEMOPS_HOST_TEST)
 
 #include <arm_neon.h>
@@ -477,6 +480,7 @@ extern "C" __attribute__((noinline)) INF_MEMOPS_NO_BUILTIN void* __wrap_memset(v
     return dst;
 }
 
+#if !defined(__vita__) || defined(INFECTED_NEON_MEMOPS_HOST_TEST)
 extern "C" INF_MEMOPS_NO_BUILTIN void __wrap___aeabi_memcpy(void* dst, const void* src, size_t n) {
     __wrap_memcpy(dst, src, n);
 }
@@ -517,6 +521,7 @@ extern "C" INF_MEMOPS_NO_BUILTIN void __wrap___aeabi_memclr4(void* dst, size_t n
 extern "C" INF_MEMOPS_NO_BUILTIN void __wrap___aeabi_memclr8(void* dst, size_t n) {
     __wrap_memset(dst, 0, n);
 }
+#endif
 
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC pop_options
