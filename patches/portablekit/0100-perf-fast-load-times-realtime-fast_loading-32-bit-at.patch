@@ -1,0 +1,3083 @@
+From ba53bf4677914f9ff44f6559a3e045598ed00006 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 23:41:19 -0600
+Subject: [PATCH 100/100] perf: fast load times, realtime fast_loading, 32-bit
+ atomics, walker and UI fixes
+
+Comprehensive load-time, correctness, and hot-path optimizations:
+- AOT: lazy profile_path parsing on cache miss, direct sceIoRead + slicing-by-8
+  CRC32 + in-place relocation for PKAOT001 warm loads, non-PRX ET_EXEC weak seed
+  fix, mutable_rodata_addrs + reloc32 exclusion from .rodata folding, and opt-in
+  auto_inflate_hooks (raw_inflate + guarded zlib_uncompress).
+- In-game load times: enable fast_loading in ClockMode::Realtime via monotonic
+  fast_load_offset_us_, bypass flip_limit_us() while fast_loading is active,
+  raise IsoReadCache bypass to 4 MiB with 16 KiB initial 2-block prefetch and
+  up-to-4-block (256 KiB) coalesced reads, and 64 KiB host stream buffering.
+- Zero-copy streaming sha256_bytes() and skip direct_functions_ expansion for
+  sentinel native hook addresses (< 0x08800000).
+- GPU & walker: enable PORTABLEKIT_FAST_WAITS_FRAME_CAP on Vita and fix cap_last
+  drift, keep CPU movie upload_texture across resolve_picture, tighten in-bounds
+  RT alias matching, add 64 MiB offscreen RT budget eviction, single-thread
+  placement_memo + hoisted peek + inlined matrix store in GeState, and replace
+  64-bit ldrexd/strexd hot-path atomics in GeWorker/SplitRenderer with wrap-safe
+  32-bit atomics and unguarded globals in frame_stats.
+- Stability & UI: drain/join ATRAC AheadWorker on shutdown, replace steady_clock
+  in avc_decoder, add 8-row vertical scrolling to overlay::Menu, restore proven
+  v2.0 graphics defaults (sharpen=0, movie_filter=sharp, image_filter=smooth),
+  and update host CTest stubs/targets so 41/41 runnable tests pass.
+---
+ CMakeLists.txt                  |  11 +-
+ host/gpu/ge_state.cpp           | 173 ++++++++++++---
+ host/gpu/ge_state.hpp           |   5 +
+ host/gpu/ge_worker.cpp          |  44 ++--
+ host/gpu/ge_worker.hpp          |  18 +-
+ host/gpu/gl/gl_post.inc         |  16 +-
+ host/gpu/gl/gl_renderer.cpp     | 103 ++++++++-
+ host/gpu/gl/gl_renderer.hpp     |   3 +
+ host/gpu/split_renderer.cpp     |  73 +++---
+ host/gpu/split_renderer.hpp     |  20 +-
+ host/hle/hle_atrac.cpp          |  87 +++++---
+ host/hle/hle_io.cpp             |   7 +-
+ host/hle/hle_media.cpp          |   2 +-
+ host/kernel/iso_read_cache.cpp  | 140 ++++++++++--
+ host/kernel/iso_read_cache.hpp  |   2 +-
+ host/kernel/kernel.cpp          |  53 +++--
+ host/kernel/kernel.hpp          |  16 +-
+ host/movie/avc_decoder.cpp      |   4 +-
+ host/overlay/overlay_menu.cpp   |  30 ++-
+ host/overlay/overlay_menu.hpp   |   5 +
+ host/perf/fast_wait.hpp         |   6 +-
+ host/perf/frame_stats.cpp       |  12 +-
+ host/settings/port_settings.cpp |  10 +-
+ include/psprecomp/arm_aot.hpp   |  27 +++
+ src/arm_aot.cpp                 |  90 +++++++-
+ src/arm_aot_analysis.cpp        | 215 +++++++++++++-----
+ src/arm_aot_mem.cpp             | 379 +++++++++++++++++++++++++++++---
+ src/runtime.cpp                 |   5 +-
+ src/sha256.cpp                  |  44 +++-
+ tests/overlay_tests.cpp         |   8 +-
+ tests/port_settings_tests.cpp   |  12 +-
+ tests/settings_smoke_tests.cpp  |  15 +-
+ tests/stubs/GLES2/gl2.h         |   2 +
+ 33 files changed, 1314 insertions(+), 323 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 052a831..e821a08 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -432,13 +432,22 @@ if(PSPRECOMP_BUILD_TESTS)
+     find_package(Threads REQUIRED)
+     add_executable(portablekit_split_renderer_tests
+         "${PORTABLEKIT_ROOT}/tests/split_renderer_tests.cpp"
++        "${PORTABLEKIT_ROOT}/host/gpu/ge_capture.cpp"
++        "${PORTABLEKIT_ROOT}/host/gpu/ge_state.cpp"
+         "${PORTABLEKIT_ROOT}/host/gpu/ge_worker.cpp"
+         "${PORTABLEKIT_ROOT}/host/gpu/split_renderer.cpp"
++        "${PORTABLEKIT_ROOT}/host/gpu/texture_decode.cpp"
++        "${PORTABLEKIT_ROOT}/host/gpu/texture_key.cpp"
++        "${PORTABLEKIT_ROOT}/host/perf/bench.cpp"
++        "${PORTABLEKIT_ROOT}/host/perf/frame_stats.cpp"
++        "${PORTABLEKIT_ROOT}/host/input/bindings.cpp"
++        "${PORTABLEKIT_ROOT}/host/install/user_data.cpp"
+         "${PORTABLEKIT_ROOT}/host/profile.cpp"
+         "${PORTABLEKIT_ROOT}/host/settings/port_settings.cpp"
++        "${PORTABLEKIT_ROOT}/host/settings/settings.cpp"
+         "${PORTABLEKIT_ROOT}/tests/test_profile.cpp")
+     target_compile_features(portablekit_split_renderer_tests PRIVATE cxx_std_20)
+-    target_include_directories(portablekit_split_renderer_tests PRIVATE "${PORTABLEKIT_ROOT}/host" "${PORTABLEKIT_ROOT}/include")
++    target_include_directories(portablekit_split_renderer_tests PRIVATE "${PORTABLEKIT_ROOT}/host" "${PORTABLEKIT_ROOT}/include" "${PORTABLEKIT_ROOT}/third_party")
+     target_link_libraries(portablekit_split_renderer_tests PRIVATE psprecomp_core Threads::Threads)
+     set_target_properties(portablekit_split_renderer_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+     add_test(NAME portablekit_split_renderer_tests COMMAND portablekit_split_renderer_tests)
+diff --git a/host/gpu/ge_state.cpp b/host/gpu/ge_state.cpp
+index cec4dde..6611026 100644
+--- a/host/gpu/ge_state.cpp
++++ b/host/gpu/ge_state.cpp
+@@ -933,8 +933,51 @@ inline CachedPlacement placement_for(std::uint32_t vertex_type) noexcept {
+     placement.stride = ((offset + biggest - 1u) & ~(biggest - 1u)) * morph_count;
+     return placement;
+ }
++
++// Direct-mapped 256-slot memo for placement_for() on the single walker thread (plain uint64_t, no atomics):
++// bits 0-20 the vertex-type bits placement_for() reads, 21-50 five offsets of 6 bits (63 = none), 51-62 stride, 63 valid.
++constexpr std::uint32_t kPlacementKeyMask = 0x7FFu | (7u << 14u) | (7u << 18u);
++
++[[gnu::noinline]] inline CachedPlacement placement_miss(std::uint32_t vertex_type, std::uint32_t key, std::uint64_t &slot) noexcept {
++    const CachedPlacement p = placement_for(vertex_type);
++    const auto pack = [](std::uint32_t v) noexcept { return v == 0xFFFFFFFFu ? std::uint64_t{63u} : std::uint64_t{v}; };
++    if ((p.weight_offset == 0xFFFFFFFFu || p.weight_offset < 63u) && (p.texcoord_offset == 0xFFFFFFFFu || p.texcoord_offset < 63u) &&
++        (p.color_offset == 0xFFFFFFFFu || p.color_offset < 63u) && (p.normal_offset == 0xFFFFFFFFu || p.normal_offset < 63u) &&
++        (p.position_offset == 0xFFFFFFFFu || p.position_offset < 63u) && p.stride < 4096u) {
++        slot = (std::uint64_t{1} << 63u) | key | pack(p.weight_offset) << 21u | pack(p.texcoord_offset) << 27u |
++               pack(p.color_offset) << 33u | pack(p.normal_offset) << 39u | pack(p.position_offset) << 45u |
++               std::uint64_t{p.stride} << 51u;
++    }
++    return p;
++}
++
++[[gnu::always_inline]] inline CachedPlacement placement_cached(std::uint32_t vertex_type, std::uint64_t *memo) noexcept {
++    if (memo == nullptr) return placement_for(vertex_type);
++    const std::uint32_t key = vertex_type & kPlacementKeyMask;
++    std::uint64_t &slot = memo[(key * 0x9E3779B1u) >> 24u];
++    const std::uint64_t e = slot;
++    if (((e >> 63u) != 0u) && (static_cast<std::uint32_t>(e) & 0x1FFFFFu) == key) [[likely]] {
++        const auto field = [e](unsigned shift) noexcept {
++            const std::uint32_t v = static_cast<std::uint32_t>(e >> shift) & 63u;
++            return v == 63u ? std::uint32_t{0xFFFFFFFFu} : v;
++        };
++        CachedPlacement p;
++        p.weight_offset = field(21u);
++        p.texcoord_offset = field(27u);
++        p.color_offset = field(33u);
++        p.normal_offset = field(39u);
++        p.position_offset = field(45u);
++        p.stride = static_cast<std::uint32_t>(e >> 51u) & 4095u;
++        return p;
++    }
++    return placement_miss(vertex_type, key, slot);
++}
+ } // namespace
+ 
++[[gnu::always_inline]] inline std::uint32_t GeState::stride_fast(std::uint32_t vertex_type) const noexcept {
++    return placement_cached(vertex_type, placement_memo_.data()).stride;
++}
++
+ std::uint32_t vertex_stride(std::uint32_t vertex_type) noexcept {
+     return placement_for(vertex_type).stride;
+ }
+@@ -947,7 +990,8 @@ std::uint32_t decode_vertices_impl(const GuestMemory *memory, std::uint32_t addr
+                                    std::uint32_t vertex_type, std::uint32_t count, VertexList &out,
+                                    const float *bone_matrices, const float *bone_columns,
+                                    std::uint8_t *alpha_summary, bool skin_normals,
+-                                   std::uint8_t *alpha_min_out = nullptr, std::uint8_t *alpha_max_out = nullptr) {
++                                   std::uint8_t *alpha_min_out = nullptr, std::uint8_t *alpha_max_out = nullptr,
++                                   std::uint64_t *placement_memo = nullptr) {
+     // Field order is weights, texcoords, color, normal, position; every field is
+     // aligned to its component size and the vertex to the largest of them.
+     const std::uint32_t texcoord_type = vertex_type & 3u;
+@@ -962,7 +1006,7 @@ std::uint32_t decode_vertices_impl(const GuestMemory *memory, std::uint32_t addr
+     static constexpr std::uint32_t kComponentSize[4] = {0u, 1u, 2u, 4u};
+     static constexpr std::uint32_t kColorSize[8] = {0u, 0u, 0u, 0u, 2u, 2u, 2u, 4u};
+ 
+-    const CachedPlacement &placement = placement_for(vertex_type);
++    const CachedPlacement &placement = placement_cached(vertex_type, placement_memo);
+     const std::uint32_t weight_offset = placement.weight_offset;
+     const bool skinned = weight_type != 0u && (bone_matrices != nullptr || bone_columns != nullptr) && !through;
+     const std::uint32_t texcoord_offset = placement.texcoord_offset;
+@@ -1179,8 +1223,9 @@ std::uint32_t decode_vertices_with_raw(const GuestMemory &memory, std::uint32_t
+                                        std::uint32_t vertex_type, std::uint32_t count, VertexList &out,
+                                        const float *bone_matrices, std::uint8_t *alpha_summary, bool skin_normals,
+                                        const float *bone_columns = nullptr,
+-                                       std::uint8_t *alpha_min_out = nullptr, std::uint8_t *alpha_max_out = nullptr) {
+-    const std::uint32_t stride = placement_for(vertex_type).stride;
++                                       std::uint8_t *alpha_min_out = nullptr, std::uint8_t *alpha_max_out = nullptr,
++                                       std::uint64_t *placement_memo = nullptr) {
++    const std::uint32_t stride = placement_cached(vertex_type, placement_memo).stride;
+     if (alpha_summary != nullptr) *alpha_summary = 0u;
+     if (alpha_min_out != nullptr) *alpha_min_out = 255u;
+     if (alpha_max_out != nullptr) *alpha_max_out = 255u;
+@@ -1190,7 +1235,7 @@ std::uint32_t decode_vertices_with_raw(const GuestMemory &memory, std::uint32_t
+     const std::uint8_t *data =
+         raw_hint != nullptr ? raw_hint : memory.raw_pointer(address, static_cast<std::size_t>(count) * stride);
+     return decode_vertices_impl(&memory, address, data, vertex_type, count, out, bone_matrices, bone_columns,
+-                                alpha_summary, skin_normals, alpha_min_out, alpha_max_out);
++                                alpha_summary, skin_normals, alpha_min_out, alpha_max_out, placement_memo);
+ }
+ 
+ template <std::uint32_t WeightType, std::uint32_t NormalType, std::uint32_t PositionType>
+@@ -1460,7 +1505,7 @@ std::uint32_t decode_vertices_compact(const std::uint8_t *raw_data, std::uint32_
+                                       VertexLayoutKind layout_kind, CompactVertexBytes &out,
+                                       const float *bone_matrices, const float *bone_columns,
+                                       std::uint8_t &alpha_summary, std::uint8_t &alpha_min, std::uint8_t &alpha_max,
+-                                      float uv_bounds[4]) {
++                                      float uv_bounds[4], std::uint64_t *placement_memo = nullptr) {
+     const std::uint32_t texcoord_type = vertex_type & 3u;
+     const std::uint32_t color_type = (vertex_type >> 2u) & 7u;
+     const std::uint32_t normal_type = (vertex_type >> 5u) & 3u;
+@@ -1468,7 +1513,7 @@ std::uint32_t decode_vertices_compact(const std::uint8_t *raw_data, std::uint32_
+     const std::uint32_t weight_type = (vertex_type >> 9u) & 3u;
+     const std::uint32_t weight_count = ((vertex_type >> 14u) & 7u) + 1u;
+     const std::uint32_t morph_count = ((vertex_type >> 18u) & 7u) + 1u;
+-    const CachedPlacement &placement = placement_for(vertex_type);
++    const CachedPlacement &placement = placement_cached(vertex_type, placement_memo);
+     const std::uint32_t stride = placement.stride;
+     alpha_summary = 0u;
+     alpha_min = 255u;
+@@ -1485,7 +1530,7 @@ std::uint32_t decode_vertices_compact(const std::uint8_t *raw_data, std::uint32_
+         VertexList tmp;
+         const std::uint32_t decoded_stride = decode_vertices_impl(
+             nullptr, 0u, raw_data, vertex_type, count, tmp, bone_matrices, bone_columns,
+-            &alpha_summary, is_lit, &alpha_min, &alpha_max);
++            &alpha_summary, is_lit, &alpha_min, &alpha_max, placement_memo);
+         if (decoded_stride == 0u || tmp.size() != count) return 0u;
+         out.resize(static_cast<std::size_t>(count) * out_stride);
+         std::uint8_t *dst = out.data();
+@@ -1616,7 +1661,9 @@ template <typename T> inline void set_tracked(T &field, T value, std::uint64_t &
+ // One value of a matrix upload. 3x4 matrices arrive as 12 values, three basis rows then a translation row; the
+ // projection matrix has all 16. The 3x4 forms are expanded into the column-major 4x4 the shader multiplies as M * v.
+ // Also called from execute() directly: matrix values are a third of the command words of a frame.
+-inline void GeState::store_matrix_value(std::uint32_t command, std::uint32_t data) {
++void GeState::store_matrix_value(std::uint32_t command, std::uint32_t data) { store_matrix_value_inl(command, data); }
++
++[[gnu::always_inline]] inline void GeState::store_matrix_value_inl(std::uint32_t command, std::uint32_t data) {
+     const float value = decode_float24(data);
+     // matrix_version_ moves when a value of the world, view or projection matrix changes (bit for bit): a game
+     // uploads the same matrices again for each model.
+@@ -2232,7 +2279,7 @@ const float *GeState::refresh_bone_rows() noexcept {
+ }
+ 
+ void GeState::prefetch_current_draw(const GuestMemory &memory, std::uint32_t count) const noexcept {
+-    const std::uint32_t stride = vertex_stride(vertex_type_);
++    const std::uint32_t stride = stride_fast(vertex_type_);
+     if (stride == 0u) return;
+     const std::uint32_t index_type = (vertex_type_ >> 11u) & 3u;
+     if (index_type != 0u && index_address_ != 0u) {
+@@ -2407,7 +2454,7 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
+         const std::uint32_t index_type = (vertex_type_ >> 11u) & 3u;
+         if (index_type != 0u && index_address_ != 0u) {
+             index_address_ += count * (index_type == 1u ? 1u : index_type == 2u ? 2u : 4u);
+-        } else if (const std::uint32_t s = vertex_stride(vertex_type_); s != 0u) {
++        } else if (const std::uint32_t s = stride_fast(vertex_type_); s != 0u) {
+             vertex_address_ += s * count;
+         }
+         return;
+@@ -2427,15 +2474,14 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
+     call.primitive_count = count;
+ 
+     // <prefix>_TRACE_RENDER: from here to the decoded vertices is "decode".
+-    const bool split = perf::split_enabled();
++    const bool split = split_trace_;
+     const std::uint64_t split_start = split ? perf::split_ticks() : 0u;
+     std::optional<bench::Scope> decode_scope;  // <prefix>_BENCH: the same stretch, restored on every return
+     decode_scope.emplace(bench::Decode);
+     // Per-draw GeVertex timing costs ~1,400 clock syscalls/frame (~1 ms on Vita Core 2); opt-in via <PREFIX>_TIME_GE_VERTEX=1.
+-    static const bool time_ge_vertex = portablekit::env("TIME_GE_VERTEX") != nullptr;
+     std::optional<phase::Scope> vertex_phase;
+-    if (time_ge_vertex) vertex_phase.emplace(phase::GeVertex);
+-    const std::uint32_t probe = vertex_stride(vertex_type_);
++    if (time_ge_vertex_) vertex_phase.emplace(phase::GeVertex);
++    const std::uint32_t probe = stride_fast(vertex_type_);
+     if (probe == 0u) return;
+ 
+     const bool is_indexed = index_type != 0u && index_address_ != 0u;
+@@ -2687,7 +2733,7 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
+             }
+             stride = decode_vertices_compact(resolved_raw, vertex_type_, vertex_count, compact_layout,
+                                              call.compact_vertices, nullptr, nullptr,
+-                                             alpha_summary, alpha_min, alpha_max, uv_bounds);
++                                             alpha_summary, alpha_min, alpha_max, uv_bounds, placement_memo_.data());
+             walkprof::mark(walkprof::Decode);
+             if (stride != 0u) {
+                 call.prepared_vertex_alpha = alpha_summary;
+@@ -2848,7 +2894,7 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
+                             verified = false;
+                             stride = decode_vertices_with_raw(memory, first_address, resolved_raw, vertex_type_, vertex_count,
+                                                               call.vertices, bone_matrices_.data(), &call.prepared_vertex_alpha,
+-                                                              need_normals, bone_cols, &a_min, &a_max);
++                                                              need_normals, bone_cols, &a_min, &a_max, placement_memo_.data());
+                             slot.hash = full;
+                             slot.spot_hash = spot;
+                             slot.promoted = false;
+@@ -2859,7 +2905,7 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
+                         if (need_normals && !slot.normals_decoded) {
+                             stride = decode_vertices_with_raw(memory, first_address, resolved_raw, vertex_type_, vertex_count,
+                                                               call.vertices, bone_matrices_.data(), &call.prepared_vertex_alpha,
+-                                                              true, bone_cols, &a_min, &a_max);
++                                                              true, bone_cols, &a_min, &a_max, placement_memo_.data());
+                             if (stride != 0u && call.vertices.size() == vertex_count) {
+                                 slot.vertices.resize(vertex_count);
+                                 std::memcpy(slot.vertices.data(), call.vertices.data(), vertex_count * sizeof(Vertex));
+@@ -2882,7 +2928,7 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
+                     const std::uint64_t full = raw_bytes <= 512u ? spot : XXH3_64bits(raw_ptr, raw_bytes);
+                     stride = decode_vertices_with_raw(memory, first_address, resolved_raw, vertex_type_, vertex_count,
+                                                       call.vertices, bone_matrices_.data(), &call.prepared_vertex_alpha,
+-                                                      need_normals, bone_cols, &a_min, &a_max);
++                                                      need_normals, bone_cols, &a_min, &a_max, placement_memo_.data());
+                     if (full == slot.hash) {
+                         if (stride != 0u && call.vertices.size() == vertex_count) {
+                             slot.vertices.resize(vertex_count);
+@@ -2905,7 +2951,7 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
+                 } else {
+                     stride = decode_vertices_with_raw(memory, first_address, resolved_raw, vertex_type_, vertex_count,
+                                                       call.vertices, bone_matrices_.data(), &call.prepared_vertex_alpha,
+-                                                      need_normals, bone_cols, &a_min, &a_max);
++                                                      need_normals, bone_cols, &a_min, &a_max, placement_memo_.data());
+                     slot.address = first_address;
+                     slot.vertex_type = vertex_type_;
+                     slot.count = vertex_count;
+@@ -2920,7 +2966,7 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
+             if (!cache_hit) {
+                 stride = decode_vertices_with_raw(memory, first_address, resolved_raw, vertex_type_, vertex_count,
+                                                   call.vertices, bone_matrices_.data(), &call.prepared_vertex_alpha,
+-                                                  need_normals, bone_cols, &a_min, &a_max);
++                                                  need_normals, bone_cols, &a_min, &a_max, placement_memo_.data());
+             }
+             if (stride != 0u && !call.vertices.empty()) {
+                 call.vertex_count = static_cast<std::uint32_t>(call.vertices.size());
+@@ -3163,7 +3209,7 @@ void GeState::draw_patch(const GuestMemory &memory, std::uint32_t command, std::
+         for (std::uint32_t i = 0; i < count; ++i) point_index[i] = i;
+     }
+     VertexList points;
+-    const std::uint32_t probe = vertex_stride(vertex_type_);
++    const std::uint32_t probe = stride_fast(vertex_type_);
+     if (probe == 0u) return;
+     const std::uint32_t first_address = vertex_address_ + lowest * probe;
+     const std::uint32_t decoded = highest - lowest + 1u;
+@@ -3476,7 +3522,7 @@ void GeState::scan_queue(const GuestMemory &memory, std::uint32_t data) {
+     const std::uint32_t count = data & 0xFFFFu;
+     const auto primitive = static_cast<PrimitiveType>((data >> 16u) & 7u);
+     if (count == 0u || vertex_address_ == 0u) return;
+-    const std::uint32_t probe = vertex_stride(vertex_type_);
++    const std::uint32_t probe = stride_fast(vertex_type_);
+     if (probe == 0u) return;
+     const std::uint32_t index_type = (vertex_type_ >> 11u) & 3u;
+     const bool is_indexed = index_type != 0u && index_address_ != 0u;
+@@ -3649,7 +3695,7 @@ void GeState::scan_patch(const GuestMemory &memory, std::uint32_t command, std::
+         }
+         scan_->index_range(index_address_, count * index_size);
+     }
+-    const std::uint32_t probe = vertex_stride(vertex_type_);
++    const std::uint32_t probe = stride_fast(vertex_type_);
+     if (probe == 0u) return;
+     const std::uint32_t first_address = vertex_address_ + lowest * probe;
+     const std::uint32_t decoded = highest - lowest + 1u;
+@@ -3672,8 +3718,17 @@ void GeState::prefetch_next_draw(const GuestMemory &memory, const std::uint8_t *
+     constexpr std::uint32_t kPeekWords = 48u;
+     std::uint32_t vtype = vertex_type_, vaddr = vertex_address_, iaddr = index_address_;
+     std::uint32_t base = base_extended_, offset = offset_address_;
+-    for (std::uint32_t i = 0u; i < kPeekWords; ++i, pc += 4u) {
+-        if (pc - window_base >= window_len || (stall != 0u && pc == stall)) return;
++    // Hoist the per-word window and stall bounds checks out of the peek loop.
++    std::uint32_t n = kPeekWords;
++    {
++        const std::uint32_t off = pc - window_base;
++        if (off >= window_len) return;
++        const std::uint32_t room = (window_len - off + 3u) >> 2u;   // words with pc + 4 * i inside the window
++        if (room < n) n = room;
++        if (stall != 0u && stall > pc && ((stall - pc) & 3u) == 0u && ((stall - pc) >> 2u) < n) n = (stall - pc) >> 2u;
++        else if (stall != 0u && stall == pc) return;
++    }
++    for (std::uint32_t i = 0u; i < n; ++i, pc += 4u) {
+         std::uint32_t word;
+         std::memcpy(&word, window + (pc - window_base), sizeof(word));
+         const std::uint32_t cmd = word >> 24u;
+@@ -3681,7 +3736,7 @@ void GeState::prefetch_next_draw(const GuestMemory &memory, const std::uint8_t *
+         if (cmd == kPrimitive) {
+             const std::uint32_t count = d & 0xFFFFu;
+             if (count == 0u || vaddr == 0u) return;
+-            const std::uint32_t stride = vertex_stride(vtype);
++            const std::uint32_t stride = stride_fast(vtype);
+             if (stride == 0u) return;
+             const std::uint32_t index_type = (vtype >> 11u) & 3u;
+             if (!compact_mesh_cache_.empty()) {
+@@ -3948,6 +4003,8 @@ std::uint32_t GeState::execute_impl(const GuestMemory &memory, std::uint32_t pc,
+             const char *fast = portablekit::env("GE_WALK_FAST");
+             fill_skip_on_ = fast != nullptr && *fast != '\0' && *fast != '0';
+         }
++        time_ge_vertex_ = portablekit::env("TIME_GE_VERTEX") != nullptr;
++        split_trace_ = perf::split_enabled();
+         trace_flags_read_ = true;
+     }
+     // GE capture: the scan of the lists has its own, lean loop (scan_run); the full decode below is the scan with scan_fast off.
+@@ -4283,23 +4340,75 @@ std::uint32_t GeState::execute_impl(const GuestMemory &memory, std::uint32_t pc,
+             registers_[kBoneMatrixData] = last_data;
+             continue;
+         }
+-        case kWorldMatrixData:
+-        case kViewMatrixData:
++        case kWorldMatrixData: {
++            if (scanning) [[unlikely]] {
++                registers_[command] = data;
++                continue;
++            }
++            std::uint32_t last_data = data;
++            store_matrix_value_inl(kWorldMatrixData, data);
++            if (window != nullptr && !dump) {
++                std::uint32_t extra = 0u;
++                while (steps + 1u < 2'000'000u && (stall == 0u || pc != stall) && pc - window_base < window_len) {
++                    std::uint32_t next_word{};
++                    std::memcpy(&next_word, window + (pc - window_base), sizeof(next_word));
++                    if ((next_word >> 24u) != kWorldMatrixData) break;
++                    last_data = next_word & 0x00FFFFFFu;
++                    store_matrix_value_inl(kWorldMatrixData, last_data);
++                    pc += 4u;
++                    ++steps;
++                    ++extra;
++                }
++                if (cmd_slow_) [[unlikely]] {
++                    if (trace_command_counts_) command_counts_[command] += extra;
++                    walkprof::cmd_words(command, extra);
++                }
++            }
++            registers_[command] = last_data;
++            continue;
++        }
++        case kViewMatrixData: {
++            if (scanning) [[unlikely]] {
++                registers_[command] = data;
++                continue;
++            }
++            std::uint32_t last_data = data;
++            store_matrix_value_inl(kViewMatrixData, data);
++            if (window != nullptr && !dump) {
++                std::uint32_t extra = 0u;
++                while (steps + 1u < 2'000'000u && (stall == 0u || pc != stall) && pc - window_base < window_len) {
++                    std::uint32_t next_word{};
++                    std::memcpy(&next_word, window + (pc - window_base), sizeof(next_word));
++                    if ((next_word >> 24u) != kViewMatrixData) break;
++                    last_data = next_word & 0x00FFFFFFu;
++                    store_matrix_value_inl(kViewMatrixData, last_data);
++                    pc += 4u;
++                    ++steps;
++                    ++extra;
++                }
++                if (cmd_slow_) [[unlikely]] {
++                    if (trace_command_counts_) command_counts_[command] += extra;
++                    walkprof::cmd_words(command, extra);
++                }
++            }
++            registers_[command] = last_data;
++            continue;
++        }
+         case kProjMatrixData: {
+             if (scanning) [[unlikely]] {
+                 registers_[command] = data;
+                 continue;
+             }
+             std::uint32_t last_data = data;
+-            store_matrix_value(command, data);
++            store_matrix_value_inl(kProjMatrixData, data);
+             if (window != nullptr && !dump) {
+                 std::uint32_t extra = 0u;
+                 while (steps + 1u < 2'000'000u && (stall == 0u || pc != stall) && pc - window_base < window_len) {
+                     std::uint32_t next_word{};
+                     std::memcpy(&next_word, window + (pc - window_base), sizeof(next_word));
+-                    if ((next_word >> 24u) != command) break;
++                    if ((next_word >> 24u) != kProjMatrixData) break;
+                     last_data = next_word & 0x00FFFFFFu;
+-                    store_matrix_value(command, last_data);
++                    store_matrix_value_inl(kProjMatrixData, last_data);
+                     pc += 4u;
+                     ++steps;
+                     ++extra;
+diff --git a/host/gpu/ge_state.hpp b/host/gpu/ge_state.hpp
+index ec5d775..4c0ac46 100644
+--- a/host/gpu/ge_state.hpp
++++ b/host/gpu/ge_state.hpp
+@@ -557,6 +557,8 @@ private:
+     bool trace_registers_{false};  // either of the two above
+     bool trace_command_counts_{false};
+     bool cmd_slow_{false};          // trace_command_counts_ or walk_prof: the per-word counting/timing of the cmd phase is on
++    bool time_ge_vertex_{false};    // <PREFIX>_TIME_GE_VERTEX and <PREFIX>_TRACE_RENDER, read once
++    bool split_trace_{false};
+     std::uint8_t list_pf_{0u};      // walk_listpf: 1 = PLD the guest command lines ahead of pc, 2 = also the register file
+     // PLD of the `lines` 32-byte lines after the one at `off` in the 4 KiB list window (the list is read in order).
+     static void list_prefetch(const std::uint8_t *window, std::uint32_t off, unsigned lines) noexcept {
+@@ -578,6 +580,8 @@ private:
+     template <bool kNw>
+     std::uint32_t execute_impl(const GuestMemory &memory, std::uint32_t pc, std::uint32_t stall, bool &finished);
+     void store_matrix_value(std::uint32_t command, std::uint32_t data);
++    void store_matrix_value_inl(std::uint32_t command, std::uint32_t data);
++    [[nodiscard]] std::uint32_t stride_fast(std::uint32_t vertex_type) const noexcept;
+     void trace_register_write(std::uint32_t command, std::uint32_t data);
+     void start_transfer(std::uint32_t data);
+     void trace_unhandled(std::uint32_t command, std::uint32_t data);
+@@ -701,6 +705,7 @@ private:
+ 
+     std::vector<std::uint32_t> call_stack_;
+     DrawCall call_;  // reused by draw_primitive for every draw
++    mutable std::array<std::uint64_t, 256> placement_memo_{};  // single-thread walker memo for placement_cached()
+     DrawSink draw_sink_;
+     SignalSink signal_sink_;
+     bool pause_requested_{};
+diff --git a/host/gpu/ge_worker.cpp b/host/gpu/ge_worker.cpp
+index aaf8574..d20e693 100644
+--- a/host/gpu/ge_worker.cpp
++++ b/host/gpu/ge_worker.cpp
+@@ -125,10 +125,10 @@ unsigned char *pad_line() noexcept {
+ }
+ } // namespace
+ bool walk_pad_enabled() noexcept { return pad_flag(); }
+-std::atomic<std::uint64_t> *walk_pad_cell() noexcept {
++std::atomic<std::uint32_t> *walk_pad_cell() noexcept {
+     if (!pad_flag()) return nullptr;
+     unsigned char *line = pad_line();
+-    return line != nullptr ? new (line) std::atomic<std::uint64_t>(0u) : nullptr;
++    return line != nullptr ? new (line) std::atomic<std::uint32_t>(0u) : nullptr;
+ }
+ void *walk_pad_block() noexcept {
+     if (!pad_flag()) return nullptr;
+@@ -188,8 +188,8 @@ GeWorker::~GeWorker() {
+     }
+ }
+ 
+-std::uint64_t GeWorker::enqueue_wait_space() noexcept {
+-    const std::uint64_t tail = tail_p_->load(std::memory_order_relaxed);
++std::uint32_t GeWorker::enqueue_wait_space() noexcept {
++    const std::uint32_t tail = tail_p_->load(std::memory_order_relaxed);
+     if (tail - head_p_->load(std::memory_order_acquire) >= capacity_) {
+         // Ensure a consumer sleeping before a deferred wake-up sees the queued work before we wait for space.
+         flush_wake();
+@@ -212,10 +212,11 @@ void GeWorker::flush_wake() noexcept {
+ }
+ 
+ void GeWorker::post(Job job) {
+-    const std::uint64_t tail = enqueue_wait_space();
+-    Slot &slot = slots_[tail_ring_.of(tail, capacity_)];
++    const std::uint32_t tail = enqueue_wait_space();
++    Slot &slot = slots_[tail_ring_.of(tail_seq_, capacity_)];
+     slot.fast = nullptr;
+     slot.job = std::move(job);
++    ++tail_seq_;
+     tail_p_->store(tail + 1u, std::memory_order_release);
+     flush_wake();
+ }
+@@ -226,18 +227,23 @@ void GeWorker::post_fast(FastFn fn, void *context, std::uint64_t arg) {
+ }
+ 
+ void GeWorker::post_fast_deferred_wake(FastFn fn, void *context, std::uint64_t arg) {
+-    const std::uint64_t tail = enqueue_wait_space();
+-    Slot &slot = slots_[tail_ring_.of(tail, capacity_)];
++    const std::uint32_t tail = enqueue_wait_space();
++    Slot &slot = slots_[tail_ring_.of(tail_seq_, capacity_)];
+     slot.fast = fn;
+     slot.context = context;
+     slot.arg = arg;
++    ++tail_seq_;
+     tail_p_->store(tail + 1u, std::memory_order_release);
+ }
+ 
+ void GeWorker::wait_completed(std::uint64_t target) {
+-    if (completed() >= target) return;
++    const std::uint32_t t32 = static_cast<std::uint32_t>(target);
++    const auto reached = [this, t32](std::memory_order order) noexcept {
++        return static_cast<std::int32_t>(completed_p_->load(order) - t32) >= 0;
++    };
++    if (reached(std::memory_order_acquire)) return;
+     space_waiters_.fetch_add(1u, std::memory_order_seq_cst);
+-    while (completed_p_->load(std::memory_order_seq_cst) < target) {
++    while (!reached(std::memory_order_seq_cst)) {
+         if (g_platform.event_wait != nullptr && space_event_ != nullptr)
+             g_platform.event_wait(space_event_, kSleepUs);
+     }
+@@ -264,7 +270,7 @@ void GeWorker::run_loop() {
+     IdleClock::time_point quiet_since = IdleClock::now();
+     bool was_busy = false;
+     for (;;) {
+-        const std::uint64_t head = head_p_->load(std::memory_order_relaxed);
++        const std::uint32_t head = head_p_->load(std::memory_order_relaxed);
+         if (head == tail_p_->load(std::memory_order_acquire)) {
+             if (stop_.load(std::memory_order_acquire) && head == tail_p_->load(std::memory_order_acquire)) return;
+             if (was_busy) {
+@@ -289,7 +295,7 @@ void GeWorker::run_loop() {
+             consumer_sleeping_.store(false, std::memory_order_relaxed);
+             continue;
+         }
+-        Slot &slot = slots_[head_ring_.of(head, capacity_)];
++        Slot &slot = slots_[head_ring_.of(head_seq_, capacity_)];
+         if (slot.fast != nullptr) {
+             const FastFn fn = slot.fast;
+             void *ctx = slot.context;
+@@ -301,19 +307,21 @@ void GeWorker::run_loop() {
+             slot.job = nullptr;
+         }
+         was_busy = true;
+-        const std::uint64_t next_head = head + 1u;
++        const std::uint64_t next_head_seq = ++head_seq_;
++        const std::uint32_t next_head = head + 1u;
+         head_p_->store(next_head, std::memory_order_release);
+         const bool notify_space =
+             ((next_head & 15u) == 0u) || (next_head == tail_p_->load(std::memory_order_acquire));
+         if (forwarder_ != nullptr) {
+             // Someone else finishes this job's work: they publish its completion (mark_completed). The producer may be
+             // waiting for ring space, which the head just made; batch the seq_cst fence to drain boundaries or every 16 pops.
+-            forwarder_(forwarder_context_, next_head);
++            forwarder_(forwarder_context_, next_head_seq);
+             if (notify_space) signal_space();
+             continue;
+         }
+         // Never backwards: a GE capture (gpu/ge_capture.hpp) completes jobs the walker has not run yet (this thread, so no race).
+-        if (completed_p_->load(std::memory_order_relaxed) < next_head) completed_p_->store(next_head, std::memory_order_release);
++        if (static_cast<std::int32_t>(next_head - completed_p_->load(std::memory_order_relaxed)) > 0)
++            completed_p_->store(next_head, std::memory_order_release);
+         // The guest may be waiting for this job (sceGeDrawSync, a full ring, a frame in flight): wake it.
+         if (notify_space) signal_space();
+         if (wake_hook_ != nullptr) wake_hook_();
+@@ -321,8 +329,10 @@ void GeWorker::run_loop() {
+ }
+ 
+ void GeWorker::mark_completed(std::uint64_t value) {
+-    std::uint64_t current = completed_p_->load(std::memory_order_acquire);
+-    while (current < value && !completed_p_->compare_exchange_weak(current, value, std::memory_order_seq_cst)) {
++    const std::uint32_t v32 = static_cast<std::uint32_t>(value);
++    std::uint32_t current = completed_p_->load(std::memory_order_acquire);
++    while (static_cast<std::int32_t>(v32 - current) > 0 &&
++           !completed_p_->compare_exchange_weak(current, v32, std::memory_order_seq_cst)) {
+     }
+     signal_space();
+     if (wake_hook_ != nullptr) wake_hook_();
+diff --git a/host/gpu/ge_worker.hpp b/host/gpu/ge_worker.hpp
+index 50e60a5..26ee04a 100644
+--- a/host/gpu/ge_worker.hpp
++++ b/host/gpu/ge_worker.hpp
+@@ -59,7 +59,7 @@ void set_ge_worker_platform(const GeWorkerPlatform &platform) noexcept;
+ // walk_pad_cell() is a counter alone on a line (nullptr when the switch is off or the pool is used up); walk_pad_block() a bare
+ // 64-byte line; both are for the process's lifetime.
+ [[nodiscard]] bool walk_pad_enabled() noexcept;
+-[[nodiscard]] std::atomic<std::uint64_t> *walk_pad_cell() noexcept;
++[[nodiscard]] std::atomic<std::uint32_t> *walk_pad_cell() noexcept;
+ [[nodiscard]] void *walk_pad_block() noexcept;
+ 
+ // sequence % count for a sequence that advances by one (or stays, or steps back by one), without the division. The Cortex-A9 has
+@@ -174,13 +174,15 @@ private:
+     Slot *slots_{nullptr};
+     std::unique_ptr<Slot[]> slots_owner_;   // the ordinary allocation
+     void *slots_raw_{nullptr};              // walk_pad: 64-byte-aligned storage for the slots (malloc'd, slots placement-new'd)
+-    std::atomic<std::uint64_t> head_{0u};      // consumer: next to run
+-    std::atomic<std::uint64_t> tail_{0u};      // producer: next to fill (= posted)
+-    std::atomic<std::uint64_t> completed_{0u};
++    std::atomic<std::uint32_t> head_{0u};      // consumer: next to run
++    std::atomic<std::uint32_t> tail_{0u};      // producer: next to fill (= posted)
++    std::atomic<std::uint32_t> completed_{0u};
+     // What the code uses: the members above, or (walk_pad) one line each of their own.
+-    std::atomic<std::uint64_t> *head_p_{&head_};
+-    std::atomic<std::uint64_t> *tail_p_{&tail_};
+-    std::atomic<std::uint64_t> *completed_p_{&completed_};
++    std::atomic<std::uint32_t> *head_p_{&head_};
++    std::atomic<std::uint32_t> *tail_p_{&tail_};
++    std::atomic<std::uint32_t> *completed_p_{&completed_};
++    std::uint64_t tail_seq_{0u};              // producer only: 64-bit monotonic sequence for RingIndex
++    std::uint64_t head_seq_{0u};              // consumer only: 64-bit monotonic sequence for RingIndex & forwarder
+     std::atomic<bool> active_{false};
+     std::atomic<bool> stop_{false};
+     void *work_event_ = nullptr;      // the consumer sleeps here when the ring is empty
+@@ -194,7 +196,7 @@ private:
+     void *idle_context_ = nullptr;
+     std::atomic<bool> consumer_sleeping_{false};
+     std::atomic<std::uint32_t> space_waiters_{0u};
+-    std::uint64_t enqueue_wait_space() noexcept;
++    std::uint32_t enqueue_wait_space() noexcept;
+     void signal_space() noexcept;
+     void (*wake_hook_)() = nullptr;
+     CompletionForwarder forwarder_ = nullptr;
+diff --git a/host/gpu/gl/gl_post.inc b/host/gpu/gl/gl_post.inc
+index 53f0f1a..f7643eb 100644
+--- a/host/gpu/gl/gl_post.inc
++++ b/host/gpu/gl/gl_post.inc
+@@ -816,11 +816,11 @@
+             if (now < due) {
+                 // Not std::this_thread::sleep_until(due): `due` is a fast_clock time (origin: process start on the Vita), and the std call
+                 // subtracts steady_clock::now() (the gettimeofday epoch), so on the Vita it returned at once, after 3-5 gettimeofday calls.
+-                // PORTABLEKIT_FAST_WAITS_FRAME_CAP=0 (the Vita default) keeps that no-op without the calls; 1 sleeps to the cap.
++                // PORTABLEKIT_FAST_WAITS_FRAME_CAP=1 sleeps to the cap; 0 skips the wait without advancing cap_last.
+ #if PORTABLEKIT_FAST_WAITS_FRAME_CAP
+                 portablekit::fast_sleep_until(due);
+-#endif
+                 now = due;
++#endif
+             }
+         }
+         timing.cap_last = now;
+@@ -967,9 +967,15 @@
+     //    and the pass would be wasted on every decoded frame.
+     Target *pending_picture{};   // the target whose bicubic enlargement is still to be made; its source is upload_texture
+ 
+-    void movie_blit(const Target &target, std::uint32_t width, std::uint32_t height) {
+-        blit(upload_texture, 0, 0, static_cast<std::int32_t>(target.width), static_cast<std::int32_t>(target.height));
+-        pending_picture = opt.movie_sharp && target.width * 2u >= width * 3u ? const_cast<Target *>(&target) : nullptr;
++    void movie_blit(Target &target, GLuint texture, std::uint32_t width, std::uint32_t height) {
++        blit(texture, 0, 0, static_cast<std::int32_t>(target.width), static_cast<std::int32_t>(target.height));
++        pending_picture = opt.movie_sharp && target.width * 2u >= width * 3u ? &target : nullptr;
++        if (pending_picture != nullptr) {
++            // The CpuPicture owns this texture until after show() resolves the frame.
++            upload_texture = texture;
++            upload_width = width;
++            upload_height = height;
++        }
+     }
+ 
+     // Makes the bicubic enlargement of a waiting picture; called wherever a target is about to be looked at.
+diff --git a/host/gpu/gl/gl_renderer.cpp b/host/gpu/gl/gl_renderer.cpp
+index 1a0f28a..35392bb 100644
+--- a/host/gpu/gl/gl_renderer.cpp
++++ b/host/gpu/gl/gl_renderer.cpp
+@@ -1696,6 +1696,80 @@ struct GlRenderer::Impl {
+         return true;
+     }
+ 
++    // ---- render target budget ------------------------------------------------------------------------
++    // Estimated GPU bytes of one target: colour + depth (+ copy/post textures and MSAA storage).
++    std::uint64_t target_gpu_bytes(const Target &t) const {
++        if (t.fbo == 0u) return 0u;
++        const std::uint64_t px = static_cast<std::uint64_t>(t.width) * t.height;
++        std::uint64_t bytes = px * (4u + (settings.depth_bits > 16u ? 3u : 2u));
++        if (t.copy != 0u) bytes += px * 4u;
++        if (t.post != 0u) bytes += px * 4u;
++        if (t.msaa_samples > 1) bytes += px * 4u * static_cast<std::uint64_t>(t.msaa_samples);
++        return bytes;
++    }
++
++    // Releases the GL objects of an idle target; the Target entry stays (fbo 0: recreated by target_for on next draw).
++    void release_target(Target &t) {
++        const auto drop_texture = [this](GLuint &id) {
++            if (id == 0u) return;
++            glDeleteTextures(1, &id);
++            forget_sampler(id);
++            if (cache.texture == id) cache.texture = 0u;
++            id = 0u;
++        };
++        drop_texture(t.color);
++        drop_texture(t.copy);
++        drop_texture(t.post);
++        if (t.copy_fbo != 0u) {
++            glDeleteFramebuffers(1, &t.copy_fbo);
++            t.copy_fbo = 0u;
++        }
++        t.copy_fbo_failed = false;
++        if (t.depth != 0u) { glDeleteRenderbuffers(1, &t.depth); t.depth = 0u; }
++        if (t.fbo != 0u) { glDeleteFramebuffers(1, &t.fbo); t.fbo = 0u; }
++        t.msaa_samples = 0;
++        t.guest_word_count = 0u;
++        t.unusable = false;
++        t.copy_serial = ~0ull;
++        if (last_target_ptr_ == &t) last_target_ptr_ = nullptr;
++        if (pending_picture == &t) pending_picture = nullptr;
++        cache.fbo = -1;
++        glBindFramebuffer(GL_FRAMEBUFFER, 0u);
++    }
++
++    // Before a new target of `incoming` bytes is made: while live targets plus it exceed the budget, release the one
++    // drawn longest ago (never `keep`, the presented one, a scene twin, or one drawn in the last 20 frames).
++    void trim_idle_targets(const Target *keep, std::uint64_t incoming) {
++        const std::uint64_t budget = static_cast<std::uint64_t>(settings.target_budget_mb) << 20u;
++        if (budget == 0u) return;
++        constexpr std::uint64_t kIdleFrames = 20u;
++        std::uint64_t live = incoming;
++        for (const auto &entry : targets) live += target_gpu_bytes(*entry.second);
++        bool flushed = false;
++        while (live > budget) {
++            Target *victim = nullptr;
++            std::uint64_t victim_age = 0u;
++            for (auto &entry : targets) {
++                Target &t = *entry.second;
++                if (t.fbo == 0u || &t == keep || t.scene_twin || &t == pending_picture) continue;
++                if (has_presented && (t.address == presented || t.address == GuestMemory::canonical(presented))) continue;
++                const std::uint64_t age = t.last_drawn_frame == ~0ull ? ~0ull : (frames >= t.last_drawn_frame ? frames - t.last_drawn_frame : 0u);
++                if (age < kIdleFrames) continue;
++                if (victim == nullptr || age > victim_age) { victim = &t; victim_age = age; }
++            }
++            if (victim == nullptr) break;
++            if (!flushed) { flush(); flushed = true; }
++            live -= std::min(live, target_gpu_bytes(*victim));
++            if (target_releases_ < 8u) {
++                std::cerr << "[gl] render target budget " << settings.target_budget_mb << " MiB: released idle target 0x" << std::hex << victim->address
++                          << std::dec << " " << victim->width << "x" << victim->height << " (idle " << (victim_age == ~0ull ? 0ull : victim_age) << " frames)" << std::endl;
++            }
++            ++target_releases_;
++            release_target(*victim);
++        }
++    }
++    std::uint32_t target_releases_{};
++
+     void rebuild_target_flat() {
+         last_target_ptr_ = nullptr;
+         target_flat_count_ = 0u;
+@@ -1820,6 +1894,11 @@ struct GlRenderer::Impl {
+             target.psp_width = width;
+             target.psp_height = height;
+             target.scale = scale;
++            if (created) {
++                const std::uint64_t px = static_cast<std::uint64_t>(std::lround(static_cast<float>(width) * scale)) *
++                                         static_cast<std::uint64_t>(std::lround(static_cast<float>(height) * scale));
++                trim_idle_targets(&target, px * (stride >= 512u ? 10u : 6u));
++            }
+             if (!allocate_target(target)) return target;
+             if (stride >= 512u && !target.scene_twin) {
+                 scene_scale_prepare(target);   // the pre-allocated smaller twin, before any frame needs it
+@@ -1907,11 +1986,16 @@ struct GlRenderer::Impl {
+             if (target.fbo == 0u || target.guest_word_count == 0u) return;
+             const std::uint32_t bytes_per_pixel = framebuffer_bytes_per_pixel(target.format);
+             if (texture_bits(texture.format) != bytes_per_pixel * 8u) return;
+-            const std::uint32_t bytes = target_bytes(target);
++            const std::uint32_t bytes = target.stride * target.psp_height * bytes_per_pixel;
+             if (texture_address < target.address || texture_address - target.address >= bytes) return;
+-            if (texture.buffer_width != target.stride || (texture_address - target.address) % bytes_per_pixel != 0u)
++            const std::uint32_t offset = texture_address - target.address;
++            if (texture.buffer_width != target.stride || offset % bytes_per_pixel != 0u ||
++                (offset / bytes_per_pixel) % target.stride >= target.psp_width)
+                 return;
+-            if (best == nullptr || target.draw_serial > best->draw_serial) best = &target;
++            // Exclude the unallocated rows of small targets, then prefer the texture's exact base.
++            if (best == nullptr || target.address == texture_address ||
++                (best->address != texture_address && target.draw_serial > best->draw_serial))
++                best = &target;
+         };
+         if (!target_flat_overflow_) {
+             for (std::size_t i = 0; i < target_flat_count_; ++i) check_target(*target_flat_[i]);
+@@ -1963,9 +2047,7 @@ struct GlRenderer::Impl {
+         }
+         if (!unchanged) return {};
+         const std::uint32_t pixel = (texture_address - best->address) / bytes_per_pixel;
+-        TargetSource found{best, pixel % best->stride, pixel / best->stride};
+-        if (found.x >= best->psp_width || found.y >= best->psp_height) return {};
+-        return found;
++        return {best, pixel % best->stride, pixel / best->stride};
+     }
+ 
+     // ---- textures --------------------------------------------------------------------------------
+@@ -6231,11 +6313,9 @@ struct GlRenderer::Impl {
+                 }
+                 if (pending_picture != nullptr && pending_picture != target) resolve_picture(*pending_picture);
+                 pending_picture = nullptr;
+-                const GLuint saved_upload = upload_texture;
+-                upload_texture = pic_it->second.tex[pic_it->second.slot];
+                 bind_target(*target, "movie");
+-                movie_blit(*target, pic_it->second.width, pic_it->second.height);
+-                upload_texture = saved_upload;
++                const CpuPicture &picture = pic_it->second;
++                movie_blit(*target, picture.tex[picture.slot], picture.width, picture.height);
+                 ++target->draw_serial;
+                 target->guest_word_count = 0u;
+                 target->last_drawn_frame = frames;
+@@ -6467,6 +6547,7 @@ bool apply_gl_setting(GlSettings &settings, const std::string &name, const std::
+     else if (name == "vgl_skip_redundant") settings.vgl_skip_redundant = flag;
+     else if (name == "precomp") settings.precomp = u32;
+     else if (name == "depth_bits") settings.depth_bits = u32;
++    else if (name == "target_budget_mb") settings.target_budget_mb = u32;
+     else if (name == "target_textures") settings.target_textures = flag;
+     else if (name == "use_glclear") settings.use_glclear = flag;
+     else if (name == "clear_sprites") settings.clear_sprites = flag;
+@@ -6507,7 +6588,7 @@ const std::vector<std::string> &gl_setting_names() {
+         "writeback", "texture_budget_mb", "stats_every", "timing", "gpu_timing", "prof", "precomp", "fast_state", "prep_offload", "prep_verify", "prep_stream_chunks", "prep_stream_depth", "prep_stream_on_walker", "prep_stream_idx_align", "scratch_buffers", "texture_always_validate", "merge", "null_draw", "fill_test", "specialize", "alpha_elide", "alpha_elide_range", "blend_elide", "alpha_census", "target_precreate", "geometry_target_extent", "warm_check", "vgl_gc_pause_ms", "scene_depth_trim", "scene_mask_skip", "scene_opt", "fxaa_quality", "aa_auto", "scene_scale", "scene_scale_percent", "scene_scale_retry_s", "scene_scale_need_idle_us", "aa_auto_retry_s", "aa_auto_need_idle_us", "aa_auto_budget_ms", "aa_auto_min_frames", "test_slow_ms", "test_slow_from", "test_slow_frames", "skip_invisible", "ui_upscale", "ui_upscale_budget_us", "ui_upscale_max_us", "prewarm", "variant_dir", "compact_vertices", "gpu_skin", "static_vbo", "static_vbo_budget_mb", "vgl_skip_redundant", "depth_bits", "target_textures",
+         "use_glclear", "clear_sprites", "quad_clear", "rect_clamp", "cull", "lighting", "fog", "alpha_test", "blend", "depth_test", "flip_winding",
+         "trace", "trace_targets", "draw_first", "draw_last", "direct_display", "direct_fbo0", "auto_prefer_msaa", "trilinear", "shader_fp16",
+-        "lod_bias", "msaa_override", "glow_mode", "easu_branch", "auto_msaa_samples"};
++        "lod_bias", "msaa_override", "glow_mode", "easu_branch", "auto_msaa_samples", "target_budget_mb"};
+     return names;
+ }
+ 
+diff --git a/host/gpu/gl/gl_renderer.hpp b/host/gpu/gl/gl_renderer.hpp
+index bd589ab..9c5d610 100644
+--- a/host/gpu/gl/gl_renderer.hpp
++++ b/host/gpu/gl/gl_renderer.hpp
+@@ -213,6 +213,9 @@ struct GlSettings {
+     // Depth buffer precision of every render target: 16 is what ES 2.0 guarantees
+     // (and what the PSP has), 24 needs OES_depth24.
+     std::uint32_t depth_bits{16};
++    // Most GPU memory (estimated, MiB) render targets together may hold. When a new target would pass the budget,
++    // targets idle for 20+ frames are released oldest first (their GL objects only; recreated on next draw). 0 = never release.
++    std::uint32_t target_budget_mb{64u};
+     // Sample a render target the GPU drew straight from its own texture; off,
+     // the (stale) guest memory under it is decoded instead.
+     bool target_textures{true};
+diff --git a/host/gpu/split_renderer.cpp b/host/gpu/split_renderer.cpp
+index a5ba29d..1b90e07 100644
+--- a/host/gpu/split_renderer.cpp
++++ b/host/gpu/split_renderer.cpp
+@@ -543,7 +543,7 @@ void SplitRenderer::run_pending_job(std::uint64_t sequence) {
+     const PendingJob &pj = pending_jobs_[sequence & (kPendingJobs - 1u)];
+     note_lag(pj.stamp_us);
+     if (pj.mark && pj.walker != nullptr) pj.walker->mark_completed(pj.completed);
+-    pending_done_.store(sequence + 1u, std::memory_order_release);
++    pending_done_.store(static_cast<std::uint32_t>(sequence) + 1u, std::memory_order_release);
+ }
+ 
+ void SplitRenderer::forward_job_done(GeWorker &walker, std::uint64_t completed) {
+@@ -554,7 +554,7 @@ void SplitRenderer::forward_job_done(GeWorker &walker, std::uint64_t completed)
+         // The interrupts the job raised keep their place in the GL thread's queue (raise_ge_interrupt), so they stay in order.
+         walker.mark_completed(completed);
+     }
+-    if (pending_posted_ - pending_done_.load(std::memory_order_acquire) < kPendingJobs) {
++    if (static_cast<std::uint32_t>(pending_posted_) - pending_done_.load(std::memory_order_acquire) < kPendingJobs) {
+         const std::uint64_t seq = pending_posted_++;
+         pending_jobs_[seq & (kPendingJobs - 1u)] = PendingJob{&walker, completed, stamp, !catchup_};
+         if (decode_pipe_active()) {
+@@ -982,7 +982,7 @@ void SplitRenderer::submit_taking(DrawCall &draw, const GuestMemory &memory) {
+     if (skip_frame_) return;   // frame skipping: the draw is dropped before any work is spent on it
+     bool skinned_here = false;   // walk_skin_merge: this draw was skinned on the walker (counted when it joins a pending draw)
+     if (skin_stats_on_) skin_note_draw(draw);
+-    if (skin_merge_on_ && !decode_pipe_active()) {   // REVIEW-1207: with the core 3 decode stage nothing merges (see `merging` below), so a CPU skin could never pay
++    if (skin_merge_on_ && !decode_pipe_active()) {   // with the core 3 decode stage nothing merges (see `merging` below), so a CPU skin could never pay
+         // (lazy: skin_wanted also tracks the previous draw's key, so it sees every draw)
+         const bool want = skin_wanted(draw);
+         if (want && draw.skin_bones != 0u) skinned_here = skin_cpu(draw);
+@@ -1256,27 +1256,28 @@ void SplitRenderer::flush_pending_draw(unsigned why) {
+ 
+ SplitRenderer::DrawSlot &SplitRenderer::claim_slot(const GuestMemory &memory) {
+     const std::uint64_t sequence = draws_posted_;
+-    const std::uint64_t count = slots_.size();
++    const std::uint32_t seq32 = static_cast<std::uint32_t>(sequence);
++    const std::uint32_t count = static_cast<std::uint32_t>(slots_.size());
+     // The slot is free once the GL thread has drawn the draw that used it `count` draws ago.
+-    if (walkprof::active()) walkprof::note_backlog(sequence - done_->load(std::memory_order_relaxed));
+-    if (sequence - done_->load(std::memory_order_acquire) >= count) {
++    if (walkprof::active()) walkprof::note_backlog(seq32 - done_->load(std::memory_order_relaxed));
++    if (seq32 - done_->load(std::memory_order_acquire) >= count) {
+         if (walkprof::enabled()) walkprof::count_ring_wait();
+         const bool pipe = decode_pipe_active();
+         if (pipe) decode_queue_.flush_wake();
+         queue_.flush_wake();
+         const phase::Scope wait(phase::SplitWait);
+-        while (sequence - done_->load(std::memory_order_acquire) >= count) {
++        while (seq32 - done_->load(std::memory_order_acquire) >= count) {
+             const std::uint64_t gl_comp = queue_.completed();
+             const std::uint64_t gl_post = queue_.posted();
+-            if (gl_comp < gl_post) {
++            if (static_cast<std::int32_t>(static_cast<std::uint32_t>(gl_post) - static_cast<std::uint32_t>(gl_comp)) > 0) {
+                 queue_.flush_wake();
+-                queue_.wait_completed(std::min(gl_comp + 1u, gl_post));
++                queue_.wait_completed(static_cast<std::uint32_t>(gl_comp) + 1u);
+             } else if (pipe) {
+                 const std::uint64_t dec_comp = decode_queue_.completed();
+                 const std::uint64_t dec_post = decode_queue_.posted();
+-                if (dec_comp < dec_post) {
++                if (static_cast<std::int32_t>(static_cast<std::uint32_t>(dec_post) - static_cast<std::uint32_t>(dec_comp)) > 0) {
+                     decode_queue_.flush_wake();
+-                    decode_queue_.wait_completed(std::min(dec_comp + 1u, dec_post));
++                    decode_queue_.wait_completed(static_cast<std::uint32_t>(dec_comp) + 1u);
+                 }
+             }
+         }
+@@ -1423,7 +1424,7 @@ void SplitRenderer::run_draw(std::uint64_t sequence) {
+         if (phase::g_ge.prep_conv.load(std::memory_order_relaxed) != before) phase::ge_count(phase::g_ge.prep_gl);
+         slot.prepare_on_gl = false;
+     }
+-    draws_started_.store(sequence + 1u, std::memory_order_seq_cst);
++    draws_started_.store(static_cast<std::uint32_t>(sequence) + 1u, std::memory_order_seq_cst);
+     if (slot.tex_stamped) [[unlikely]] {
+         if (texture_sample(slot.call, *slot.memory) != slot.tex_stamp) {
+             if (GeCapture *gc = GeCapture::instance()) gc->note_tex_drift();
+@@ -1453,30 +1454,39 @@ void SplitRenderer::run_draw(std::uint64_t sequence) {
+         }
+         inner->submit(slot.call, *slot.memory);
+     }
+-    (hot != nullptr ? hot->done : done_)->store(sequence + 1u, std::memory_order_release);
++    (hot != nullptr ? hot->done : done_)->store(static_cast<std::uint32_t>(sequence) + 1u, std::memory_order_release);
+ }
+ 
+ void SplitRenderer::visit_pending_textures(void (*fn)(void *, const TextureState &), void *user) const {
+-    const std::uint64_t from = draws_started_.load(std::memory_order_seq_cst);
++    const std::uint32_t from32 = draws_started_.load(std::memory_order_seq_cst);
+     const std::uint64_t to = draw_horizon();
+-    const std::uint64_t count = slots_.size();
+-    for (std::uint64_t i = from; i < to; ++i) {
+-        const DrawCall &call = slots_[i % count].call;
+-        if (call.texture.enabled) fn(user, call.texture);
++    const std::uint32_t pending = static_cast<std::uint32_t>(to) - from32;
++    if (static_cast<std::int32_t>(pending) > 0) {
++        const std::uint64_t from = to - pending;
++        const std::uint64_t count = slots_.size();
++        for (std::uint64_t i = from; i < to; ++i) {
++            const DrawCall &call = slots_[i % count].call;
++            if (call.texture.enabled) fn(user, call.texture);
++        }
+     }
+ }
+ 
+ // The draws the GL thread has not begun are made to read through the capture's view; one it has begun is waited for (it may be
+ // reading guest memory now, and the guest is about to run again).
+ void SplitRenderer::adopt_pending(const psprecomp::MemoryOverlay *view) {
+-    const std::uint64_t from = draws_started_.load(std::memory_order_seq_cst);
++    const std::uint32_t from32 = draws_started_.load(std::memory_order_seq_cst);
+     const std::uint64_t to = draw_horizon();
+-    const std::uint64_t count = slots_.size();
+-    for (std::uint64_t i = from; i < to; ++i) {
+-        const psprecomp::MemoryOverlay *none = nullptr;
+-        std::atomic_ref<const psprecomp::MemoryOverlay *>(slots_[i % count].overlay).compare_exchange_strong(none, view);
++    const std::uint32_t pending = static_cast<std::uint32_t>(to) - from32;
++    if (static_cast<std::int32_t>(pending) > 0) {
++        const std::uint64_t from = to - pending;
++        const std::uint64_t count = slots_.size();
++        for (std::uint64_t i = from; i < to; ++i) {
++            const psprecomp::MemoryOverlay *none = nullptr;
++            std::atomic_ref<const psprecomp::MemoryOverlay *>(slots_[i % count].overlay).compare_exchange_strong(none, view);
++        }
+     }
+-    for (unsigned spins = 0; done_->load(std::memory_order_acquire) < from && spins < 2000000u; ++spins) std::this_thread::yield();
++    for (unsigned spins = 0; static_cast<std::int32_t>(done_->load(std::memory_order_acquire) - from32) < 0 && spins < 2000000u; ++spins)
++        std::this_thread::yield();
+ }
+ 
+ void SplitRenderer::write_back_frame(GuestMemory &memory) {
+@@ -1520,24 +1530,25 @@ bool SplitRenderer::present(std::uint32_t display_address, std::optional<std::ch
+         return true;
+     }
+     const std::uint64_t mine = ++presents_posted_;
+-    presents_posted_pub_.store(mine, std::memory_order_relaxed);
+-    if (mine - presents_done_.load(std::memory_order_acquire) > presents_ahead_ + 1u) {
++    const std::uint32_t mine32 = static_cast<std::uint32_t>(mine);
++    presents_posted_pub_.store(mine32, std::memory_order_relaxed);
++    if (mine32 - presents_done_.load(std::memory_order_acquire) > presents_ahead_ + 1u) {
+         const bool pipe = decode_pipe_active();
+         if (pipe) decode_queue_.flush_wake();
+         queue_.flush_wake();
+         const phase::Scope wait(phase::SplitWait);
+-        while (mine - presents_done_.load(std::memory_order_acquire) > presents_ahead_ + 1u) {
++        while (mine32 - presents_done_.load(std::memory_order_acquire) > presents_ahead_ + 1u) {
+             const std::uint64_t gl_comp = queue_.completed();
+             const std::uint64_t gl_post = queue_.posted();
+-            if (gl_comp < gl_post) {
++            if (static_cast<std::int32_t>(static_cast<std::uint32_t>(gl_post) - static_cast<std::uint32_t>(gl_comp)) > 0) {
+                 queue_.flush_wake();
+-                queue_.wait_completed(std::min(gl_comp + 1u, gl_post));
++                queue_.wait_completed(static_cast<std::uint32_t>(gl_comp) + 1u);
+             } else if (pipe) {
+                 const std::uint64_t dec_comp = decode_queue_.completed();
+                 const std::uint64_t dec_post = decode_queue_.posted();
+-                if (dec_comp < dec_post) {
++                if (static_cast<std::int32_t>(static_cast<std::uint32_t>(dec_post) - static_cast<std::uint32_t>(dec_comp)) > 0) {
+                     decode_queue_.flush_wake();
+-                    decode_queue_.wait_completed(std::min(dec_comp + 1u, dec_post));
++                    decode_queue_.wait_completed(static_cast<std::uint32_t>(dec_comp) + 1u);
+                 }
+             }
+         }
+diff --git a/host/gpu/split_renderer.hpp b/host/gpu/split_renderer.hpp
+index 7950f68..75d8ee7 100644
+--- a/host/gpu/split_renderer.hpp
++++ b/host/gpu/split_renderer.hpp
+@@ -82,7 +82,7 @@ public:
+     // GE capture: the textures of the draws posted and not drawn yet, and the view they read through from now on.
+     void visit_pending_textures(void (*fn)(void *, const TextureState &), void *user) const;
+     void adopt_pending(const psprecomp::MemoryOverlay *view);
+-    [[nodiscard]] std::uint64_t draws_done() const noexcept { return done_->load(std::memory_order_acquire); }
++    [[nodiscard]] std::uint64_t draws_done() const noexcept { return static_cast<std::uint64_t>(done_->load(std::memory_order_acquire)); }
+     // The walker's loop calls this after every GE job it has walked (set_completion_forwarder): the job counts as completed when
+     // the GL thread reaches this point of its queue, or at once while the guest is let run ahead of it (frame skipping).
+     void forward_job_done(GeWorker &walker, std::uint64_t completed);
+@@ -217,10 +217,10 @@ private:
+         DrawSlot *base;
+         std::uint32_t count;
+         Renderer *inner;
+-        std::atomic<std::uint64_t> *done;
++        std::atomic<std::uint32_t> *done;
+     };
+     GlHot *gl_hot_{nullptr};
+-    std::atomic<std::uint64_t> *done_{&draws_done_};  // draws_done_, or its own line (walk_pad)
++    std::atomic<std::uint32_t> *done_{&draws_done_};  // draws_done_, or its own line (walk_pad)
+ 
+     // <PREFIX>_GE_MERGE=1 (config ge_merge): consecutive draws of one state (DrawCall::state_serial) whose vertices are compact and
+     // not static join one slot before it is posted: their triangles are listed in one index list, their vertices follow one another.
+@@ -281,11 +281,11 @@ private:
+     std::uint64_t last_matrix_version_{0u};          // walker only: dedup unchanged view/projection copies
+     std::uint64_t last_env_version_{0u};             // walker only: dedup unchanged LightingState copies
+     std::uint64_t last_mat_version_{0u};             // walker only
+-    std::atomic<std::uint64_t> draws_done_{0u};      // GL thread
+-    std::atomic<std::uint64_t> draws_started_{0u};   // GL thread: draws it has begun (slot.overlay is read after this is stored)
++    std::atomic<std::uint32_t> draws_done_{0u};      // GL thread
++    std::atomic<std::uint32_t> draws_started_{0u};   // GL thread: draws it has begun (slot.overlay is read after this is stored)
+     std::uint64_t presents_posted_{0u};              // walker only
+-    std::atomic<std::uint64_t> presents_done_{0u};   // GL thread
+-    std::atomic<std::uint64_t> presents_posted_pub_{0u};   // presents_posted_ for the decode stage (gl_prep_offload=2's stream fence); the walker stores
++    std::atomic<std::uint32_t> presents_done_{0u};   // GL thread
++    std::atomic<std::uint32_t> presents_posted_pub_{0u};   // presents_posted_ for the decode stage (gl_prep_offload=2's stream fence); the walker stores
+     std::atomic<bool> window_open_{true};
+     std::atomic<bool> forwarding_{false};
+     std::atomic<bool> decode_pipe_active_{false};
+@@ -309,8 +309,8 @@ private:
+     bool skip_frame_{false};                       // walker only: this frame's draws and present are left out
+     std::uint32_t skip_streak_{0u};                // walker only: undrawn frames in a row
+     std::uint64_t frame_started_us_{0u};           // walker only
+-    std::atomic<std::uint64_t> frames_skipped_{0u};
+-    std::atomic<std::uint64_t> frames_catchup_{0u};
++    std::atomic<std::uint32_t> frames_skipped_{0u};
++    std::atomic<std::uint32_t> frames_catchup_{0u};
+     std::atomic<bool> catchup_visible_{false};
+     struct PendingJob {
+         GeWorker *walker{};
+@@ -321,7 +321,7 @@ private:
+     static constexpr std::size_t kPendingJobs = 64u;
+     std::array<PendingJob, kPendingJobs> pending_jobs_{};
+     std::uint64_t pending_posted_{0u};               // walker only
+-    std::atomic<std::uint64_t> pending_done_{0u};    // GL thread
++    std::atomic<std::uint32_t> pending_done_{0u};    // GL thread
+     std::uint32_t slow_gl_us_{0u};                 // <PREFIX>_GE_SPLIT_SLOW_PRESENT_US: a test aid, the GL thread sleeps this long in each present
+ };
+ 
+diff --git a/host/hle/hle_atrac.cpp b/host/hle/hle_atrac.cpp
+index 2511f2a..b626c59 100644
+--- a/host/hle/hle_atrac.cpp
++++ b/host/hle/hle_atrac.cpp
+@@ -150,10 +150,22 @@ bool ahead_enabled() {
+ 
+ class AheadWorker {
+ public:
+-    static AheadWorker &instance() {
+-        static AheadWorker worker;
+-        return worker;
++    ~AheadWorker() { shutdown(); }
++
++    // The owner first stops guest submissions, then drains every accepted job.
++    bool shutdown() {
++        {
++            std::lock_guard<std::mutex> lock(mutex_);
++            stopping_ = true;
++        }
++        if (thread_ == nullptr) return false;
++        platform_.event_signal(wake_);
++        platform_.thread_join(thread_);
++        thread_ = nullptr;
++        destroy_events();
++        return true;
+     }
++
+     // False when no thread could be started (the caller decodes itself).
+     bool submit(AheadJob &job) {
+         if (!start()) return false;
+@@ -177,55 +189,54 @@ public:
+ 
+ private:
+     bool start() {
++        if (stopping_) return false;
+         if (thread_ != nullptr) return true;
+         if (failed_) return false;
+         platform_ = movie::decode_thread_platform();
+-        if (platform_.event_create == nullptr || platform_.event_wait == nullptr || platform_.event_signal == nullptr ||
+-            platform_.thread_start == nullptr) {
++        if (platform_.event_create == nullptr || platform_.event_destroy == nullptr ||
++            platform_.event_wait == nullptr || platform_.event_signal == nullptr ||
++            platform_.thread_start == nullptr || platform_.thread_join == nullptr) {
+             failed_ = true;
+             return false;
+         }
+         wake_ = platform_.event_create();
+         done_ = platform_.event_create();
+         if (wake_ == nullptr || done_ == nullptr) {
+-            if (platform_.event_destroy != nullptr) {
+-                if (wake_ != nullptr) platform_.event_destroy(wake_);
+-                if (done_ != nullptr) platform_.event_destroy(done_);
+-            }
+-            wake_ = nullptr;
+-            done_ = nullptr;
++            destroy_events();
+             failed_ = true;
+             return false;
+         }
+         thread_ = platform_.thread_start(&AheadWorker::main, this, "atrac-ahead", platform_.core, 256u * 1024u);
+         if (thread_ == nullptr) {
+-            if (platform_.event_destroy != nullptr) {
+-                platform_.event_destroy(wake_);
+-                platform_.event_destroy(done_);
+-            }
+-            wake_ = nullptr;
+-            done_ = nullptr;
++            destroy_events();
+             failed_ = true;
+         }
+         std::cout << "Audio: ATRAC frames are decoded one ahead on their own thread (core " << platform_.core << ")"
+                   << (thread_ == nullptr ? ": the thread did not start, decoding in the caller" : "") << "\n";
+         return thread_ != nullptr;
+     }
+-    AheadJob *take() {
++    void destroy_events() {
++        if (wake_ != nullptr) platform_.event_destroy(wake_);
++        if (done_ != nullptr) platform_.event_destroy(done_);
++        wake_ = nullptr;
++        done_ = nullptr;
++    }
++    bool take(AheadJob *&job) {
+         std::lock_guard<std::mutex> lock(mutex_);
+         for (AheadJob *&slot : queue_) {
+             if (slot != nullptr) {
+-                AheadJob *job = slot;
++                job = slot;
+                 slot = nullptr;
+-                return job;
++                return true;
+             }
+         }
+-        return nullptr;
++        job = nullptr;
++        return !stopping_;
+     }
+     static void main(void *self) {
+         auto &worker = *static_cast<AheadWorker *>(self);
+-        for (;;) {
+-            AheadJob *job = worker.take();
++        AheadJob *job{};
++        while (worker.take(job)) {
+             if (job == nullptr) {
+                 worker.platform_.event_wait(worker.wake_, 50'000u);
+                 continue;
+@@ -235,12 +246,12 @@ private:
+             worker.platform_.event_signal(worker.done_);
+         }
+     }
+-    // The thread lives as long as the program (it sleeps when there is nothing to decode).
+     movie::DecodeThreadPlatform platform_{};
+     void *thread_{};
+     void *wake_{};
+     void *done_{};
+     bool failed_{};
++    bool stopping_{};
+     std::mutex mutex_;
+     std::array<AheadJob *, 8> queue_{};
+ };
+@@ -248,13 +259,16 @@ private:
+ // Owns a context's job; waits for it before the decoder it uses goes away. The
+ // last member of AtracContext, so it is destroyed first.
+ struct AheadSlot {
++    AheadWorker &worker;
+     AheadJob job;
+     ~AheadSlot() {
+-        if (job.state.load(std::memory_order_acquire) == AheadJob::Queued) AheadWorker::instance().wait(job);
++        worker.wait(job);
+     }
+ };
+ 
+ struct AtracContext {
++    explicit AtracContext(AheadWorker &worker) : ahead{worker, {}} {}
++
+     // False for an id sceAtracGetAtracID has handed out with no data yet.
+     bool loaded{};
+     TrackInfo track;
+@@ -301,9 +315,20 @@ struct AtracContext {
+     AheadSlot ahead;
+ };
+ 
++struct AtracService {
++    AheadWorker worker;
++    std::array<std::unique_ptr<AtracContext>, kMaxAtracIds> contexts;
++
++    ~AtracService() { worker.shutdown(); }
++};
++
++AtracService &atrac_service() {
++    static AtracService service;
++    return service;
++}
++
+ std::array<std::unique_ptr<AtracContext>, kMaxAtracIds> &contexts() {
+-    static std::array<std::unique_ptr<AtracContext>, kMaxAtracIds> table;
+-    return table;
++    return atrac_service().contexts;
+ }
+ 
+ // An id with data set; an id with none behaves as unknown data.
+@@ -448,7 +473,7 @@ void settle_ahead(AtracContext &context) {
+     if (job.state.load(std::memory_order_acquire) == AheadJob::Queued) {
+         // The guest got here before the helper core finished: the only time decode-ahead costs the guest's core anything.
+         const std::uint64_t since = portablekit::phase::stamp();
+-        AheadWorker::instance().wait(job);
++        context.ahead.worker.wait(job);
+         portablekit::phase::ge_count(portablekit::phase::g_atrac_ahead.waits);
+         portablekit::phase::ge_count(portablekit::phase::g_atrac_ahead.wait_us,
+                                      static_cast<std::uint32_t>(portablekit::phase::stamp() - since));
+@@ -548,7 +573,7 @@ void decode_ahead(const psprecomp::GuestMemory &memory, AtracContext &context) {
+     job.decoder = &context.decoder;
+     job.frame = frame;
+     job.out.resize(static_cast<std::size_t>(frame_samples) * 2u);
+-    if (AheadWorker::instance().submit(job)) {
++    if (context.ahead.worker.submit(job)) {
+         context.next_frame = frame + 1;
+         ++atrac_stats().submitted;
+         portablekit::phase::ge_count(portablekit::phase::g_atrac_ahead.jobs);
+@@ -709,7 +734,7 @@ struct LoadResult {
+ // the buffer yet; otherwise all of it that ever will be.
+ LoadResult load_track(const psprecomp::GuestMemory &memory, std::optional<std::uint32_t> id, std::uint32_t buffer,
+                       std::uint32_t read_size, std::uint32_t buffer_size, bool streaming) {
+-    auto context = std::make_unique<AtracContext>();
++    auto context = std::make_unique<AtracContext>(atrac_service().worker);
+     if (read_size > buffer_size) return {atrac_error::kSizeTooSmall, "read size past the buffer"};
+     if (auto failed = parse_header(memory, buffer, read_size, context->track)) return {*failed, "bad header"};
+     const TrackInfo &track = context->track;
+@@ -763,7 +788,7 @@ void register_atrac_functions(HleRegistrar &hle) {
+             finish_traced(ctx, "sceAtracGetAtracID", atrac_error::kNoAtracId);
+             return;
+         }
+-        *slot = std::make_unique<AtracContext>();
++        *slot = std::make_unique<AtracContext>(atrac_service().worker);
+         (*slot)->codec_type = arg(ctx, 0);
+         finish_traced(ctx, "sceAtracGetAtracID", static_cast<std::uint32_t>(slot - table.begin()));
+     });
+diff --git a/host/hle/hle_io.cpp b/host/hle/hle_io.cpp
+index 3244267..8f0f5a6 100644
+--- a/host/hle/hle_io.cpp
++++ b/host/hle/hle_io.cpp
+@@ -85,6 +85,7 @@ struct OpenFile {
+     // are sectors for this one kind of handle and the conversion happens
+     // where the image is touched.
+     bool sector_units{};
++    std::unique_ptr<char[]> host_buf;
+     std::unique_ptr<std::fstream> host;
+     // What the game reads instead of the file's bytes, if anything
+     // (hle_extension::set_file_filter): size and position then count its
+@@ -303,7 +304,11 @@ std::int64_t open_file(const std::string &full_path, std::uint32_t flags) {
+             if ((flags & kOpenAppend) != 0u) mode |= std::ios::app;
+         }
+         file.kind = OpenFile::Kind::Host;
+-        file.host = std::make_unique<std::fstream>(path, mode);
++        constexpr std::size_t kHostBufBytes = 64u * 1024u;
++        file.host_buf = std::make_unique<char[]>(kHostBufBytes);
++        file.host = std::make_unique<std::fstream>();
++        file.host->rdbuf()->pubsetbuf(file.host_buf.get(), static_cast<std::streamsize>(kHostBufBytes));
++        file.host->open(path, mode);
+         if (!*file.host) return static_cast<std::int32_t>(io_error::kFileNotFound);
+         file.size = std::filesystem::exists(path, ec) ? std::filesystem::file_size(path, ec) : 0u;
+     } else {
+diff --git a/host/hle/hle_media.cpp b/host/hle/hle_media.cpp
+index c196a64..930d3b4 100644
+--- a/host/hle/hle_media.cpp
++++ b/host/hle/hle_media.cpp
+@@ -1562,7 +1562,7 @@ void register_display_ctrl(HleRegistrar &hle) {
+         // time after the one before, as with a frame limiter, and perf.frame_cap sets the period (60: the display's
+         // 16683 us, 30: twice that, off: no hold). The game measures elapsed time, so a longer period lowers the picture's
+         // rate and not the game's speed.
+-        const std::uint64_t limit_us = flip_limit_us();
++        const std::uint64_t limit_us = fast_loading::active() ? 0u : flip_limit_us();
+         static std::uint64_t last_flip_us = 0u;
+         static std::uint64_t last_limit_us = 0u;
+         if (limit_us != last_limit_us) {
+diff --git a/host/kernel/iso_read_cache.cpp b/host/kernel/iso_read_cache.cpp
+index fe5aa88..3c5dbfa 100644
+--- a/host/kernel/iso_read_cache.cpp
++++ b/host/kernel/iso_read_cache.cpp
+@@ -1,6 +1,7 @@
+ #include "iso_read_cache.hpp"
+ 
+ #include <algorithm>
++#include <array>
+ #include <chrono>
+ #include <cstring>
+ #include <thread>
+@@ -258,10 +259,16 @@ void IsoReadCache::note_stream(std::uint64_t offset, std::uint64_t length) {
+     }
+     match->next = end;
+     match->used = ++tick_;
+-    if (match->streak < 1u || config_.ahead_blocks == 0u) return;  // the first read may be a single seek; ahead=0 disables prefetch
+-    // A stream that keeps going (a movie's ring buffer, streamed music) is read further ahead the longer it runs: 4, 8, 16 blocks.
++    if (config_.ahead_blocks == 0u) return;  // ahead=0 disables prefetch
++    if (match->streak < 1u && length < 16384u) return;  // tiny single read may be a one-off seek
++    // On the first >= 16 KiB read, issue a 2-block speculative read-ahead immediately so streams
++    // don't stall waiting for a second read; subsequent sequential reads ramp up to ahead_blocks_max.
+     unsigned ahead = config_.ahead_blocks;
+-    if (config_.ahead_blocks_max > ahead) ahead = std::min<unsigned>(config_.ahead_blocks_max, ahead << std::min(match->streak / 4u, 4u));
++    if (match->streak < 1u) {
++        ahead = std::min<unsigned>(2u, config_.ahead_blocks);
++    } else if (config_.ahead_blocks_max > ahead) {
++        ahead = std::min<unsigned>(config_.ahead_blocks_max, ahead << std::min(match->streak / 4u, 4u));
++    }
+     const std::uint64_t first = (end + block - 1u) / block;
+     const std::uint64_t last = first + ahead - 1u;
+     if (last + 1u > match->ahead_to / block || match->ahead_to < end) {
+@@ -274,14 +281,24 @@ std::size_t IsoReadCache::read(std::uint64_t offset, std::span<std::uint8_t> out
+     if (offset >= size_bytes_ || output.empty()) return 0u;
+     const std::size_t count = static_cast<std::size_t>(std::min<std::uint64_t>(output.size(), size_bytes_ - offset));
+     std::size_t written = 0u;
++    const std::uint64_t block = config_.block_bytes;
+     if (count >= config_.bypass_bytes) {
+-        written = read_direct(offset, output.first(count));
+-        std::lock_guard<std::mutex> lock(mutex_);
+-        ++stats_.bypassed;
+-        stats_.bytes += written;
+-        return written;
++        const std::uint64_t first_block = offset / block;
++        const std::uint64_t last_block = (offset + count - 1u) / block;
++        bool any_present = false;
++        {
++            std::lock_guard<std::mutex> lock(mutex_);
++            const auto it = table_.lower_bound(first_block);
++            any_present = (it != table_.end() && it->first <= last_block);
++        }
++        if (!any_present) {
++            written = read_direct(offset, output.first(count));
++            std::lock_guard<std::mutex> lock(mutex_);
++            ++stats_.bypassed;
++            stats_.bytes += written;
++            return written;
++        }
+     }
+-    const std::uint64_t block = config_.block_bytes;
+     std::uint64_t position = offset;
+     const std::uint64_t end = offset + count;
+     while (position < end) {
+@@ -348,6 +365,7 @@ void IsoReadCache::drain() {
+ }
+ 
+ void IsoReadCache::worker_loop() {
++    std::vector<std::uint8_t> scratch;
+     std::unique_lock<std::mutex> lock(mutex_);
+     for (;;) {
+         while (!stop_ && queue_.empty()) {
+@@ -360,28 +378,104 @@ void IsoReadCache::worker_loop() {
+             }
+         }
+         if (stop_) return;
+-        const std::uint64_t index = queue_.front();
++        const std::uint64_t b0 = queue_.front();
+         queue_.pop_front();
+-        auto it = table_.find(index);
+-        if (it == table_.end() || it->second.state != State::Queued) {
++        auto it0 = table_.find(b0);
++        if (it0 == table_.end() || it0->second.state != State::Queued) {
+             signal_changed();
+             continue;
+         }
+-        it->second.state = State::Loading;
++        const std::size_t block_bytes = config_.block_bytes;
++        const std::size_t max_blocks = std::max<std::size_t>(
++            1u, std::min<std::size_t>(4u, (256u * 1024u) / std::max<std::size_t>(block_bytes, 1u)));
++        std::array<std::uint64_t, 4> batch{};
++        std::size_t batch_count = 0u;
++        batch[batch_count++] = b0;
++        it0->second.state = State::Loading;
+         ++busy_;
++        while (batch_count < max_blocks && !queue_.empty()) {
++            const std::uint64_t next_b = queue_.front();
++            if (next_b != batch[batch_count - 1u] + 1u) break;
++            auto itn = table_.find(next_b);
++            if (itn == table_.end() || itn->second.state != State::Queued) break;
++            if (next_b * block_bytes >= size_bytes_) break;
++            queue_.pop_front();
++            itn->second.state = State::Loading;
++            ++busy_;
++            batch[batch_count++] = next_b;
++        }
++        std::array<std::shared_ptr<Block>, 4> dst_blocks{};
++        for (std::size_t k = 0u; k < batch_count; ++k) {
++            if (!free_blocks_.empty()) {
++                dst_blocks[k] = std::move(free_blocks_.back());
++                free_blocks_.pop_back();
++            }
++        }
+         lock.unlock();
++
++        for (std::size_t k = 0u; k < batch_count; ++k) {
++            if (!dst_blocks[k]) dst_blocks[k] = std::make_shared<Block>();
++        }
++        const std::uint64_t start_offset = batch[0] * block_bytes;
++        const std::uint64_t last_end = std::min<std::uint64_t>((batch[batch_count - 1u] + 1u) * block_bytes, size_bytes_);
++        const std::size_t total_want = static_cast<std::size_t>(last_end - start_offset);
++        std::uint8_t *read_dst = nullptr;
++        if (batch_count == 1u) {
++            dst_blocks[0]->data.resize(total_want);
++            read_dst = dst_blocks[0]->data.data();
++        } else {
++            scratch.resize(total_want);
++            read_dst = scratch.data();
++        }
++
+         bool failed = false;
+-        std::shared_ptr<const Block> block = load_block(index, failed);
+-        lock.lock();
+-        --busy_;
+-        it = table_.find(index);
+-        if (it != table_.end()) {
+-            if (failed) {
+-                table_.erase(it);  // a reader will try again itself and report the error if it persists
+-                ++stats_.errors;
++        BlockSource::Result result{};
++        {
++            std::lock_guard<std::mutex> source_lock(source_mutex_);
++            result = source_->read(start_offset, read_dst, total_want);
++            if (result.error) {
++                const bool reopened = source_->reopen();
++                {
++                    std::lock_guard<std::mutex> stats_lock(mutex_);
++                    ++stats_.reopens;
++                }
++                if (reopened) result = source_->read(start_offset, read_dst, total_want);
++                if (!reopened || result.error) failed = true;
++            }
++        }
++
++        if (!failed) {
++            if (batch_count == 1u) {
++                dst_blocks[0]->data.resize(result.count);
+             } else {
+-                publish_locked(index, it->second, block);
+-                ++stats_.prefetched;
++                std::size_t src_off = 0u;
++                for (std::size_t k = 0u; k < batch_count; ++k) {
++                    const std::uint64_t b_start = batch[k] * block_bytes;
++                    const std::size_t b_want = static_cast<std::size_t>(
++                        std::min<std::uint64_t>(block_bytes, size_bytes_ - b_start));
++                    const std::size_t b_have = (src_off < result.count) ? std::min(b_want, result.count - src_off) : 0u;
++                    dst_blocks[k]->data.resize(b_have);
++                    if (b_have > 0u) std::memcpy(dst_blocks[k]->data.data(), scratch.data() + src_off, b_have);
++                    src_off += b_want;
++                }
++            }
++        }
++
++        lock.lock();
++        busy_ -= static_cast<unsigned>(batch_count);
++        if (failed) {
++            for (std::size_t k = 0u; k < batch_count; ++k) {
++                const auto it = table_.find(batch[k]);
++                if (it != table_.end()) table_.erase(it);  // a reader will try again itself and report the error if it persists
++            }
++            ++stats_.errors;
++        } else {
++            for (std::size_t k = 0u; k < batch_count; ++k) {
++                const auto it = table_.find(batch[k]);
++                if (it != table_.end()) {
++                    publish_locked(batch[k], it->second, dst_blocks[k]);
++                    ++stats_.prefetched;
++                }
+             }
+         }
+         signal_changed();
+diff --git a/host/kernel/iso_read_cache.hpp b/host/kernel/iso_read_cache.hpp
+index 2e11e6a..a654260 100644
+--- a/host/kernel/iso_read_cache.hpp
++++ b/host/kernel/iso_read_cache.hpp
+@@ -64,7 +64,7 @@ public:
+         unsigned ahead_blocks = 4u;                  // how far a sequential reader is read ahead of
+         unsigned ahead_blocks_max = 16u;             // a long sequential stream (4+, 8+, 12+ reads in a row) doubles it up to this
+         unsigned hint_blocks_max = 32u;              // the most one read-ahead hint of the game queues
+-        std::size_t bypass_bytes = 1024u * 1024u;    // a read this large goes straight to the source
++        std::size_t bypass_bytes = 4u * 1024u * 1024u; // a read this large goes straight to the source
+         bool worker = true;                          // false: no thread and no read-ahead
+     };
+ 
+diff --git a/host/kernel/kernel.cpp b/host/kernel/kernel.cpp
+index 11a7e64..e4e6c91 100644
+--- a/host/kernel/kernel.cpp
++++ b/host/kernel/kernel.cpp
+@@ -149,6 +149,7 @@ void Kernel::install(Runtime &runtime, std::uint32_t gp, std::uint32_t image_end
+         if (platform.monotonic_us == nullptr || platform.wait_event == nullptr)
+             throw psprecomp::Error("the realtime clock needs a platform clock (set_kernel_platform)");
+         realtime_base_us_ = platform.monotonic_us();
++        fast_load_offset_us_ = 0u;
+         now_us_ = 0u;
+         next_vblank_us_ = kVBlankPeriodUs;
+         std::cout << "Clock: realtime (host monotonic clock, 59.94 Hz vblank)\n";
+@@ -745,7 +746,7 @@ void Kernel::wait_host(AllegrexContext &ctx, std::optional<std::uint64_t> timeou
+ 
+ void Kernel::refresh_realtime() const noexcept {
+     if (pause_depth_ != 0) return;  // emulated time stands still while the guest is paused
+-    const std::uint64_t reading = kernel_platform().monotonic_us() - realtime_base_us_;
++    const std::uint64_t reading = (kernel_platform().monotonic_us() - realtime_base_us_) + fast_load_offset_us_;
+     if (reading > now_us_) now_us_ = reading;
+ }
+ 
+@@ -753,7 +754,7 @@ void Kernel::enter_pause() noexcept {
+     if (pause_depth_++ != 0) return;
+     // Take the last reading before the clock is frozen.
+     if (clock_mode_ == ClockMode::Realtime && kernel_platform().monotonic_us != nullptr) {
+-        const std::uint64_t reading = kernel_platform().monotonic_us() - realtime_base_us_;
++        const std::uint64_t reading = (kernel_platform().monotonic_us() - realtime_base_us_) + fast_load_offset_us_;
+         if (reading > now_us_) now_us_ = reading;
+     }
+     paused_.store(true, std::memory_order_release);
+@@ -763,8 +764,16 @@ void Kernel::enter_pause() noexcept {
+ void Kernel::leave_pause() noexcept {
+     if (pause_depth_ == 0 || --pause_depth_ != 0) return;
+     // The clock carries on from where it stopped: nothing is made up and nothing is skipped.
+-    if (clock_mode_ == ClockMode::Realtime && kernel_platform().monotonic_us != nullptr)
+-        realtime_base_us_ = kernel_platform().monotonic_us() - now_us_;
++    if (clock_mode_ == ClockMode::Realtime && kernel_platform().monotonic_us != nullptr) {
++        const std::uint64_t mono = kernel_platform().monotonic_us();
++        if (mono >= now_us_) {
++            realtime_base_us_ = mono - now_us_;
++            fast_load_offset_us_ = 0u;
++        } else {
++            realtime_base_us_ = 0u;
++            fast_load_offset_us_ = now_us_ - mono;
++        }
++    }
+     pacing_started_ = false;
+     busy_thread_ = 0;
+     busy_since_ = portablekit::fast_clock::now();
+@@ -802,20 +811,36 @@ void Kernel::sleep_until_event(std::uint64_t target_us) {
+     const bench::Scope idle(bench::Idle);
+     using Clock = portablekit::fast_clock;
+     const Clock::time_point start = Clock::now();
+-    if (idle_hook_) idle_hook_(start + std::chrono::microseconds(wait_us));
++    const bool fast = fast_loading::active();
++    if (idle_hook_ && !fast) idle_hook_(start + std::chrono::microseconds(wait_us));
+     refresh_realtime();
+     if (target_us > now_us_) {
+         const phase::Scope timer(phase::Idle);
+-        // With idle_spin_us the sleep stops short of the target and the rest is a poll of the clock (ended early by a signal), so the
+-        // wake-up is not a host scheduler latency late. Too short a wait is slept as before.
+         const std::uint64_t remaining = target_us - now_us_;
+-        const bool spin = idle_spin_us_ != 0u && remaining > idle_spin_us_ + 200u;
+-        kernel_wait_event(spin ? remaining - idle_spin_us_ : remaining);
+-        if (spin) {
+-            refresh_realtime();
+-            const std::uint64_t spin_from = now_us_;
+-            while (now_us_ < target_us && !kernel_event_pending()) refresh_realtime();
+-            if (now_us_ > spin_from) idle_stats_.spun_us += now_us_ - spin_from;
++        if (fast) {
++            const std::uint64_t scaled =
++                static_cast<std::uint64_t>(static_cast<double>(remaining) / fast_loading::kMaxSpeed);
++            const std::uint64_t wait_slice = (scaled < 100u) ? 0u : std::min<std::uint64_t>(scaled, 500u);
++            const std::uint64_t wall_before = kernel_platform().monotonic_us();
++            if (wait_slice > 0u) {
++                kernel_wait_event(wait_slice);
++            }
++            const std::uint64_t wall_after = kernel_platform().monotonic_us();
++            const std::uint64_t actual_us = wall_after >= wall_before ? (wall_after - wall_before) : 0u;
++            if (!kernel_event_pending() && actual_us < remaining) {
++                fast_load_offset_us_ += (remaining - actual_us);
++            }
++        } else {
++            // With idle_spin_us the sleep stops short of the target and the rest is a poll of the clock (ended early by a signal), so the
++            // wake-up is not a host scheduler latency late. Too short a wait is slept as before.
++            const bool spin = idle_spin_us_ != 0u && remaining > idle_spin_us_ + 200u;
++            kernel_wait_event(spin ? remaining - idle_spin_us_ : remaining);
++            if (spin) {
++                refresh_realtime();
++                const std::uint64_t spin_from = now_us_;
++                while (now_us_ < target_us && !kernel_event_pending()) refresh_realtime();
++                if (now_us_ > spin_from) idle_stats_.spun_us += now_us_ - spin_from;
++            }
+         }
+     }
+     perf::add_pacing_time(Clock::now() - start);
+diff --git a/host/kernel/kernel.hpp b/host/kernel/kernel.hpp
+index 7c95abb..cc3a63a 100644
+--- a/host/kernel/kernel.hpp
++++ b/host/kernel/kernel.hpp
+@@ -419,8 +419,16 @@ public:
+     void resync_real_time() noexcept {
+         pacing_started_ = false;
+         // The realtime clock forgets the time the pause took.
+-        if (clock_mode_ == ClockMode::Realtime && kernel_platform().monotonic_us != nullptr)
+-            realtime_base_us_ = kernel_platform().monotonic_us() - now_us_;
++        if (clock_mode_ == ClockMode::Realtime && kernel_platform().monotonic_us != nullptr) {
++            const std::uint64_t mono = kernel_platform().monotonic_us();
++            if (mono >= now_us_) {
++                realtime_base_us_ = mono - now_us_;
++                fast_load_offset_us_ = 0u;
++            } else {
++                realtime_base_us_ = 0u;
++                fast_load_offset_us_ = now_us_ - mono;
++            }
++        }
+     }
+     // Pause ---------------------------------------------------------------
+     // Suspends the guest for a host-side modal state, such as the port's settings overlay. While it
+@@ -478,7 +486,8 @@ public:
+         // The realtime clock is the host's own: the default platform's steady_clock.
+         if (clock_mode_ == ClockMode::Realtime)
+             return std::chrono::steady_clock::time_point{} +
+-                   std::chrono::microseconds(static_cast<std::int64_t>(realtime_base_us_ + virtual_us));
++                   std::chrono::microseconds(static_cast<std::int64_t>(realtime_base_us_ + virtual_us) -
++                                             static_cast<std::int64_t>(fast_load_offset_us_));
+         if (!pacing_started_ || pacing_fast_) return std::nullopt;
+         return pacing_real_base_ + std::chrono::microseconds(static_cast<std::int64_t>(virtual_us) -
+                                                              static_cast<std::int64_t>(pacing_virtual_base_));
+@@ -755,6 +764,7 @@ private:
+     mutable std::uint64_t now_us_{};
+     ClockMode clock_mode_{ClockMode::Virtual};
+     std::uint64_t realtime_base_us_{};   // the platform clock's reading at time zero
++    std::uint64_t fast_load_offset_us_{0u}; // monotonic fast-loading time advance in ClockMode::Realtime
+     std::uint64_t last_present_real_us_{};
+     std::uint64_t waits_begun_{};  // waits begun, so a busy thread can tell it has not waited
+     std::uint64_t charged_instructions_{};
+diff --git a/host/movie/avc_decoder.cpp b/host/movie/avc_decoder.cpp
+index 976a426..c7ae6ef 100644
+--- a/host/movie/avc_decoder.cpp
++++ b/host/movie/avc_decoder.cpp
+@@ -303,11 +303,11 @@ struct AvcDecoder::Impl {
+     bool collect(Picture &picture, std::uint64_t max_wait_us = 0) {
+         timed_out = false;
+         if (!in_flight) return false;
+-        const auto wait_start = std::chrono::steady_clock::now();
++        const auto wait_start = portablekit::fast_clock::now();
+         while (state.load(std::memory_order_acquire) != Done) {
+             platform.event_wait(done, 2'000u);
+             if (max_wait_us != 0 && state.load(std::memory_order_acquire) != Done &&
+-                static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - wait_start).count()) >=
++                static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(portablekit::fast_clock::now() - wait_start).count()) >=
+                     max_wait_us) {
+                 timed_out = true;
+                 if (!stall_reported) {
+diff --git a/host/overlay/overlay_menu.cpp b/host/overlay/overlay_menu.cpp
+index 48c27d2..0603baf 100644
+--- a/host/overlay/overlay_menu.cpp
++++ b/host/overlay/overlay_menu.cpp
+@@ -96,10 +96,17 @@ bool Menu::update(std::uint32_t held) {
+ 
+ void Menu::act(std::uint32_t pressed) {
+     const std::vector<port::Key> list = keys();
+-    std::size_t &row = row_[static_cast<std::size_t>(page_)];
++    const std::size_t p = static_cast<std::size_t>(page_);
++    std::size_t &row = row_[p];
+     if (list.empty()) return;
+     if ((pressed & button::kUp) != 0u) row = (row + list.size() - 1u) % list.size();
+     if ((pressed & button::kDown) != 0u) row = (row + 1u) % list.size();
++    if (row >= list.size()) row = list.size() - 1u;
++    std::size_t &scroll = scroll_[p];
++    const std::size_t max_scroll = list.size() > kVisibleRows ? list.size() - kVisibleRows : 0u;
++    if (scroll > max_scroll) scroll = max_scroll;
++    if (row < scroll) scroll = row;
++    else if (row >= scroll + kVisibleRows) scroll = row - kVisibleRows + 1u;
+     if ((pressed & (button::kL | button::kR)) != 0u) {
+         const std::size_t next = (static_cast<std::size_t>(page_) + ((pressed & button::kR) != 0u ? 1u : port::kPageCount - 1u)) %
+                                  port::kPageCount;
+@@ -180,11 +187,19 @@ void Menu::draw(Canvas &canvas) const {
+     const std::vector<port::Key> list = keys();
+     const int row_height = 40 * unit / 3;
+     const int rows_y = head_y + kGlyphHeight * small + 10 * unit / 3;
+-    const std::size_t selected = std::min(row_[static_cast<std::size_t>(page_)], list.empty() ? 0u : list.size() - 1u);
+-    for (std::size_t i = 0; i < list.size(); ++i) {
++    const std::size_t page_idx = static_cast<std::size_t>(page_);
++    const std::size_t selected = list.empty() ? 0u : std::min(row_[page_idx], list.size() - 1u);
++    const std::size_t max_scroll = list.size() > kVisibleRows ? list.size() - kVisibleRows : 0u;
++    std::size_t scroll = std::min(scroll_[page_idx], max_scroll);
++    if (!list.empty()) {
++        if (selected < scroll) scroll = selected;
++        else if (selected >= scroll + kVisibleRows) scroll = selected - kVisibleRows + 1u;
++    }
++    const std::size_t end_row = std::min(list.size(), scroll + kVisibleRows);
++    for (std::size_t i = scroll; i < end_row; ++i) {
+         const port::Key key = list[i];
+         const port::KeyInfo &info = port::info(key);
+-        const int y = rows_y + static_cast<int>(i) * row_height;
++        const int y = rows_y + static_cast<int>(i - scroll) * row_height;
+         const bool is_selected = i == selected;
+         const bool usable = settings_.available(key);
+         if (is_selected) canvas.fill(left - 12 * unit / 3, y - 2 * unit / 3, width - 2 * left + 24 * unit / 3, row_height - 2 * unit / 3, kRowSelected);
+@@ -239,6 +254,13 @@ void Menu::draw(Canvas &canvas) const {
+     canvas.text(left, desc_y, big, description_color, description);
+     const int legend_y = height - margin - kGlyphHeight * small - 10 * unit / 3;
+     canvas.text(left, legend_y, small, kDim, "UP/DOWN select   LEFT/RIGHT change   L/R page   CIRCLE close");
++    const bool can_up = scroll > 0u;
++    const bool can_down = end_row < list.size();
++    if (can_up || can_down) {
++        const char *hint = (can_up && can_down) ? "MORE ^/v" : (can_up ? "MORE ^" : "MORE v");
++        const int right_edge = width - margin - 28 * unit / 3;
++        canvas.text(right_edge - overlay::text_width(hint, small), legend_y, small, kChanged, hint);
++    }
+ }
+ 
+ void Menu::draw_counter(Canvas &canvas, const FrameInfo &info) {
+diff --git a/host/overlay/overlay_menu.hpp b/host/overlay/overlay_menu.hpp
+index 140a106..f9af1c2 100644
+--- a/host/overlay/overlay_menu.hpp
++++ b/host/overlay/overlay_menu.hpp
+@@ -96,9 +96,13 @@ public:
+     // The frame counter, top left.
+     static void draw_counter(Canvas &canvas, const FrameInfo &info);
+ 
++    // Maximum rows shown at once before scrolling.
++    static constexpr std::size_t kVisibleRows = 8u;
++
+     // For tests: where the selection is.
+     [[nodiscard]] port::Page page() const noexcept { return page_; }
+     [[nodiscard]] std::size_t row() const noexcept { return row_[static_cast<std::size_t>(page_)]; }
++    [[nodiscard]] std::size_t scroll() const noexcept { return scroll_[static_cast<std::size_t>(page_)]; }
+ 
+ private:
+     void act(std::uint32_t pressed);
+@@ -114,6 +118,7 @@ private:
+     mutable std::mutex lock_;      // page_, row_ and the settings' values as draw() reads them
+     port::Page page_{port::Page::Graphics};
+     std::size_t row_[port::kPageCount]{};
++    std::size_t scroll_[port::kPageCount]{};
+     std::uint32_t previous_{};     // buttons held at the last update()
+     std::uint32_t swallow_{};      // buttons held at close, hidden from the game until released
+     std::uint64_t chord_since_us_{};
+diff --git a/host/perf/fast_wait.hpp b/host/perf/fast_wait.hpp
+index e2926ad..9a184ed 100644
+--- a/host/perf/fast_wait.hpp
++++ b/host/perf/fast_wait.hpp
+@@ -12,8 +12,8 @@
+ // what every hot wait uses (app_platform_hooks.cpp).
+ // Switches (compile-time):
+ //   PORTABLEKIT_FAST_WAITS            1 on __vita__ (default), 0 elsewhere. 0 on the Vita: the std calls as before.
+-//   PORTABLEKIT_FAST_WAITS_FRAME_CAP  1 elsewhere; 0 on the Vita (default): perf.frame_cap's hold in the GL post stage stays what it is
+-//                                     there today, a no-op (see fast_sleep_until). 1 on the Vita makes it really sleep to the cap.
++//   PORTABLEKIT_FAST_WAITS_FRAME_CAP  1 everywhere (default): perf.frame_cap's hold in the GL post stage sleeps to the cap
++//                                     using fast_clock + sceKernelDelayThread on the Vita; 0 keeps it a no-op.
+ #include <chrono>
+ #include <cstdint>
+ #include <thread>
+@@ -30,7 +30,7 @@
+ 
+ #ifndef PORTABLEKIT_FAST_WAITS_FRAME_CAP
+ #if defined(__vita__)
+-#define PORTABLEKIT_FAST_WAITS_FRAME_CAP 0
++#define PORTABLEKIT_FAST_WAITS_FRAME_CAP 1
+ #else
+ #define PORTABLEKIT_FAST_WAITS_FRAME_CAP 1
+ #endif
+diff --git a/host/perf/frame_stats.cpp b/host/perf/frame_stats.cpp
+index d78d74d..39f668f 100644
+--- a/host/perf/frame_stats.cpp
++++ b/host/perf/frame_stats.cpp
+@@ -142,10 +142,8 @@ struct State {
+     std::size_t cursor{};
+ };
+ 
+-State &state() {
+-    static State value;
+-    return value;
+-}
++State g_state;
++inline State &state() noexcept { return g_state; }
+ 
+ void print(const Summary &s) {
+     char line[768];
+@@ -306,10 +304,8 @@ struct RenderSplit {
+     Clock::time_point calibration_start{};
+ };
+ 
+-RenderSplit &render_split() {
+-    static RenderSplit value;
+-    return value;
+-}
++RenderSplit g_render_split;
++inline RenderSplit &render_split() noexcept { return g_render_split; }
+ 
+ // Prints the second's split per game frame; `frames` flips in it.
+ void report_split(double frames) {
+diff --git a/host/settings/port_settings.cpp b/host/settings/port_settings.cpp
+index 20b24cb..e6bb0ce 100644
+--- a/host/settings/port_settings.cpp
++++ b/host/settings/port_settings.cpp
+@@ -42,10 +42,10 @@ const KeyInfo kTable[kKeyCount] = {
+      0x18,
+ #endif
+      false},
+-    // Sharpen: 0 is off, 1..10 the strength (default 4). One extra read pattern (five taps) in the pass that already puts the picture on
+-    // the screen, so no extra pass; the estimate is a fraction of a millisecond at 960x544 (docs/GFX-QUALITY.md, not measured on a console).
++    // Sharpen: 0 is off (default), 1..10 the strength. One extra read pattern (five taps) in the pass that already puts the picture on
++    // the screen, so no extra pass; off by default to avoid unmeasured 5-tap cost on every 1:1 frame.
+     {Key::GfxSharpen, "gfx.sharpen", Page::Graphics, "Sharpen",
+-     "Crisper 3D picture, 0 off. Costs little GPU.", 11, 4,
++     "Crisper 3D picture, 0 off. Costs little GPU.", 11, 0,
+      {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10"}, {"Off", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10"},
+      {N, L, L, L, L, L, L, L, L, L, L}, 0, false},
+     {Key::GfxPixelLighting, "gfx.pixel_lighting", Page::Graphics, "Pixel lighting",
+@@ -55,10 +55,10 @@ const KeyInfo kTable[kKeyCount] = {
+      "Resolution of the glow and blur passes.", 2, 0,
+      {"1", "2"}, {"Normal", "Double"}, {N, M}, 0, false},
+     {Key::GfxMovieFilter, "gfx.movie_filter", Page::Graphics, "Movie scaling",
+-     "How 480x272 movies are enlarged to the screen.", 3, 0,
++     "How 480x272 movies are enlarged to the screen.", 3, 1,
+      {"edge", "sharp", "bilinear"}, {"Edge-adaptive", "Sharp", "Bilinear"}, {L, L, N}, 0, false},
+     {Key::GfxImageFilter, "gfx.image_filter", Page::Graphics, "Image scaling",
+-     "Edge-adaptive scaling of large 2D pictures.", 2, 0,
++     "Edge-adaptive scaling of large 2D pictures.", 2, 1,
+      {"edge", "smooth"}, {"Edge-adaptive", "Smooth"}, {L, N}, 0, false},
+     {Key::GfxHdMovies, "gfx.hd_movies", Page::Graphics, "HD movies",
+      "EXPERIMENTAL: 960x544 replacement movies.", 2, 0,
+diff --git a/include/psprecomp/arm_aot.hpp b/include/psprecomp/arm_aot.hpp
+index 3a9340d..05f8bc5 100644
+--- a/include/psprecomp/arm_aot.hpp
++++ b/include/psprecomp/arm_aot.hpp
+@@ -32,8 +32,17 @@ struct AotCompileOptions {
+     std::unordered_map<std::uint32_t, std::string> hook_overrides;
+     // Enable automatic PSP SDK libc/libgcc signature detection (default true).
+     bool enable_auto_hooks{true};
++    // Enable automatic inflate hook detection even when enable_auto_hooks is false.
++    bool auto_inflate_hooks{false};
+     // Optional PGO heat profile (hot functions packed contiguously at front of RX buffer).
+     std::vector<AotProfileEntry> profile;
++    // Optional path to a PGO heat profile file. When non-empty and `profile` is empty,
++    // compile_or_load() hashes the raw file bytes for cache validation and only parses
++    // load_aot_profile(profile_path) on a cache miss.
++    std::string profile_path;
++    // 4-byte guest addresses (e.g. runtime-patched vtable slots) excluded from .rodata
++    // constant folding and mixed into the cache validation hash.
++    std::vector<std::uint32_t> mutable_rodata_addrs;
+     // Enable hot-leaf inlining of small pure leaf callees (<= 16 MIPS insns).
+     bool enable_leaf_inlining{true};
+     // Enable direct 128-bit NEON VFPU lowering (default true).
+@@ -139,4 +148,22 @@ extern void (*g_vfpu_fallback_observer)(std::uint32_t guest_pc, std::uint32_t wo
+ // Loads an optional simple text/binary PGO heat profile (`<hex_pc> <heat>` lines).
+ std::vector<AotProfileEntry> load_aot_profile(const std::string &path);
+ 
++namespace detail {
++[[nodiscard]] AotProgramInfo analyze_for_aot_with_extra(
++    const Elf32Image &elf, const GuestMemory &memory, std::uint32_t load_base,
++    const AotAnalysisOptions &options, bool auto_inflate_hooks,
++    const std::vector<std::uint32_t> &extra_mutable_rodata_addrs,
++    std::vector<std::uint32_t> &out_mutable_rodata_addrs);
++
++[[nodiscard]] bool is_rodata_mutable(const AotProgramInfo &info,
++                                     const std::vector<std::uint32_t> &mutable_rodata_addrs,
++                                     std::uint32_t addr,
++                                     std::size_t access_bytes = 1u) noexcept;
++
++[[nodiscard]] bool load_cache_into_exec_buffer_in_place(AotDiskCache &cache,
++                                                        ExecCodeBuffer &exec_buf,
++                                                        const AotRelocBindings &bindings,
++                                                        std::string *err = nullptr);
++} // namespace detail
++
+ } // namespace psprecomp::arm_aot
+diff --git a/src/arm_aot.cpp b/src/arm_aot.cpp
+index a0b0e75..ca95fbb 100644
+--- a/src/arm_aot.cpp
++++ b/src/arm_aot.cpp
+@@ -24,6 +24,10 @@
+ #include <utility>
+ #include <vector>
+ 
++#if defined(__vita__)
++#include <psp2/io/fcntl.h>
++#endif
++
+ namespace psprecomp::arm_aot {
+ 
+ void (*g_vfpu_fallback_observer)(std::uint32_t, std::uint32_t, bool) = nullptr;
+@@ -97,6 +101,45 @@ template <typename T>
+     return sv.empty() ? hash : fnv1a_bytes(hash, sv.data(), sv.size());
+ }
+ 
++[[nodiscard]] std::uint64_t hash_file_bytes(std::uint64_t hash, const std::string &path) noexcept {
++    constexpr std::size_t kChunkBytes = 64u * 1024u;
++    std::array<std::uint8_t, kChunkBytes> buf{};
++    std::uint64_t total_bytes = 0u;
++#if defined(__vita__)
++    const SceUID fd = sceIoOpen(path.c_str(), SCE_O_RDONLY, 0);
++    if (fd < 0) {
++        const std::uint8_t present = 0u;
++        return fnv1a_val(hash, present);
++    }
++    const std::uint8_t present = 1u;
++    hash = fnv1a_val(hash, present);
++    for (;;) {
++        const int got = sceIoRead(fd, buf.data(), static_cast<SceSize>(buf.size()));
++        if (got <= 0) break;
++        const std::size_t n = static_cast<std::size_t>(got);
++        hash = fnv1a_bytes(hash, buf.data(), n);
++        total_bytes += static_cast<std::uint64_t>(n);
++    }
++    sceIoClose(fd);
++#else
++    std::FILE *fp = std::fopen(path.c_str(), "rb");
++    if (!fp) {
++        const std::uint8_t present = 0u;
++        return fnv1a_val(hash, present);
++    }
++    const std::uint8_t present = 1u;
++    hash = fnv1a_val(hash, present);
++    for (;;) {
++        const std::size_t got = std::fread(buf.data(), 1u, buf.size(), fp);
++        if (got == 0u) break;
++        hash = fnv1a_bytes(hash, buf.data(), got);
++        total_bytes += static_cast<std::uint64_t>(got);
++    }
++    std::fclose(fp);
++#endif
++    return fnv1a_val(hash, total_bytes);
++}
++
+ [[nodiscard]] std::uint64_t compute_compiler_flags_hash(std::uint32_t load_base,
+                                                         const AotCompileOptions &opts) {
+     std::uint64_t h = 14695981039346656037ull;
+@@ -108,7 +151,8 @@ template <typename T>
+         (opts.enable_leaf_inlining ? 2u : 0u) |
+         (opts.enable_neon_vfpu ? 4u : 0u) |
+         (opts.enable_rodata_folding ? 8u : 0u) |
+-        (opts.analysis.enable_auto_hooks ? 16u : 0u));
++        (opts.analysis.enable_auto_hooks ? 16u : 0u) |
++        (opts.auto_inflate_hooks ? 32u : 0u));
+     h = fnv1a_val(h, flags);
+     if (vfpu_qcache_enabled()) h = fnv1a_val(h, static_cast<std::uint32_t>(0x56514331u));   // "VQC1": VFPU Q forwarding cache changes the image
+     if (hl_mask() != 0u) h = fnv1a_val(h, static_cast<std::uint32_t>(0x484C0000u | hl_mask()));   // "HL": hot-loop round items change the image
+@@ -155,6 +199,26 @@ template <typename T>
+             h = fnv1a_val(h, entry.guest_pc);
+             h = fnv1a_val(h, entry.heat);
+         }
++        const std::uint8_t has_profile_path = (opts.profile.empty() && !opts.profile_path.empty()) ? 1u : 0u;
++        h = fnv1a_val(h, has_profile_path);
++        if (has_profile_path != 0u) {
++            h = hash_file_bytes(h, opts.profile_path);
++        }
++    }
++
++    {
++        std::vector<std::uint32_t> mut_addrs;
++        mut_addrs.reserve(opts.mutable_rodata_addrs.size());
++        for (const std::uint32_t addr : opts.mutable_rodata_addrs) {
++            mut_addrs.push_back(GuestMemory::canonical(addr));
++        }
++        std::sort(mut_addrs.begin(), mut_addrs.end());
++        mut_addrs.erase(std::unique(mut_addrs.begin(), mut_addrs.end()), mut_addrs.end());
++        const std::uint64_t count = static_cast<std::uint64_t>(mut_addrs.size());
++        h = fnv1a_val(h, count);
++        for (const std::uint32_t addr : mut_addrs) {
++            h = fnv1a_val(h, addr);
++        }
+     }
+ 
+     {
+@@ -1623,6 +1687,7 @@ struct FuncSummary {
+ 
+ struct CompileContext {
+     const AotProgramInfo &info;
++    const std::vector<std::uint32_t> &mutable_rodata_addrs;
+     const GuestMemory &memory;
+     const AotCompileOptions &opts;
+     ArmEmitter &e;
+@@ -3526,7 +3591,8 @@ private:
+                                                                           : 1u;
+             if (ctx_.opts.enable_rodata_folding && cache_.is_const(rs)) {
+                 const std::uint32_t addr = cache_.const_val(rs) + static_cast<std::uint32_t>(soff);
+-                if (is_rodata(ctx_.info, addr) && ctx_.memory.contains(addr, access_bytes)) {
++                if (detail::is_rodata_mutable(ctx_.info, ctx_.mutable_rodata_addrs, addr, access_bytes) &&
++                    ctx_.memory.contains(addr, access_bytes)) {
+                     if (d.kind == OpcodeKind::Lw) {
+                         cache_.set_const(rt, ctx_.memory.load32(addr));
+                         return;
+@@ -5209,7 +5275,7 @@ bool AotProgram::compile_or_load(const Elf32Image &elf, const GuestMemory &memor
+             bindings.helper_fns = helper_addrs.data();
+             bindings.helper_fn_count = helper_addrs.size();
+ 
+-            if (!cached.load_into_exec_buffer(exec_buf_, bindings, err_out)) {
++            if (!detail::load_cache_into_exec_buffer_in_place(cached, exec_buf_, bindings, err_out)) {
+                 reset();
+                 return false;
+             }
+@@ -5239,14 +5305,22 @@ bool AotProgram::compile_or_load(const Elf32Image &elf, const GuestMemory &memor
+     for (const auto &[pc, name] : opts.hook_overrides) {
+         analysis_opts.hook_overrides[pc] = name;
+     }
+-    AotProgramInfo info = analyze_for_aot_with_options(elf, memory, load_base, analysis_opts);
++    std::vector<std::uint32_t> mutable_rodata_addrs;
++    AotProgramInfo info = detail::analyze_for_aot_with_extra(
++        elf, memory, load_base, analysis_opts, opts.auto_inflate_hooks,
++        opts.mutable_rodata_addrs, mutable_rodata_addrs);
+     const auto t_analyze_end = Clock::now();
+ 
+     // 3. Apply PGO profile heat weights and pack hot functions at front of RX buffer
+-    if (!opts.profile.empty()) {
++    std::vector<AotProfileEntry> loaded_profile;
++    const std::vector<AotProfileEntry> &active_profile =
++        (!opts.profile.empty() || opts.profile_path.empty())
++            ? opts.profile
++            : (loaded_profile = load_aot_profile(opts.profile_path));
++    if (!active_profile.empty()) {
+         std::unordered_map<std::uint32_t, std::uint32_t> heat_map;
+-        heat_map.reserve(opts.profile.size());
+-        for (const auto &entry : opts.profile) {
++        heat_map.reserve(active_profile.size());
++        for (const auto &entry : active_profile) {
+             auto &h = heat_map[entry.guest_pc];
+             h = std::max(h, entry.heat);
+         }
+@@ -5280,7 +5354,7 @@ bool AotProgram::compile_or_load(const Elf32Image &elf, const GuestMemory &memor
+     const std::uint32_t tbl_base = min_pc & ~3u;
+     const std::uint32_t tbl_count = info.functions.empty() ? 0u : (((max_pc - tbl_base) >> 2u) + 1u);
+ 
+-    CompileContext ctx{info, memory, opts, emitter, relocs, bridge_label, indirect_slow_label,
++    CompileContext ctx{info, mutable_rodata_addrs, memory, opts, emitter, relocs, bridge_label, indirect_slow_label,
+                        tbl_base, tbl_count, {}, {}, {}, {}, {}, {}, stats_};
+ 
+     std::unordered_set<std::uint32_t> hooked_pcs;
+diff --git a/src/arm_aot_analysis.cpp b/src/arm_aot_analysis.cpp
+index 9f905f7..a54f861 100644
+--- a/src/arm_aot_analysis.cpp
++++ b/src/arm_aot_analysis.cpp
+@@ -1,5 +1,6 @@
+ #include "psprecomp/arm_aot_analysis.hpp"
+ 
++#include "psprecomp/arm_aot.hpp"
+ #include "psprecomp/common.hpp"
+ #include "psprecomp/decoder.hpp"
+ #include "psprecomp/extra_instructions.hpp"
+@@ -975,7 +976,9 @@ void collect_seeds(const Elf32Image &elf,
+                 // Aligned entry right after `jr $ra; <delay>` (+ nop padding)
+                 for (const auto &r : exec.ranges()) {
+                     if (val >= r.start && val < r.end) {
+-                        if (is_after_return_entry(exec, r, val)) {
++                        // In a non-PRX ET_EXEC (no relocations), every aligned pointer into code is a weak seed,
++                        // not only one that follows a return, so leaf callbacks/vtable targets are recovered.
++                        if (is_after_return_entry(exec, r, val) || !is_prx) {
+                             seeds.add_seed(exec, import_stubs, val, kSeedWeakPtr);
+                             seeds.ptr_refs.emplace_back(val, start + off);
+                         }
+@@ -1013,6 +1016,7 @@ struct JumpTableFinder {
+     const AotProgramInfo &info;
+     const SeedTables &seeds;
+     bool is_prx{false};
++    const std::vector<std::uint32_t> &mutable_rodata;
+ 
+     [[nodiscard]] std::optional<std::pair<std::uint32_t, FastInsn>>
+     find_def(std::uint32_t from_pc, std::uint32_t gpr, int limit = 20) const noexcept {
+@@ -1241,7 +1245,7 @@ struct JumpTableFinder {
+             }
+         } else {
+             // Unbounded fallback: only accept when table lives in rodata or has R_MIPS_32 markers
+-            const bool in_rodata = is_rodata(info, *table_addr);
++            const bool in_rodata = detail::is_rodata_mutable(info, mutable_rodata, *table_addr);
+             if (!in_rodata && !is_prx) return std::nullopt;
+             for (std::uint32_t i = 0u; i < 1024u; ++i) {
+                 const std::uint32_t word_addr = *table_addr + i * 4u;
+@@ -1493,7 +1497,8 @@ struct FuncFeatures {
+ 
+ FuncFeatures extract_features(const AotFunction &fn,
+                               const ExecImageView &exec,
+-                              const AotProgramInfo &info) {
++                              const AotProgramInfo &info,
++                              const std::vector<std::uint32_t> &mutable_rodata) {
+     FuncFeatures ft{};
+     ft.insn_count = fn.insn_pcs.size();
+ 
+@@ -1614,7 +1619,7 @@ FuncFeatures extract_features(const AotFunction &fn,
+             bool from_rodata = false;
+             if (lui_hi[ins.rs]) {
+                 const std::uint32_t addr = *lui_hi[ins.rs] + static_cast<std::uint32_t>(static_cast<std::int32_t>(ins.imm));
+-                if (is_rodata(info, addr)) from_rodata = true;
++                if (detail::is_rodata_mutable(info, mutable_rodata, addr)) from_rodata = true;
+             }
+             if (!from_rodata) ++ft.non_rodata_non_sp_loads;
+ 
+@@ -1658,13 +1663,14 @@ FuncFeatures extract_features(const AotFunction &fn,
+     return ft;
+ }
+ 
+-void detect_auto_hooks(AotProgramInfo &info, const ExecImageView &exec) {
++void detect_auto_hooks(AotProgramInfo &info, const ExecImageView &exec,
++                       const std::vector<std::uint32_t> &mutable_rodata) {
+     const std::size_t n = info.functions.size();
+     std::vector<FuncFeatures> feats(n);
+     std::unordered_map<std::uint32_t, std::size_t> by_entry;
+     by_entry.reserve(n);
+     for (std::size_t i = 0; i < n; ++i) {
+-        feats[i] = extract_features(info.functions[i], exec, info);
++        feats[i] = extract_features(info.functions[i], exec, info, mutable_rodata);
+         by_entry.emplace(info.functions[i].entry, i);
+     }
+ 
+@@ -2012,16 +2018,21 @@ std::vector<InflTableHit> find_inflate_tables(const AotProgramInfo &info, const
+ 
+ struct InflAbi {
+     bool reads_a012{false};
++    bool reads_a3{false};
+     bool writes_v0{false};
+     bool store_ok{false};
+     bool store_bad{false};
+     bool load_ok{false};
+-    bool cap_ok{false};      // $a1 takes part in an add/sub/compare (a size / bound)
+-    bool a1_is_pointer{false};  // $a1 used as a memory base (=> not a capacity)
++    bool cap_ok{false};           // $a1 takes part in an add/sub/compare (a size / bound)
++    bool a1_is_pointer{false};    // $a1 used as a memory base (=> not a capacity)
++    bool a1_word_load{false};     // $a1 used as a 32-bit lw base
++    bool a1_word_store{false};    // $a1 used as a 32-bit sw base
++    bool a1_byte_mem{false};      // $a1 used as a byte lb/lbu/sb base
+     std::uint32_t byte_stores{0};
+ };
+ 
+-InflAbi check_inflate_abi(const AotFunction &fn, const ExecImageView &exec, const AotProgramInfo &info) {
++InflAbi check_inflate_abi(const AotFunction &fn, const ExecImageView &exec, const AotProgramInfo &info,
++                          const std::vector<std::uint32_t> &mutable_rodata) {
+     InflAbi abi{};
+     std::array<std::uint8_t, 32> origin{};
+     for (unsigned a = 0; a < 4; ++a) origin[4 + a] = static_cast<std::uint8_t>(1u << a);
+@@ -2046,12 +2057,19 @@ InflAbi check_inflate_abi(const AotFunction &fn, const ExecImageView &exec, cons
+             origin[ins.rd] = static_cast<std::uint8_t>(origin[ins.rd] | origin[ins.rs]);
+             break;
+         case OpcodeKind::Sw:
+-            if (ins.rs == 29u || ins.rs == 30u) slot[ins.imm] = origin[ins.rt];
+-            else if (origin[ins.rs] & 2u) abi.a1_is_pointer = true;
++            if (ins.rs == 29u || ins.rs == 30u) {
++                slot[ins.imm] = origin[ins.rt];
++            } else if (origin[ins.rs] & 2u) {
++                abi.a1_is_pointer = true;
++                abi.a1_word_store = true;
++            }
+             break;
+         case OpcodeKind::Sb:
+             ++abi.byte_stores;
+-            if (origin[ins.rs] & 2u) abi.a1_is_pointer = true;
++            if (origin[ins.rs] & 2u) {
++                abi.a1_is_pointer = true;
++                abi.a1_byte_mem = true;
++            }
+             if ((origin[ins.rs] & 1u) && !(origin[ins.rs] & 4u)) abi.store_ok = true;
+             else if (origin[ins.rs] & 4u) abi.store_bad = true;
+             break;
+@@ -2061,11 +2079,30 @@ InflAbi check_inflate_abi(const AotFunction &fn, const ExecImageView &exec, cons
+                 if (ins.rt != 0u) origin[ins.rt] = it == slot.end() ? 0u : it->second;
+                 break;
+             }
+-            [[fallthrough]];
++            if (origin[ins.rs] & 2u) {
++                abi.a1_is_pointer = true;
++                abi.a1_word_load = true;
++            }
++            {
++                bool from_rodata = false;
++                if (val[ins.rs]) {
++                    from_rodata = detail::is_rodata_mutable(
++                        info, mutable_rodata, *val[ins.rs] + static_cast<std::uint32_t>(static_cast<std::int32_t>(ins.imm)));
++                }
++                if (!from_rodata && (origin[ins.rs] & 4u) && !(origin[ins.rs] & 1u)) abi.load_ok = true;
++                if (ins.rt != 0u) origin[ins.rt] = 0u;
++            }
++            break;
+         case OpcodeKind::Lb: case OpcodeKind::Lbu: case OpcodeKind::Lh: case OpcodeKind::Lhu: {
+-            if (origin[ins.rs] & 2u) abi.a1_is_pointer = true;
++            if (origin[ins.rs] & 2u) {
++                abi.a1_is_pointer = true;
++                if (ins.kind == OpcodeKind::Lb || ins.kind == OpcodeKind::Lbu) abi.a1_byte_mem = true;
++            }
+             bool from_rodata = false;
+-            if (val[ins.rs]) from_rodata = is_rodata(info, *val[ins.rs] + static_cast<std::uint32_t>(static_cast<std::int32_t>(ins.imm)));
++            if (val[ins.rs]) {
++                from_rodata = detail::is_rodata_mutable(
++                    info, mutable_rodata, *val[ins.rs] + static_cast<std::uint32_t>(static_cast<std::int32_t>(ins.imm)));
++            }
+             if (!from_rodata && (origin[ins.rs] & 4u) && !(origin[ins.rs] & 1u)) abi.load_ok = true;
+             if (ins.rt != 0u) origin[ins.rt] = 0u;
+             break;
+@@ -2089,10 +2126,12 @@ InflAbi check_inflate_abi(const AotFunction &fn, const ExecImageView &exec, cons
+     }
+     constexpr std::uint32_t kA012 = (1u << 4u) | (1u << 5u) | (1u << 6u);
+     abi.reads_a012 = (reads & kA012) == kA012;
++    abi.reads_a3 = (reads & (1u << 7u)) != 0u;
+     return abi;
+ }
+ 
+-void detect_inflate_hooks(AotProgramInfo &info, const ExecImageView &exec, const GuestMemory &memory) {
++void detect_inflate_hooks(AotProgramInfo &info, const ExecImageView &exec, const GuestMemory &memory,
++                          const std::vector<std::uint32_t> &mutable_rodata) {
+     const auto tables = find_inflate_tables(info, memory);
+     info.inflate_tables_found = static_cast<std::uint32_t>(tables.size());
+     if (tables.empty()) return;
+@@ -2152,49 +2191,31 @@ void detect_inflate_hooks(AotProgramInfo &info, const ExecImageView &exec, const
+             if (const auto it = by_entry.find(c); it != by_entry.end() && it->second != i && cand[it->second]) minimal = false;
+         if (!minimal) continue;
+         const AotFunction &fn = info.functions[i];
+-        const InflAbi abi = check_inflate_abi(fn, exec, info);
++        const InflAbi abi = check_inflate_abi(fn, exec, info, mutable_rodata);
+         if (abi.reads_a012 && abi.writes_v0 && abi.store_ok && !abi.store_bad && abi.load_ok && abi.cap_ok && !abi.a1_is_pointer) {
+             info.auto_hooks.emplace(fn.entry, "raw_inflate");
++        } else if (abi.reads_a012 && abi.reads_a3 && abi.writes_v0 && abi.store_ok && !abi.store_bad && abi.load_ok &&
++                   abi.a1_is_pointer && abi.a1_word_load && abi.a1_word_store && !abi.a1_byte_mem) {
++            info.auto_hooks.emplace(fn.entry, "zlib_uncompress");
+         } else {
+             info.inflate_candidates.push_back(fn.entry);
+         }
+     }
+ }
+ 
+-} // namespace
+-
+-bool is_rodata(const AotProgramInfo &info, std::uint32_t addr) noexcept {
+-    auto check = [&](std::uint32_t target) noexcept -> bool {
+-        const auto &ranges = info.rodata_ranges;
+-        const auto it = std::upper_bound(ranges.begin(), ranges.end(), target,
+-                                         [](std::uint32_t v, const RodataRange &r) { return v < r.start; });
+-        if (it == ranges.begin()) return false;
+-        const auto &r = *std::prev(it);
+-        return target >= r.start && target < r.end;
+-    };
+-    if (check(addr)) return true;
+-    const std::uint32_t canon = GuestMemory::canonical(addr);
+-    return canon != addr && check(canon);
+-}
+-
+-void apply_hook_overrides(AotProgramInfo &info,
+-                          const std::unordered_map<std::uint32_t, std::string> &overrides) {
+-    for (const auto &[addr, name] : overrides) {
+-        if (name.empty()) info.auto_hooks.erase(addr);
+-        else info.auto_hooks[addr] = name;
++AotProgramInfo analyze_for_aot_impl(const Elf32Image &elf,
++                                    const GuestMemory &memory,
++                                    std::uint32_t load_base,
++                                    const AotAnalysisOptions &options,
++                                    bool auto_inflate_hooks,
++                                    const std::vector<std::uint32_t> &extra_mutable_rodata_addrs,
++                                    std::vector<std::uint32_t> &out_mutable_rodata_addrs) {
++    out_mutable_rodata_addrs.clear();
++    out_mutable_rodata_addrs.reserve(extra_mutable_rodata_addrs.size());
++    for (const std::uint32_t addr : extra_mutable_rodata_addrs) {
++        out_mutable_rodata_addrs.push_back(GuestMemory::canonical(addr));
+     }
+-}
+-
+-AotProgramInfo analyze_for_aot(const Elf32Image &elf,
+-                               const GuestMemory &memory,
+-                               std::uint32_t load_base) {
+-    return analyze_for_aot_with_options(elf, memory, load_base, AotAnalysisOptions{});
+-}
+ 
+-AotProgramInfo analyze_for_aot_with_options(const Elf32Image &elf,
+-                                            const GuestMemory &memory,
+-                                            std::uint32_t load_base,
+-                                            const AotAnalysisOptions &options) {
+     AotProgramInfo info{};
+     info.load_base = load_base;
+     info.rodata_ranges = collect_rodata_ranges(elf, load_base);
+@@ -2214,6 +2235,10 @@ AotProgramInfo analyze_for_aot_with_options(const Elf32Image &elf,
+     }
+ 
+     if (exec.total_words() == 0u) {
++        std::sort(out_mutable_rodata_addrs.begin(), out_mutable_rodata_addrs.end());
++        out_mutable_rodata_addrs.erase(
++            std::unique(out_mutable_rodata_addrs.begin(), out_mutable_rodata_addrs.end()),
++            out_mutable_rodata_addrs.end());
+         apply_hook_overrides(info, options.hook_overrides);
+         return info;
+     }
+@@ -2221,6 +2246,15 @@ AotProgramInfo analyze_for_aot_with_options(const Elf32Image &elf,
+     SeedTables seeds(exec.total_words());
+     collect_seeds(elf, memory, load_base, exec, info.import_stubs, seeds);
+ 
++    out_mutable_rodata_addrs.reserve(out_mutable_rodata_addrs.size() + seeds.reloc32_patch_addrs.size());
++    for (const std::uint32_t patch_addr : seeds.reloc32_patch_addrs) {
++        out_mutable_rodata_addrs.push_back(GuestMemory::canonical(patch_addr));
++    }
++    std::sort(out_mutable_rodata_addrs.begin(), out_mutable_rodata_addrs.end());
++    out_mutable_rodata_addrs.erase(
++        std::unique(out_mutable_rodata_addrs.begin(), out_mutable_rodata_addrs.end()),
++        out_mutable_rodata_addrs.end());
++
+     // Activate all strong seeds for Round 1
+     std::vector<std::uint32_t> worklist;
+     for (const auto &r : exec.ranges()) {
+@@ -2234,7 +2268,7 @@ AotProgramInfo analyze_for_aot_with_options(const Elf32Image &elf,
+     }
+ 
+     BfsWorkspace ws(exec.total_words());
+-    const JumpTableFinder jt_finder{exec, memory, info, seeds, elf.is_psp_prx()};
++    const JumpTableFinder jt_finder{exec, memory, info, seeds, elf.is_psp_prx(), out_mutable_rodata_addrs};
+ 
+     std::unordered_map<std::uint32_t, std::size_t> built_index;
+     built_index.reserve(worklist.size() * 2u);
+@@ -2354,9 +2388,15 @@ AotProgramInfo analyze_for_aot_with_options(const Elf32Image &elf,
+     std::sort(info.functions.begin(), info.functions.end(),
+               [](const AotFunction &a, const AotFunction &b) { return a.entry < b.entry; });
+ 
+-    if (options.enable_auto_hooks) {
+-        detect_auto_hooks(info, exec);
+-        detect_inflate_hooks(info, exec, memory);
++    const bool run_auto_hooks = options.enable_auto_hooks;
++    const bool run_inflate_hooks = options.enable_auto_hooks || auto_inflate_hooks;
++    if (run_auto_hooks) {
++        detect_auto_hooks(info, exec, out_mutable_rodata_addrs);
++    }
++    if (run_inflate_hooks) {
++        detect_inflate_hooks(info, exec, memory, out_mutable_rodata_addrs);
++    }
++    if (run_auto_hooks || run_inflate_hooks) {
+         for (const std::uint32_t addr : options.disabled_auto_hooks) {
+             info.auto_hooks.erase(addr);
+         }
+@@ -2366,4 +2406,73 @@ AotProgramInfo analyze_for_aot_with_options(const Elf32Image &elf,
+     return info;
+ }
+ 
++} // namespace
++
++namespace detail {
++
++bool is_rodata_mutable(const AotProgramInfo &info,
++                       const std::vector<std::uint32_t> &mutable_rodata_addrs,
++                       std::uint32_t addr,
++                       std::size_t access_bytes) noexcept {
++    if (!mutable_rodata_addrs.empty()) {
++        const std::uint32_t c = GuestMemory::canonical(addr);
++        const auto it = std::upper_bound(mutable_rodata_addrs.begin(), mutable_rodata_addrs.end(), c);
++        if (it != mutable_rodata_addrs.begin() && (c - *std::prev(it)) < 4u) {
++            return false;
++        }
++        if (access_bytes > 1u && it != mutable_rodata_addrs.end() && (*it - c) < access_bytes) {
++            return false;
++        }
++    }
++    auto check = [&](std::uint32_t target) noexcept -> bool {
++        const auto &ranges = info.rodata_ranges;
++        const auto it = std::upper_bound(ranges.begin(), ranges.end(), target,
++                                         [](std::uint32_t v, const RodataRange &r) { return v < r.start; });
++        if (it == ranges.begin()) return false;
++        const auto &r = *std::prev(it);
++        return target >= r.start && target < r.end;
++    };
++    if (check(addr)) return true;
++    const std::uint32_t canon = GuestMemory::canonical(addr);
++    return canon != addr && check(canon);
++}
++
++AotProgramInfo analyze_for_aot_with_extra(
++    const Elf32Image &elf, const GuestMemory &memory, std::uint32_t load_base,
++    const AotAnalysisOptions &options, bool auto_inflate_hooks,
++    const std::vector<std::uint32_t> &extra_mutable_rodata_addrs,
++    std::vector<std::uint32_t> &out_mutable_rodata_addrs) {
++    return analyze_for_aot_impl(elf, memory, load_base, options, auto_inflate_hooks,
++                                extra_mutable_rodata_addrs, out_mutable_rodata_addrs);
++}
++
++} // namespace detail
++
++bool is_rodata(const AotProgramInfo &info, std::uint32_t addr) noexcept {
++    static const std::vector<std::uint32_t> kEmpty;
++    return detail::is_rodata_mutable(info, kEmpty, addr);
++}
++
++void apply_hook_overrides(AotProgramInfo &info,
++                          const std::unordered_map<std::uint32_t, std::string> &overrides) {
++    for (const auto &[addr, name] : overrides) {
++        if (name.empty()) info.auto_hooks.erase(addr);
++        else info.auto_hooks[addr] = name;
++    }
++}
++
++AotProgramInfo analyze_for_aot(const Elf32Image &elf,
++                               const GuestMemory &memory,
++                               std::uint32_t load_base) {
++    return analyze_for_aot_with_options(elf, memory, load_base, AotAnalysisOptions{});
++}
++
++AotProgramInfo analyze_for_aot_with_options(const Elf32Image &elf,
++                                            const GuestMemory &memory,
++                                            std::uint32_t load_base,
++                                            const AotAnalysisOptions &options) {
++    std::vector<std::uint32_t> mutable_rodata;
++    return analyze_for_aot_impl(elf, memory, load_base, options, false, {}, mutable_rodata);
++}
++
+ } // namespace psprecomp::arm_aot
+diff --git a/src/arm_aot_mem.cpp b/src/arm_aot_mem.cpp
+index 04c9d96..ea65294 100644
+--- a/src/arm_aot_mem.cpp
++++ b/src/arm_aot_mem.cpp
+@@ -1,13 +1,16 @@
+ #include "psprecomp/arm_aot_mem.hpp"
++#include "psprecomp/arm_aot.hpp"
+ 
++#include <algorithm>
+ #include <cerrno>
+ #include <cstdio>
+ #include <cstring>
+-#include <fstream>
+ #include <limits>
++#include <optional>
+ #include <utility>
+ 
+ #if defined(__vita__)
++#  include <psp2/io/fcntl.h>
+ #  if defined(PORTABLEKIT_VITA_KUBRIDGE)
+ #    include <kubridge.h>
+ #    include <psp2/kernel/sysmem.h>
+@@ -68,20 +71,46 @@ static_assert(sizeof(AotRelocRecord) == 12u);
+ 
+ [[nodiscard]] std::uint32_t crc32_ieee(const std::uint8_t *data, std::size_t len,
+                                        std::uint32_t seed = 0xFFFFFFFFu) noexcept {
+-    static constexpr auto kTable = []() constexpr {
+-        std::array<std::uint32_t, 256> tbl{};
++    using Table8 = std::array<std::array<std::uint32_t, 256>, 8>;
++    static const Table8 kTables = []() {
++        Table8 t{};
+         for (std::uint32_t i = 0u; i < 256u; ++i) {
+             std::uint32_t c = i;
+             for (int b = 0; b < 8; ++b) {
+                 c = (c & 1u) ? ((c >> 1u) ^ 0xEDB88320u) : (c >> 1u);
+             }
+-            tbl[i] = c;
++            t[0][i] = c;
+         }
+-        return tbl;
++        for (std::size_t k = 1u; k < 8u; ++k) {
++            for (std::uint32_t i = 0u; i < 256u; ++i) {
++                const std::uint32_t prev = t[k - 1u][i];
++                t[k][i] = (prev >> 8u) ^ t[0][prev & 0xFFu];
++            }
++        }
++        return t;
+     }();
+     std::uint32_t crc = seed;
+-    for (std::size_t i = 0; i < len; ++i) {
+-        crc = (crc >> 8u) ^ kTable[(crc ^ data[i]) & 0xFFu];
++    std::size_t i = 0u;
++#if !defined(__BYTE_ORDER__) || __BYTE_ORDER__ != __ORDER_BIG_ENDIAN__
++    while (i + 8u <= len) {
++        std::uint32_t lo = 0u;
++        std::uint32_t hi = 0u;
++        std::memcpy(&lo, data + i, sizeof(lo));
++        std::memcpy(&hi, data + i + 4u, sizeof(hi));
++        const std::uint32_t one = crc ^ lo;
++        crc = kTables[7][one & 0xFFu] ^
++              kTables[6][(one >> 8u) & 0xFFu] ^
++              kTables[5][(one >> 16u) & 0xFFu] ^
++              kTables[4][(one >> 24u) & 0xFFu] ^
++              kTables[3][hi & 0xFFu] ^
++              kTables[2][(hi >> 8u) & 0xFFu] ^
++              kTables[1][(hi >> 16u) & 0xFFu] ^
++              kTables[0][(hi >> 24u) & 0xFFu];
++        i += 8u;
++    }
++#endif
++    for (; i < len; ++i) {
++        crc = (crc >> 8u) ^ kTables[0][(crc ^ data[i]) & 0xFFu];
+     }
+     return crc;
+ }
+@@ -99,6 +128,211 @@ static_assert(sizeof(AotRelocRecord) == 12u);
+     return -1;
+ }
+ 
++bool write_all_raw(
++#if defined(__vita__)
++    SceUID fd,
++#else
++    std::FILE *fp,
++#endif
++    const void *data, std::size_t bytes) noexcept {
++    const auto *p = static_cast<const std::uint8_t *>(data);
++    std::size_t off = 0u;
++    while (off < bytes) {
++        const std::size_t chunk = std::min<std::size_t>(bytes - off, 4u * 1024u * 1024u);
++#if defined(__vita__)
++        const int wrote = sceIoWrite(fd, p + off, static_cast<SceSize>(chunk));
++        if (wrote <= 0) return false;
++        off += static_cast<std::size_t>(wrote);
++#else
++        const std::size_t wrote = std::fwrite(p + off, 1u, chunk, fp);
++        if (wrote == 0u) return false;
++        off += wrote;
++#endif
++    }
++    return true;
++}
++
++bool read_all_raw(
++#if defined(__vita__)
++    SceUID fd,
++#else
++    std::FILE *fp,
++#endif
++    void *data, std::size_t bytes) noexcept {
++    auto *p = static_cast<std::uint8_t *>(data);
++    std::size_t off = 0u;
++    while (off < bytes) {
++        const std::size_t chunk = std::min<std::size_t>(bytes - off, 4u * 1024u * 1024u);
++#if defined(__vita__)
++        const int got = sceIoRead(fd, p + off, static_cast<SceSize>(chunk));
++        if (got <= 0) return false;
++        off += static_cast<std::size_t>(got);
++#else
++        const std::size_t got = std::fread(p + off, 1u, chunk, fp);
++        if (got == 0u) return false;
++        off += got;
++#endif
++    }
++    return true;
++}
++
++bool load_cache_file_impl(AotDiskCache &cache, const std::filesystem::path &path,
++                          const std::array<std::uint8_t, 32> *expected_elf_sha256,
++                          std::optional<std::uint64_t> expected_flags_hash,
++                          std::string *err) {
++    const std::string path_str = path.string();
++#if defined(__vita__)
++    const SceUID fd = sceIoOpen(path_str.c_str(), SCE_O_RDONLY, 0);
++    if (fd < 0) {
++        set_err(err, "AotDiskCache::load_from_file: cannot open " + path_str);
++        return false;
++    }
++    const SceOff end_off = sceIoLseek(fd, 0, SCE_SEEK_END);
++    if (end_off < 0 || sceIoLseek(fd, 0, SCE_SEEK_SET) < 0) {
++        sceIoClose(fd);
++        set_err(err, "AotDiskCache::load_from_file: seek failed for " + path_str);
++        return false;
++    }
++    const std::uint64_t file_size = static_cast<std::uint64_t>(end_off);
++    auto close_file = [&]() noexcept { sceIoClose(fd); };
++    auto read_exact = [&](void *dst, std::size_t n) noexcept { return read_all_raw(fd, dst, n); };
++#else
++    std::FILE *fp = std::fopen(path_str.c_str(), "rb");
++    if (!fp) {
++        set_err(err, "AotDiskCache::load_from_file: cannot open " + path_str);
++        return false;
++    }
++    std::vector<char> io_buf(256u * 1024u);
++    std::setvbuf(fp, io_buf.data(), _IOFBF, io_buf.size());
++#  if defined(_WIN32)
++    if (::_fseeki64(fp, 0, SEEK_END) != 0) {
++        std::fclose(fp);
++        set_err(err, "AotDiskCache::load_from_file: seek failed for " + path_str);
++        return false;
++    }
++    const __int64 end_off = ::_ftelli64(fp);
++    if (end_off < 0 || ::_fseeki64(fp, 0, SEEK_SET) != 0) {
++        std::fclose(fp);
++        set_err(err, "AotDiskCache::load_from_file: tell failed for " + path_str);
++        return false;
++    }
++#  else
++    if (::fseeko(fp, 0, SEEK_END) != 0) {
++        std::fclose(fp);
++        set_err(err, "AotDiskCache::load_from_file: seek failed for " + path_str);
++        return false;
++    }
++    const off_t end_off = ::ftello(fp);
++    if (end_off < 0 || ::fseeko(fp, 0, SEEK_SET) != 0) {
++        std::fclose(fp);
++        set_err(err, "AotDiskCache::load_from_file: tell failed for " + path_str);
++        return false;
++    }
++#  endif
++    const std::uint64_t file_size = static_cast<std::uint64_t>(end_off);
++    auto close_file = [&]() noexcept { std::fclose(fp); };
++    auto read_exact = [&](void *dst, std::size_t n) noexcept { return read_all_raw(fp, dst, n); };
++#endif
++
++    if (file_size < sizeof(DiskHeader)) {
++        close_file();
++        set_err(err, "AotDiskCache::deserialize: buffer smaller than header");
++        return false;
++    }
++
++    DiskHeader hdr{};
++    if (!read_exact(&hdr, sizeof(hdr))) {
++        close_file();
++        set_err(err, "AotDiskCache::load_from_file: header read failed for " + path_str);
++        return false;
++    }
++    if (std::memcmp(hdr.magic, kAotCacheMagic.data(), kAotCacheMagic.size()) != 0) {
++        close_file();
++        set_err(err, "AotDiskCache::deserialize: bad magic");
++        return false;
++    }
++    if (hdr.version != kAotCacheVersion) {
++        close_file();
++        char buf[96];
++        std::snprintf(buf, sizeof(buf), "AotDiskCache::deserialize: unsupported version %u",
++                      static_cast<unsigned>(hdr.version));
++        set_err(err, buf);
++        return false;
++    }
++    if ((hdr.code_byte_size % sizeof(std::uint32_t)) != 0u) {
++        close_file();
++        set_err(err, "AotDiskCache::deserialize: unaligned code byte size");
++        return false;
++    }
++
++    const std::uint64_t entries_bytes64 = static_cast<std::uint64_t>(hdr.entry_count) * sizeof(AotEntryRecord);
++    const std::uint64_t relocs_bytes64 = static_cast<std::uint64_t>(hdr.reloc_count) * sizeof(AotRelocRecord);
++    const std::uint64_t payload_bytes64 =
++        static_cast<std::uint64_t>(hdr.code_byte_size) + entries_bytes64 + relocs_bytes64;
++    if (payload_bytes64 > static_cast<std::uint64_t>((std::numeric_limits<std::size_t>::max)()) ||
++        file_size != sizeof(DiskHeader) + payload_bytes64) {
++        close_file();
++        set_err(err, "AotDiskCache::deserialize: size mismatch / truncated cache");
++        return false;
++    }
++
++    if (expected_elf_sha256 != nullptr &&
++        std::memcmp(hdr.elf_sha256, expected_elf_sha256->data(), cache.elf_sha256.size()) != 0) {
++        close_file();
++        set_err(err, "AotDiskCache: ELF SHA-256 mismatch");
++        return false;
++    }
++    if (expected_flags_hash.has_value() && hdr.compiler_flags_hash != *expected_flags_hash) {
++        close_file();
++        set_err(err, "AotDiskCache: compiler flags hash mismatch");
++        return false;
++    }
++
++    const std::size_t entries_bytes = static_cast<std::size_t>(entries_bytes64);
++    const std::size_t relocs_bytes = static_cast<std::size_t>(relocs_bytes64);
++
++    cache.code.resize(hdr.code_byte_size);
++    cache.entries.resize(hdr.entry_count);
++    cache.relocs.resize(hdr.reloc_count);
++
++    const bool read_ok =
++        (hdr.code_byte_size == 0u || read_exact(cache.code.data(), hdr.code_byte_size)) &&
++        (entries_bytes == 0u || read_exact(cache.entries.data(), entries_bytes)) &&
++        (relocs_bytes == 0u || read_exact(cache.relocs.data(), relocs_bytes));
++    close_file();
++    if (!read_ok) {
++        cache.code.clear();
++        cache.entries.clear();
++        cache.relocs.clear();
++        set_err(err, "AotDiskCache::load_from_file: read failed for " + path_str);
++        return false;
++    }
++
++    std::uint32_t crc = 0xFFFFFFFFu;
++    if (!cache.code.empty()) {
++        crc = crc32_ieee(cache.code.data(), cache.code.size(), crc);
++    }
++    if (entries_bytes > 0u) {
++        crc = crc32_ieee(reinterpret_cast<const std::uint8_t *>(cache.entries.data()), entries_bytes, crc);
++    }
++    if (relocs_bytes > 0u) {
++        crc = crc32_ieee(reinterpret_cast<const std::uint8_t *>(cache.relocs.data()), relocs_bytes, crc);
++    }
++    crc ^= 0xFFFFFFFFu;
++    if (crc != hdr.payload_crc32) {
++        cache.code.clear();
++        cache.entries.clear();
++        cache.relocs.clear();
++        set_err(err, "AotDiskCache::deserialize: payload CRC32 mismatch");
++        return false;
++    }
++
++    cache.version = hdr.version;
++    std::memcpy(cache.elf_sha256.data(), hdr.elf_sha256, cache.elf_sha256.size());
++    cache.compiler_flags_hash = hdr.compiler_flags_hash;
++    return true;
++}
++
+ } // namespace
+ 
+ // --- ExecCodeBuffer ---
+@@ -509,52 +743,90 @@ bool AotDiskCache::validate_metadata(const std::array<std::uint8_t, 32> &expecte
+ }
+ 
+ bool AotDiskCache::save_to_file(const std::filesystem::path &path, std::string *err) const {
+-    std::vector<std::uint8_t> bytes;
+-    if (!serialize(bytes, err)) {
++    if ((code.size() % sizeof(std::uint32_t)) != 0u) {
++        set_err(err, "AotDiskCache::serialize: code byte size must be a multiple of 4");
+         return false;
+     }
+-
+-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+-    if (!out) {
+-        set_err(err, "AotDiskCache::save_to_file: cannot open " + path.string());
++    if (code.size() > (std::numeric_limits<std::uint32_t>::max)() ||
++        entries.size() > (std::numeric_limits<std::uint32_t>::max)() ||
++        relocs.size() > (std::numeric_limits<std::uint32_t>::max)()) {
++        set_err(err, "AotDiskCache::serialize: section count exceeds uint32_t");
+         return false;
+     }
+-    out.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+-    if (!out.good()) {
+-        set_err(err, "AotDiskCache::save_to_file: write failed for " + path.string());
+-        return false;
++
++    const std::size_t entries_bytes = entries.size() * sizeof(AotEntryRecord);
++    const std::size_t relocs_bytes = relocs.size() * sizeof(AotRelocRecord);
++
++    std::uint32_t crc = 0xFFFFFFFFu;
++    if (!code.empty()) {
++        crc = crc32_ieee(code.data(), code.size(), crc);
+     }
+-    return true;
+-}
++    if (entries_bytes > 0u) {
++        crc = crc32_ieee(reinterpret_cast<const std::uint8_t *>(entries.data()), entries_bytes, crc);
++    }
++    if (relocs_bytes > 0u) {
++        crc = crc32_ieee(reinterpret_cast<const std::uint8_t *>(relocs.data()), relocs_bytes, crc);
++    }
++    crc ^= 0xFFFFFFFFu;
+ 
+-bool AotDiskCache::load_from_file(const std::filesystem::path &path, std::string *err) {
+-    std::ifstream in(path, std::ios::binary | std::ios::ate);
+-    if (!in) {
+-        set_err(err, "AotDiskCache::load_from_file: cannot open " + path.string());
++    DiskHeader hdr{};
++    std::memcpy(hdr.magic, kAotCacheMagic.data(), kAotCacheMagic.size());
++    hdr.version = version;
++    hdr.flags = 0u;
++    std::memcpy(hdr.elf_sha256, elf_sha256.data(), elf_sha256.size());
++    hdr.compiler_flags_hash = compiler_flags_hash;
++    hdr.code_byte_size = static_cast<std::uint32_t>(code.size());
++    hdr.entry_count = static_cast<std::uint32_t>(entries.size());
++    hdr.reloc_count = static_cast<std::uint32_t>(relocs.size());
++    hdr.payload_crc32 = crc;
++
++    const std::string path_str = path.string();
++#if defined(__vita__)
++    const SceUID fd = sceIoOpen(path_str.c_str(), SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
++    if (fd < 0) {
++        set_err(err, "AotDiskCache::save_to_file: cannot open " + path_str);
+         return false;
+     }
+-    const std::streamsize size = in.tellg();
+-    if (size < 0) {
+-        set_err(err, "AotDiskCache::load_from_file: tellg failed for " + path.string());
++    const bool ok = write_all_raw(fd, &hdr, sizeof(hdr)) &&
++                    (code.empty() || write_all_raw(fd, code.data(), code.size())) &&
++                    (entries_bytes == 0u || write_all_raw(fd, entries.data(), entries_bytes)) &&
++                    (relocs_bytes == 0u || write_all_raw(fd, relocs.data(), relocs_bytes));
++    const int close_rc = sceIoClose(fd);
++    if (!ok || close_rc < 0) {
++        set_err(err, "AotDiskCache::save_to_file: write failed for " + path_str);
++        return false;
++    }
++#else
++    std::FILE *fp = std::fopen(path_str.c_str(), "wb");
++    if (!fp) {
++        set_err(err, "AotDiskCache::save_to_file: cannot open " + path_str);
+         return false;
+     }
+-    in.seekg(0, std::ios::beg);
+-    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
+-    if (size > 0 && !in.read(reinterpret_cast<char *>(bytes.data()), size)) {
+-        set_err(err, "AotDiskCache::load_from_file: read failed for " + path.string());
++    std::vector<char> io_buf(256u * 1024u);
++    std::setvbuf(fp, io_buf.data(), _IOFBF, io_buf.size());
++    const bool ok = write_all_raw(fp, &hdr, sizeof(hdr)) &&
++                    (code.empty() || write_all_raw(fp, code.data(), code.size())) &&
++                    (entries_bytes == 0u || write_all_raw(fp, entries.data(), entries_bytes)) &&
++                    (relocs_bytes == 0u || write_all_raw(fp, relocs.data(), relocs_bytes)) &&
++                    std::fflush(fp) == 0;
++    const int close_rc = std::fclose(fp);
++    if (!ok || close_rc != 0) {
++        set_err(err, "AotDiskCache::save_to_file: write failed for " + path_str);
+         return false;
+     }
+-    return deserialize(bytes, err);
++#endif
++    return true;
++}
++
++bool AotDiskCache::load_from_file(const std::filesystem::path &path, std::string *err) {
++    return load_cache_file_impl(*this, path, nullptr, std::nullopt, err);
+ }
+ 
+ bool AotDiskCache::load_from_file(const std::filesystem::path &path,
+                                   const std::array<std::uint8_t, 32> &expected_elf_sha256,
+                                   std::uint64_t expected_flags_hash,
+                                   std::string *err) {
+-    if (!load_from_file(path, err)) {
+-        return false;
+-    }
+-    return validate_metadata(expected_elf_sha256, expected_flags_hash, err);
++    return load_cache_file_impl(*this, path, &expected_elf_sha256, expected_flags_hash, err);
+ }
+ 
+ bool AotDiskCache::apply_relocations(std::uint32_t *code_words, std::size_t word_count,
+@@ -648,4 +920,41 @@ bool AotDiskCache::load_into_exec_buffer(ExecCodeBuffer &exec_buf,
+     return exec_buf.write_and_flush(0u, patched.data(), code.size(), err);
+ }
+ 
++namespace detail {
++
++bool load_cache_into_exec_buffer_in_place(AotDiskCache &cache,
++                                          ExecCodeBuffer &exec_buf,
++                                          const AotRelocBindings &bindings,
++                                          std::string *err) {
++    if (cache.code.empty()) {
++        set_err(err, "AotDiskCache::load_into_exec_buffer: empty code section");
++        return false;
++    }
++    if ((cache.code.size() % sizeof(std::uint32_t)) != 0u) {
++        set_err(err, "AotDiskCache::load_into_exec_buffer: unaligned code section");
++        return false;
++    }
++    if (!exec_buf.base() || exec_buf.capacity() < cache.code.size()) {
++        if (!exec_buf.allocate(cache.code.size(), err)) {
++            return false;
++        }
++    }
++
++    AotRelocBindings resolved = bindings;
++    if (resolved.code_base_ptr == 0u) {
++        resolved.code_base_ptr = static_cast<std::uint32_t>(
++            reinterpret_cast<std::uintptr_t>(exec_buf.base()));
++    }
++
++    if (!cache.relocs.empty()) {
++        const std::size_t word_count = cache.code.size() / sizeof(std::uint32_t);
++        if (!cache.apply_relocations(reinterpret_cast<std::uint32_t *>(cache.code.data()), word_count, resolved, err)) {
++            return false;
++        }
++    }
++    return exec_buf.write_and_flush(0u, cache.code.data(), cache.code.size(), err);
++}
++
++} // namespace detail
++
+ } // namespace psprecomp::arm_aot
+diff --git a/src/runtime.cpp b/src/runtime.cpp
+index f4655a3..fe89fc2 100644
+--- a/src/runtime.cpp
++++ b/src/runtime.cpp
+@@ -461,7 +461,10 @@ void Runtime::register_corpus_function(std::uint32_t address, RecompiledFunction
+     if (!function) throw Error("Attempted to register a null recompiled function");
+     functions_[address] = FunctionEntry{function, std::move(name)};
+     const std::uint32_t c = memory_.canonical(address);
+-    if ((c & 3u) != 0u || c < GuestMemory::kPhysicalBase) return;
++    // Sentinel native hooks below PSP user RAM (0x08800000) stay in functions_ only so
++    // direct_functions_/direct_chainable_ do not expand over 8 MiB of empty kernel RAM.
++    constexpr std::uint32_t kUserRamBase = 0x08800000u;
++    if ((c & 3u) != 0u || c < kUserRamBase) return;
+ 
+     // The direct table covers only the window that actually holds registered
+     // code.  Spanning the whole 32 MiB of guest RAM made it a 64 MiB array that
+diff --git a/src/sha256.cpp b/src/sha256.cpp
+index 74fad87..f285385 100644
+--- a/src/sha256.cpp
++++ b/src/sha256.cpp
+@@ -2,10 +2,10 @@
+ #include "psprecomp/common.hpp"
+ 
+ #include <array>
++#include <cstdio>
+ #include <cstdint>
++#include <cstring>
+ #include <fstream>
+-#include <iomanip>
+-#include <sstream>
+ #include <vector>
+ 
+ namespace psprecomp {
+@@ -30,12 +30,40 @@ void transform(std::array<std::uint32_t,8> &h, const std::uint8_t *block) {
+ }
+ }
+ std::string sha256_bytes(std::span<const std::uint8_t> bytes) {
+-    std::vector<std::uint8_t> data(bytes.begin(), bytes.end());
+-    const std::uint64_t bits=static_cast<std::uint64_t>(data.size())*8u; data.push_back(0x80u); while((data.size()%64u)!=56u) data.push_back(0u);
+-    for(int i=7;i>=0;--i) data.push_back(static_cast<std::uint8_t>((bits>>(i*8))&0xFFu));
+-    std::array<std::uint32_t,8> h{0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u};
+-    for(std::size_t i=0;i<data.size();i+=64u) transform(h,data.data()+i);
+-    std::ostringstream out; out<<std::hex<<std::setfill('0'); for(auto v:h) out<<std::setw(8)<<v; return out.str();
++    std::array<std::uint32_t, 8> h{
++        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
++        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
++    };
++    const std::size_t total = bytes.size();
++    std::size_t offset = 0u;
++    while (total - offset >= 64u) {
++        transform(h, bytes.data() + offset);
++        offset += 64u;
++    }
++
++    std::array<std::uint8_t, 128> tail{};
++    const std::size_t rem = total - offset;
++    if (rem > 0u) {
++        std::memcpy(tail.data(), bytes.data() + offset, rem);
++    }
++    tail[rem] = 0x80u;
++    const std::size_t blocks = (rem < 56u) ? 1u : 2u;
++    const std::size_t len_off = blocks * 64u - 8u;
++    const std::uint64_t bits = static_cast<std::uint64_t>(total) * 8u;
++    for (int i = 0; i < 8; ++i) {
++        tail[len_off + static_cast<std::size_t>(i)] =
++            static_cast<std::uint8_t>((bits >> ((7 - i) * 8)) & 0xFFu);
++    }
++    transform(h, tail.data());
++    if (blocks == 2u) {
++        transform(h, tail.data() + 64u);
++    }
++
++    char hex[65];
++    for (std::size_t i = 0; i < h.size(); ++i) {
++        std::snprintf(hex + i * 8u, 9u, "%08x", static_cast<unsigned>(h[i]));
++    }
++    return std::string(hex, 64u);
+ }
+ std::string sha256_file(const std::filesystem::path &path) {
+     std::ifstream in(path, std::ios::binary); if(!in) throw Error("Cannot open file for SHA-256: "+path.string());
+diff --git a/tests/overlay_tests.cpp b/tests/overlay_tests.cpp
+index 2ee11a1..11ad31e 100644
+--- a/tests/overlay_tests.cpp
++++ b/tests/overlay_tests.cpp
+@@ -110,7 +110,13 @@ int main() {
+     check(settings.index(port::Key::GfxHdTextures) == 0u, "an unavailable row does not change");
+     menu.update(btn::kUp);
+     menu.update(0u);
+-    check(menu.row() == port::keys_on(port::Page::Graphics).size() - 1u, "UP wraps to the last row");
++    const std::size_t gfx_rows = port::keys_on(port::Page::Graphics).size();
++    check(menu.row() == gfx_rows - 1u, "UP wraps to the last row");
++    const std::size_t expected_scroll = gfx_rows > Menu::kVisibleRows ? gfx_rows - Menu::kVisibleRows : 0u;
++    check(menu.scroll() == expected_scroll, "wrapping UP scrolls the window so the last row is visible");
++    menu.update(btn::kDown);
++    menu.update(0u);
++    check(menu.row() == 0u && menu.scroll() == 0u, "wrapping DOWN returns both row and scroll to 0");
+     menu.update(btn::kR);
+     menu.update(0u);
+     check(menu.page() == port::Page::Performance, "R switches the page");
+diff --git a/tests/port_settings_tests.cpp b/tests/port_settings_tests.cpp
+index 7ad423e..f8b74e6 100644
+--- a/tests/port_settings_tests.cpp
++++ b/tests/port_settings_tests.cpp
+@@ -63,14 +63,16 @@ int main() {
+               value_index(Key::ControlsAimSensitivity, "high") == 6 && value_index(Key::ControlsAimSensitivity, "very_high") == 9 &&
+               value_index(Key::ControlsAimSensitivity, "11") == -1,
+               "look speed: 1..10 and the old names (low, medium, high, very_high) parse");
+-        check(key_from_name("gfx.sharpen") == Key::GfxSharpen && info(Key::GfxSharpen).value_count == 11 && info(Key::GfxSharpen).default_index == 4 &&
++        check(key_from_name("gfx.sharpen") == Key::GfxSharpen && info(Key::GfxSharpen).value_count == 11 && info(Key::GfxSharpen).default_index == 0 &&
+               value_index(Key::GfxSharpen, "0") == 0 && value_index(Key::GfxSharpen, "10") == 10 && value_index(Key::GfxSharpen, "11") == -1,
+-              "sharpen: 0 (off) and 1..10, default 4");
++              "sharpen: 0 (off) and 1..10, default 0");
++        check(info(Key::GfxMovieFilter).default_index == 1 && info(Key::GfxImageFilter).default_index == 1,
++              "movie_filter defaults to sharp and image_filter defaults to smooth");
+         check(value_index(Key::GfxAntialiasing, "FXAA") == 2 && value_index(Key::GfxAntialiasing, "msaa8") == -1,
+               "values are found case-insensitively and unknown ones are -1");
+         check(env_name(Key::GfxTextureFilter) == "GFX_TEXTURE_FILTER", "environment names");
+-        // The four rows only a game's control scheme gives (right stick, L2, R2, stick clicks) are off the page without one.
+-        check(keys_on(Page::Graphics).size() + keys_on(Page::Performance).size() + keys_on(Page::Controls).size() == kKeyCount - 4u,
++        // The five rows only a game's control scheme gives (right stick, L2, R2, stick clicks, camera) are off the page without one.
++        check(keys_on(Page::Graphics).size() + keys_on(Page::Performance).size() + keys_on(Page::Controls).size() == kKeyCount - 5u,
+               "every key is on a page, the scheme-only rows aside");
+         check(info(Key::GfxTextureFilter).default_index == 0 && info(Key::GfxMipmaps).default_index == 0,
+               "defaults are the first values");
+@@ -331,7 +333,7 @@ int main() {
+         };
+         const std::string base =
+             "gfx.hd_textures=auto\ngfx.texture_filter=smooth\ngfx.mipmaps=on\ngfx.antialiasing=off\ngfx.pixel_lighting=off\ngfx.effects_scale=1\n"
+-            "gfx.movie_filter=edge\ngfx.hd_movies=off\nperf.frame_cap=60\nperf.frame_skip=auto\nperf.show_fps=off\nperf.resolution=960x544\n"
++            "gfx.movie_filter=sharp\ngfx.hd_movies=off\nperf.frame_cap=60\nperf.frame_skip=auto\nperf.show_fps=off\nperf.resolution=960x544\n"
+             "perf.threaded_renderer=split\nperf.cpu_clock=500\nperf.enemy_density=100\nperf.view_distance=100\ncontrols.layout=modern\n"
+             "controls.auto_fire=on\nfuture.key=1\n";
+         g_files.clear();
+diff --git a/tests/settings_smoke_tests.cpp b/tests/settings_smoke_tests.cpp
+index e7e01d5..3bf6003 100644
+--- a/tests/settings_smoke_tests.cpp
++++ b/tests/settings_smoke_tests.cpp
+@@ -56,9 +56,14 @@ std::string accessor(Key key) {
+     case Key::GfxTextureFilter: return texture_filter_smooth() ? "smooth" : "original";
+     case Key::GfxMipmaps: return mipmaps() ? "on" : "off";
+     case Key::GfxAntialiasing: return antialiasing_auto() ? "auto" : fxaa() ? "fxaa" : msaa_samples() == 0u ? "off" : "msaa";
++    case Key::GfxSharpen: return std::to_string(sharpen_strength());
+     case Key::GfxPixelLighting: return pixel_lighting() ? "on" : "off";
+     case Key::GfxEffectsScale: return std::to_string(effects_scale());
+-    case Key::GfxMovieFilter: return movie_filter() == MovieFilter::Sharp ? "sharp" : "bilinear";
++    case Key::GfxMovieFilter:
++        return movie_filter() == MovieFilter::Edge ? "edge"
++               : movie_filter() == MovieFilter::Sharp ? "sharp"
++               : "bilinear";
++    case Key::GfxImageFilter: return image_filter() == ImageFilter::Edge ? "edge" : "smooth";
+     case Key::GfxHdMovies: return hd_movies() ? "on" : "off";
+     case Key::PerfFrameCap: return std::to_string(frame_cap_period_us());
+     case Key::PerfFrameSkip: return frame_skip() ? "auto" : "off";
+@@ -69,6 +74,10 @@ std::string accessor(Key key) {
+     case Key::PerfEnemyDensity: return std::to_string(enemy_density_percent());
+     case Key::PerfViewDistance: return std::to_string(view_distance_percent());
+     case Key::ControlsLayout: return control_layout() == ControlLayout::Modern ? "modern" : "classic";
++    case Key::ControlsRightStick:
++        return right_stick_mode() == RightStickMode::Look ? "look"
++               : right_stick_mode() == RightStickMode::DPad ? "dpad"
++               : "off";
+     case Key::ControlsAutoFire: return auto_fire() ? "on" : "off";
+     case Key::ControlsAimSensitivity: {
+         const auto i = aim_sensitivity_index();
+@@ -78,6 +87,9 @@ std::string accessor(Key key) {
+     case Key::ControlsDeadzone: return std::to_string(stick_deadzone_percent());
+     case Key::ControlsRearTouch: return rear_touch() ? "on" : "off";
+     case Key::ControlsSwapTriggers: return swap_triggers() ? "on" : "off";
++    case Key::ControlsLeftTrigger: return settings().value(Key::ControlsLeftTrigger);
++    case Key::ControlsRightTrigger: return settings().value(Key::ControlsRightTrigger);
++    case Key::ControlsClicks: return settings().value(Key::ControlsClicks);
+     case Key::ControlsCamera: return native_camera() ? "native" : "classic";
+     case Key::Count: break;
+     }
+@@ -92,6 +104,7 @@ std::string expected(Key key, const std::string &value) {
+     case Key::GfxEffectsScale: return value;
+     case Key::PerfFrameCap: return value == "60" ? "16683" : value == "30" ? "33366" : "0";
+     case Key::PerfResolution: return "960x544";   // read from the value the run started with (restart needed)
++    case Key::ControlsCamera: return "native";    // read from the value the run started with (restart needed)
+     case Key::PerfThreadedRenderer: return value;
+     case Key::PerfCpuClock: return value;
+     case Key::PerfEnemyDensity: return value;
+diff --git a/tests/stubs/GLES2/gl2.h b/tests/stubs/GLES2/gl2.h
+index 5738137..a5872a0 100644
+--- a/tests/stubs/GLES2/gl2.h
++++ b/tests/stubs/GLES2/gl2.h
+@@ -12,6 +12,7 @@ typedef unsigned char GLubyte;
+ #define GL_TEXTURE_2D 0x0DE1
+ #define GL_RGBA 0x1908
+ #define GL_UNSIGNED_BYTE 0x1401
++#define GL_UNSIGNED_SHORT 0x1403
+ #define GL_EXTENSIONS 0x1F03
+ #define GL_DITHER 0x0BD0
+ #define GL_FRAMEBUFFER 0x8D40
+@@ -26,6 +27,7 @@ void glGenerateMipmap(GLenum target);
+ const GLubyte *glGetString(GLenum name);
+ void glDisable(GLenum cap);
+ void glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level);
++static inline void glDrawElements(GLenum, GLsizei, GLenum, const void *) {}
+ #ifdef __cplusplus
+ }
+ #endif
+-- 
+2.54.0
+
