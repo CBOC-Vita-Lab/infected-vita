@@ -35,6 +35,7 @@
 #include "app_stdio_lock.h"
 #include "app_status.h"
 #include "app_ui.h"
+#include "loading/loading_screen.hpp"
 #include "platform.h"
 #include "vita_diag_tstat.h"
 #include "vita_fasttls.h"
@@ -42,6 +43,7 @@
 #include "vita_runtime_fixes.h"
 
 #include "kernel/kernel.hpp"
+#include "infected_bot.hpp"
 #include "overlay/overlay_host.hpp"
 #include "perf/bringup_stats.hpp"
 #include "profile.hpp"
@@ -214,7 +216,7 @@ void guest_thread_main(void* arg) {
         portablekit::kernel().runtime().stop(run->error);
     }
 }
-// What the primitives the threads lean on cost on this console, measured once at start (config cost_probe=0: off). Each
+// What the primitives the threads lean on cost on this console, measured once at start (config cost_probe=1: on). Each
 // one is a system call or a lock on a hot path (a clock read per timed scope, a signal per queued job), so the numbers
 // say what a per-draw use of them costs. A few milliseconds in all.
 thread_local int t_probe = 0;
@@ -253,7 +255,7 @@ void log_platform_costs() {
 int main(int, char**) {
     infected_vfp_enable_ftz();
     plat::InitParams ip;
-    ip.set_max_clocks = false;      // after config.txt was read
+    ip.set_max_clocks = true;       // raise clocks immediately so early boot I/O & hashing run at max clocks
     plat::init(ip);
     plat::power_set_keep_awake_mode(plat::KeepAwakeMode::Active);   // guard cold boot & shader compile against 15.2s auto-suspend
     plat::logf("Infected for PS Vita | built " __DATE__ " " __TIME__ " | title %s | newlib heap %u MiB", INFECTED_VITA_TITLEID,
@@ -308,17 +310,18 @@ int main(int, char**) {
     plat::logf("cores: helper threads on core %d (core 3 %s)", plat::helper_core(), c3_ok ? "usable" : "not available");
     // The log is written by a thread of its own from here on (helper core, lowest priority); config.txt log_async=0 or log_sync=1 write in the caller.
     if (app::cfg_bool("log_async", true) && !app::cfg_bool("log_sync", false)) plat::log_async_start(plat::helper_core());
+    app::settings::log_non_default();
     // Suspend and resume: the power callback re-checks the clock, core 3, the audio port and the disc image after the console slept.
     if (app::cfg_bool("resume_handling", true)) plat::power_callbacks_start();
     app::diag::init();   // opt-in tstat=1 / sampler=1 (zero threads when off)
-    app::livearea_sync::sync();
+    app::livearea_sync::sync();   // skips automatically when art/livearea_autogen.stamp is present
     if (app::adhoc::enabled()) app::adhoc::init();
     plat::logf("power: sceKernelPowerTick %s (config.txt power_tick); audio fade %s, port retry %s (audio_fade, audio_retry); core-3 watchdog %s, %d probe tries",
                app::cfg_bool("power_tick", true) ? "keeps the screen awake" : "off", app::cfg_bool("audio_fade", true) ? "on" : "off",
                app::cfg_bool("audio_retry", true) ? "on" : "off", app::cfg_bool("core3_watchdog", true) ? "on" : "off", (int)app::cfg_int("core3_retries", 6));
 
-    if (app::cfg_bool("clocks", true)) plat::clocks_set_max();
-    if (app::cfg_bool("cost_probe", true)) log_platform_costs();
+    if (!ip.set_max_clocks && app::cfg_bool("clocks", true)) plat::clocks_set_max();
+    if (app::cfg_bool("cost_probe", false)) log_platform_costs();
     {
         // If a single-file VGXPACK1 shader pack is shipped in app0:shader_cache/shaders.vgxpack, vitaGL loads it directly
         // into RAM with zero SD churn; only copy loose shipped .gxp files when no shader pack is present.
@@ -334,8 +337,23 @@ int main(int, char**) {
         void* list = nullptr;
         size_t list_size = 0;
         if (plat::file_read_all(plat::Root::App, "shader_cache/variants.txt", &list, &list_size)) {
-            const bool written = plat::file_write_all(plat::Root::Data, "shader_cache/variants.txt", list, list_size);
-            plat::logf("shader cache: the shipped program list (%u bytes) %s", (unsigned)list_size, written ? "is in place" : "could NOT be written");
+            bool up_to_date = false;
+            const int64_t existing_sz = plat::file_size_of(plat::Root::Data, "shader_cache/variants.txt");
+            if (existing_sz >= 0 && static_cast<size_t>(existing_sz) == list_size) {
+                void* cur = nullptr;
+                size_t cur_size = 0;
+                if (plat::file_read_all(plat::Root::Data, "shader_cache/variants.txt", &cur, &cur_size)) {
+                    up_to_date = (cur_size == list_size && memcmp(list, cur, list_size) == 0);
+                    free(cur);
+                }
+            }
+            if (up_to_date) {
+                plat::logf("shader cache: program list (%u bytes) already up to date", (unsigned)list_size);
+            } else {
+                plat::dir_make(plat::Root::Data, "shader_cache");
+                const bool written = plat::file_write_all(plat::Root::Data, "shader_cache/variants.txt", list, list_size);
+                plat::logf("shader cache: the shipped program list (%u bytes) %s", (unsigned)list_size, written ? "is in place" : "could NOT be written");
+            }
             free(list);
         }
     }
@@ -347,6 +365,8 @@ int main(int, char**) {
     app::ui::init();
     app::ui::boot_title("Infected  (PS Vita port)");
     app::boot_art::load_cached();   // the disc's own picture behind the messages, when the last start made it
+    app::ui::loading_begin();       // the loading bar over it (PortableKit host/loading); ends at the game's first picture (ui_loading_bar=0: the old text screen)
+    app::ui::loading_phase("Getting ready", 0.0f, 0.03f, false, 2.0f);
     app::ui::boot_line("Starting...");
     app::install_retroflow_art();
     if (!plat::gl_shader_compiler_available()) {
@@ -383,6 +403,7 @@ int main(int, char**) {
 
     try {
         // ---- guest memory, runtime, executable
+        app::ui::loading_phase("Preparing memory", 0.14f, 0.16f, false, 2.0f);
         app::ui::boot_line("Allocating the 66 MiB guest arena");
         psprecomp::ArenaProvider provider;
         provider.allocate = &app::arena_allocate;
@@ -432,9 +453,11 @@ int main(int, char**) {
 
         aot_opts.enable_auto_hooks = app::cfg_bool("aot_auto_hooks", false);
         aot_opts.analysis.enable_auto_hooks = aot_opts.enable_auto_hooks;
+        aot_opts.auto_inflate_hooks = app::cfg_bool("aot_inflate_hook", true);
         aot_opts.enable_leaf_inlining = !app::cfg_bool("aot_no_inline", false);
         aot_opts.enable_rodata_folding = !app::cfg_bool("aot_no_rodata", false);
         aot_opts.enable_neon_vfpu = !app::cfg_bool("aot_no_neon_vfpu", false);
+        aot_opts.mutable_rodata_addrs = {0x08AD16F4u, 0x08ACDF30u, 0x08ACDF60u, 0x08ACDF98u};
 
         if (!app::cfg_bool("aot_no_hooks", false)) {
             aot_opts.hook_overrides.reserve(sizeof(kInfectedAotHooks) / sizeof(kInfectedAotHooks[0]));
@@ -446,33 +469,49 @@ int main(int, char**) {
         char profile_path[256];
         if (plat::file_exists(plat::Root::Data, "aot_profile.txt") &&
             plat::path_resolve(plat::Root::Data, "aot_profile.txt", profile_path, sizeof(profile_path))) {
-            aot_opts.profile = psprecomp::arm_aot::load_aot_profile(profile_path);
+            aot_opts.profile_path = profile_path;
         } else if (plat::file_exists(plat::Root::App, "aot_profile.txt") &&
                    plat::path_resolve(plat::Root::App, "aot_profile.txt", profile_path, sizeof(profile_path))) {
-            aot_opts.profile = psprecomp::arm_aot::load_aot_profile(profile_path);
+            aot_opts.profile_path = profile_path;
         }
-        if (!aot_opts.profile.empty()) {
-            plat::logf("[aot] loaded %u PGO heat entries from %s",
-                       (unsigned)aot_opts.profile.size(), profile_path);
+        if (!aot_opts.profile_path.empty()) {
+            plat::logf("[aot] PGO profile path: %s (parsed on cache miss)", aot_opts.profile_path.c_str());
         }
 
         std::uint32_t last_milestone = 0u;
-        aot_opts.progress_cb = [&last_milestone](std::uint32_t done, std::uint32_t total, const char* stage) {
+        aot_opts.progress_cb = [&last_milestone, compile_phase = false](std::uint32_t done, std::uint32_t total, const char* stage) mutable {
             const std::uint32_t milestone = done / 1000u;
-            if (done == 0u || done >= total || milestone != last_milestone) {
+            const bool log_now = done == 0u || done >= total || milestone != last_milestone;
+            if (log_now) {
                 last_milestone = milestone;
-                plat::logf("[aot] %s: %u / %u functions", stage ? stage : "compile",
-                           (unsigned)done, (unsigned)total);
-                if (total > 0u) {
-                    char label[96];
-                    snprintf(label, sizeof(label), "AOT %s: %u / %u",
-                             stage ? stage : "compile", (unsigned)done, (unsigned)total);
-                    app::ui::boot_progress(static_cast<float>(done) / static_cast<float>(total), label);
-                    app::ui::present();
+                plat::logf("[aot] %s: %u / %u functions", stage ? stage : "compile", (unsigned)done, (unsigned)total);
+            }
+            if (total == 0u) return;
+            if (app::ui::loading_active()) {
+                // The loading screen: a compile is on (a cached program never calls this). Real progress with a remaining-time estimate;
+                // it draws at most every 150 ms, whatever the call rate.
+                if (!compile_phase) {
+                    compile_phase = true;
+                    app::ui::loading_phase("Compiling for your Vita", 0.16f, 0.86f, true, 0.0f, "First start only. The result is saved for the next time.");
                 }
+                if (total <= 1u) {
+                    app::ui::loading_progress(0.01f, "Analysing the game's code");
+                } else {
+                    char a[24], b[24], detail[64];
+                    portablekit::loading::format_count(done, a, sizeof(a));
+                    portablekit::loading::format_count(total, b, sizeof(b));
+                    snprintf(detail, sizeof(detail), "%s / %s functions", a, b);
+                    app::ui::loading_progress(0.03f + 0.97f * static_cast<float>(done) / static_cast<float>(total), detail);
+                }
+            } else if (log_now) {
+                char label[96];
+                snprintf(label, sizeof(label), "AOT %s: %u / %u", stage ? stage : "compile", (unsigned)done, (unsigned)total);
+                app::ui::boot_progress(static_cast<float>(done) / static_cast<float>(total), label);
+                app::ui::present();
             }
         };
 
+        app::ui::loading_phase("Loading the game's compiled code", 0.16f, 0.86f, false, 4.0f);   // becomes "Compiling for your Vita" when a compile starts
         app::ui::boot_line("Compiling/loading on-device ARMv7 AOT code...");
         psprecomp::arm_aot::AotCompileStats aot_stats{};
         std::string aot_err;
@@ -521,6 +560,11 @@ int main(int, char**) {
         plat::path_resolve(plat::Root::Data, "ms0", ms0, sizeof(ms0));
         paths.memory_stick = ms0;
 
+#if defined(INFECTED_AOT_ONLY)
+        app::ui::loading_phase("Starting the system", 0.86f, 0.95f, false, 6.0f);
+#else
+        app::ui::loading_phase("Starting the system", 0.16f, 0.95f, false, 6.0f);   // static build: no compile phase
+#endif
         app::ui::boot_line("Installing the system (kernel, HLE, renderer)");
         portablekit::install_system(runtime, elf, paths);
         app::status::set_runtime(&runtime);
@@ -528,23 +572,35 @@ int main(int, char**) {
         if (mode == "play") app::bench_play_start();
         {
             static bool first_flip_seen = false;
+            static bool boot_healthy_marked = false;
             portablekit::kernel().add_vblank_hook([] {
-                if (!first_flip_seen && portablekit::bringup::flip_count() > 0) {
+                const uint64_t flips = portablekit::bringup::flip_count();
+                if (!first_flip_seen && flips > 0) {
                     first_flip_seen = true;
-                    app::boot_guard_mark_healthy();
                     app::ui::boot_hide();
                     plat::logf("first guest flip at %llu ms", (unsigned long long)(plat::now_us() / 1000));
                     plat::logf("%s", app::memory_line().c_str());
                 }
+                if (!boot_healthy_marked && flips >= 120) {
+                    boot_healthy_marked = true;
+                    app::boot_guard_mark_healthy();
+                }
             });
         }
-        // OLED-safe keep-awake: keep screen awake while actively running, allow OLED dimming when the overlay settings menu is open.
-        portablekit::kernel().add_vblank_hook([] {
-            const bool menu_open = portablekit::overlay_host::menu().is_open();
-            plat::power_set_keep_awake_mode(menu_open ? plat::KeepAwakeMode::Idle : plat::KeepAwakeMode::Active);
-            if (!menu_open) plat::power_tick(1000);
-        });
+        // OLED-safe keep-awake: keep Active only while loading or automated bot/pad-script is running;
+        // once in normal user play or overlay menu, set Idle so normal OLED burn-in dimming works.
+        {
+            const char* ps = getenv("INFECTED_PAD_SCRIPT");
+            static const bool kAutoInput = infected::bot::status().enabled || (ps != nullptr && ps[0] != '\0');
+            portablekit::kernel().add_vblank_hook([] {
+                const bool menu_open = portablekit::overlay_host::menu().is_open();
+                const bool keep_active = !menu_open && (app::ui::loading_active() || kAutoInput);
+                plat::power_set_keep_awake_mode(keep_active ? plat::KeepAwakeMode::Active : plat::KeepAwakeMode::Idle);
+                if (keep_active) plat::power_tick(1000);
+            });
+        }
         app::settings::install_appliers();   // perf.cpu_clock, display sync; the touch corner opens the menu
+        app::ui::loading_phase("Starting the game", 0.95f, 0.995f, false, 12.0f);
         app::ui::boot_line("Starting the game (%s)", portablekit::kernel().realtime() ? "realtime clock" : "virtual clock");
         plat::logf("%s", app::memory_line().c_str());
         plat::log_flush();

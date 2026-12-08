@@ -5,8 +5,11 @@
 
 #include <vitaGL.h>
 
+#include <atomic>
+
 #include "app_config.h"
 #include "font8x8_basic.h"
+#include "loading/loading_screen.hpp"
 #include "platform.h"
 
 namespace app::ui {
@@ -34,10 +37,46 @@ unsigned g_version = 1;         // bumped by every change of what the overlay sh
 bool g_composite = true;
 std::vector<uint32_t> g_art;     // the disc's own picture behind the boot screen (960x544), empty without
 int g_art_w = 0, g_art_h = 0, g_art_text_top = 0;
+portablekit::loading::Screen g_load;   // the loading screen (all access under g_mtx)
+bool g_load_enabled = true;            // ui_loading_bar
+std::atomic<int> g_own_swaps_pending{0};   // count of swaps queued by present(); any swap beyond this is the game's
+uint64_t g_pump_last_us = 0;
+
+double now_s() { return (double)plat::now_us() / 1e6; }
+constexpr uint64_t kPumpMinUs = 150000;
+
+// A swap that present() did not make is a game picture: the first one ends the loading screen (called with g_mtx held).
+void note_swap_locked() {
+    int pending = g_own_swaps_pending.load(std::memory_order_acquire);
+    while (pending > 0) {
+        if (g_own_swaps_pending.compare_exchange_weak(pending, pending - 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return;
+        }
+    }
+    if (!g_load_enabled) return;
+    if (g_load.visible()) g_load.on_game_present(now_s());
+}
+
+// Called with g_mtx held when the screen has ended: the picture's 2 MiB of heap come back for the game.
+void loading_ended_locked() {
+    if (!g_load.done() || !g_boot_visible) return;
+    g_boot_visible = false;
+    g_load.set_plate(nullptr, 0, 0, false);
+    if (!g_msg_on) std::vector<uint32_t>().swap(g_art);
+    g_version++;
+}
+
+bool loading_showing_locked() { return g_load_enabled && g_load.visible() && !g_msg_on; }
 
 unsigned overlay_version() {
     if (!g_mtx) return (g_msg_on || g_boot_visible || g_hud_on) ? g_version : 0;
     plat::mutex_lock(g_mtx);
+    note_swap_locked();
+    if (g_load_enabled) {
+        g_load.tick(now_s());
+        loading_ended_locked();
+    }
+    if (loading_showing_locked()) g_version++;   // it moves (spinner, sheen, fade): every swap draws a new picture
     const unsigned v = (g_msg_on || g_boot_visible || g_hud_on) ? g_version : 0;
     plat::mutex_unlock(g_mtx);
     return v;
@@ -105,6 +144,11 @@ void overlay(void* fbp, int w, int h, int pitch) {
     uint32_t* fb = (uint32_t*)fbp;
     if (!g_mtx) return;
     plat::mutex_lock(g_mtx);
+    if (!g_composite) {   // overlay=cpu: this callback is the swap; the GPU-composed overlay does the same in overlay_version()
+        note_swap_locked();
+        g_load.tick(now_s());
+        loading_ended_locked();
+    }
     if (g_msg_on) {
         if (art_fits(w, h)) {
             art_blit(fb, pitch, w, h);
@@ -134,6 +178,9 @@ void overlay(void* fbp, int w, int h, int pitch) {
             if (*p == '\n') p++;
         }
         text_draw(fb, pitch, w, h, 16, h - 36, g_msg_footer, kYellow, 2);
+    } else if (loading_showing_locked() && w == portablekit::loading::kW && h == portablekit::loading::kH &&
+               g_load.compose(fb, pitch, now_s(), g_composite)) {
+        // the loading screen (PortableKit): drawn into `fb` by compose()
     } else if (g_boot_visible && art_fits(w, h)) {
         // On the disc's own picture: the title under the logo, the last lines on a dark panel, the bar at the bottom.
         art_blit(fb, pitch, w, h);
@@ -200,6 +247,7 @@ void init() {
     const char* mode = cfg_get("overlay");
     const bool composite = !(mode && strcmp(mode, "cpu") == 0);
     g_composite = composite;
+    g_load_enabled = cfg_bool("ui_loading_bar", true);
     if (composite)
         plat::gl_set_overlay_composite(overlay, overlay_version);
     else
@@ -210,7 +258,8 @@ void boot_title(const char* title) {
     if (!g_mtx) return;
     plat::mutex_lock(g_mtx);
     snprintf(g_title, sizeof(g_title), "%s", title);
-    g_boot_visible = true;
+    g_load.set_title(title);
+    if (!(g_load_enabled && g_load.done())) g_boot_visible = true;   // after the loading screen's end the boot screen never returns
     g_version++;
     plat::mutex_unlock(g_mtx);
 }
@@ -223,7 +272,13 @@ void boot_line(const char* fmt, ...) {
     va_end(ap);
     plat::logf("boot: %s", buf);
     line_add(buf);
-    if (plat::gl_is_ready()) present();
+    bool present_text = false;
+    if (g_mtx) {
+        plat::mutex_lock(g_mtx);
+        present_text = g_boot_visible && !loading_showing_locked();
+        plat::mutex_unlock(g_mtx);
+    }
+    if (present_text && plat::gl_is_ready()) present();   // never a cleared frame over a running game or when loading bar hides text
 }
 
 void boot_progress(float fraction, const char* label) {
@@ -242,19 +297,98 @@ void set_art(std::vector<uint32_t>&& pixels, int w, int h, int text_top) {
     g_art_w = w;
     g_art_h = h;
     g_art_text_top = text_top;
+    g_load.set_plate(g_art.data(), w, h, true);
     g_version++;
     plat::mutex_unlock(g_mtx);
-    if (plat::gl_is_ready()) present();
+    // Not drawn here while the loading screen has not begun (the legacy text screen would flash); loading_begin() draws.
+    if (g_boot_visible && (!g_load_enabled || g_load.visible()) && plat::gl_is_ready()) present();
 }
 
 void boot_hide() {
     if (!g_mtx) return;
     plat::mutex_lock(g_mtx);
-    g_boot_visible = false;
-    if (!g_msg_on) std::vector<uint32_t>().swap(g_art);   // the 2 MiB of heap come back for the game
+    if (g_load_enabled && g_load.visible()) {
+        g_load.on_game_present(now_s());   // the bar runs out, the picture fades; overlay_version() frees it at the end
+    } else if (g_load_enabled && !g_load.done() && g_boot_visible) {
+        g_load.on_game_present(now_s());   // never begun: it never will
+        loading_ended_locked();
+    } else if (!g_load_enabled) {
+        g_boot_visible = false;
+        if (!g_msg_on) std::vector<uint32_t>().swap(g_art);   // the 2 MiB of heap come back for the game
+    }
     g_progress = -1.0f;
     g_version++;
     plat::mutex_unlock(g_mtx);
+}
+
+void loading_begin() {
+    if (!g_mtx) g_mtx = plat::mutex_create("ui");
+    plat::mutex_lock(g_mtx);
+    bool began = false;
+    if (g_load_enabled) {
+        began = g_load.begin(now_s());
+        if (began) {
+            g_boot_visible = true;
+            g_pump_last_us = plat::now_us();
+        } else if (g_load.machine().late_attempt()) {
+            plat::logf("loading screen: asked to begin after it ended; ignored (it never comes back)");
+        }
+    }
+    g_version++;
+    plat::mutex_unlock(g_mtx);
+    if (began && plat::gl_is_ready()) present();
+}
+
+void loading_phase(const char* caption, float from, float to, bool eta, float creep_tau_s, const char* footer) {
+    plat::logf("loading: %s (%.0f%%..%.0f%%)", caption ? caption : "", from * 100.0f, to * 100.0f);
+    if (!g_mtx || !g_load_enabled) return;
+    plat::mutex_lock(g_mtx);
+    portablekit::loading::PhaseSpec spec;
+    spec.caption = caption;
+    spec.from = from;
+    spec.to = to;
+    spec.eta = eta;
+    spec.creep_tau_s = creep_tau_s;
+    spec.footer = footer;
+    g_load.set_phase(spec, now_s());
+    const bool show = g_load.visible();
+    g_version++;
+    plat::mutex_unlock(g_mtx);
+    if (show && plat::gl_is_ready()) {
+        const uint64_t t = plat::now_us();
+        if (t - g_pump_last_us >= kPumpMinUs) {
+            g_pump_last_us = t;
+            present();
+        }
+    }
+}
+
+void loading_progress(float local, const char* detail) {
+    if (!g_mtx || !g_load_enabled) return;
+    plat::mutex_lock(g_mtx);
+    g_load.set_progress(local, detail, now_s());
+    plat::mutex_unlock(g_mtx);
+    loading_pump();
+}
+
+void loading_pump() {
+    if (!g_mtx || !g_load_enabled || !plat::gl_is_ready()) return;
+    const uint64_t t = plat::now_us();
+    if (t - g_pump_last_us < kPumpMinUs) return;
+    plat::mutex_lock(g_mtx);
+    const bool show = g_load.visible() && !g_msg_on;
+    plat::mutex_unlock(g_mtx);
+    if (!show) return;
+    g_pump_last_us = t;
+    present();
+}
+
+bool loading_active() {
+    if (!g_mtx || !g_load_enabled) return false;
+    plat::mutex_lock(g_mtx);
+    const bool v = g_load.visible();
+    plat::mutex_unlock(g_mtx);
+    return v;
 }
 
 void hud_set(const char* line1, const char* line2) {
@@ -297,6 +431,7 @@ void present() {
     glDisable(GL_SCISSOR_TEST);
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    g_own_swaps_pending.fetch_add(1, std::memory_order_acq_rel);
     plat::gl_swap();
 }
 

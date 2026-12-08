@@ -12,7 +12,7 @@
 //       - reent-8 singly linked list walk matches pthread_getspecific() for set/unset/cleared keys on both threads
 //       - GCC 15 libgcc emutls OS key is learned live (accepting ASLR keys with bit 31 set: key != 0 && key != 0xffffffff)
 //         and verified on both first-touch allocation and fast-path lookup
-//   * Atomic single-word gate (infected_fast_tls_word = offset | 1) and separate acquire/release g_emu_ready gate.
+//   * Atomic single-word gates: infected_fast_tls_word (= offset | 1) and g_emu_gate (= emu_key; 0 = off).
 //   * Kill switch: INFECTED_FAST_TLS=0 or config.txt fast_tls=0; verify mode: INFECTED_FAST_TLS_VERIFY=1.
 #if defined(__vita__)
 
@@ -48,6 +48,11 @@ volatile uintptr_t infected_fast_tls_word = 0;
 static uintptr_t g_saved_word = 0;
 static uint32_t g_emu_key = 0;
 static uint8_t g_emu_ready = 0;
+// The emutls gate as ONE word: the libgcc emutls OS key while the fast path is on, 0 while it is off (a key is never 0, see init).
+// __wrap___emutls_get_address reads only this (relaxed): the key travels in the word that says "ready", so no ordering between two
+// variables is needed and the acquire load of g_emu_ready, a `dmb ish` (33 ns measured on the console) on EVERY thread_local access,
+// goes. g_emu_ready / g_emu_key stay as the bookkeeping the status functions report.
+static volatile uint32_t g_emu_gate = 0;
 static uint8_t g_saved_emu_ready = 0;
 static volatile int g_status = 0;
 static volatile int g_emu_on = 0;
@@ -151,10 +156,9 @@ void* __wrap_pte_osTlsGetValue(unsigned int key) {
 }
 
 void* __wrap___emutls_get_address(void* obj) {
-    const uint8_t ready = __atomic_load_n(&g_emu_ready, __ATOMIC_ACQUIRE);
+    const uint32_t ek = __atomic_load_n(&g_emu_gate, __ATOMIC_RELAXED);
     const uintptr_t f = __atomic_load_n(&infected_fast_tls_word, __ATOMIC_RELAXED);
-    if (__builtin_expect(ready != 0u && f != 0, 1)) {
-        const uint32_t ek = __atomic_load_n(&g_emu_key, __ATOMIC_RELAXED);
+    if (__builtin_expect(ek != 0u && f != 0, 1)) {
         struct _reent* r = fast_reent_from(f);
         if (__builtin_expect(r != NULL, 1)) {
             const size_t offset = ((const size_t*)obj)[2];
@@ -289,6 +293,7 @@ void infected_fast_tls_stats(unsigned long* getreent, unsigned long* pte,
 
 void infected_fast_tls_set_enabled(int enabled) {
     if (!enabled) {
+        __atomic_store_n(&g_emu_gate, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&g_emu_ready, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&infected_fast_tls_word, 0, __ATOMIC_RELEASE);
         g_emu_on = 0;
@@ -303,6 +308,7 @@ void infected_fast_tls_set_enabled(int enabled) {
     if (g_saved_word != 0) {
         __atomic_store_n(&infected_fast_tls_word, g_saved_word, __ATOMIC_RELEASE);
         __atomic_store_n(&g_emu_ready, g_saved_emu_ready, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_emu_gate, g_saved_emu_ready ? g_emu_key : 0u, __ATOMIC_RELEASE);
         g_emu_on = g_saved_emu_ready ? 1 : 0;
         g_status = 1;
         g_reason = "";
@@ -408,6 +414,7 @@ void infected_fast_tls_init(void) {
     if (seen == 1u && again_b == real_b && emu_key != 0u && emu_key != 0xffffffffu) {
         __atomic_store_n(&g_emu_key, emu_key, __ATOMIC_RELAXED);
         __atomic_store_n(&g_emu_ready, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_emu_gate, emu_key, __ATOMIC_RELEASE);
         int* const c1 = probe_c();
         *c1 = 33;
         int* const c2 = probe_c();
@@ -416,6 +423,7 @@ void infected_fast_tls_init(void) {
             c1 != NULL && c1 == c2 && c1 != real_a && c1 != real_b && *c2 == 33) {
             emu_ok = 1;
         } else {
+            __atomic_store_n(&g_emu_gate, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&g_emu_ready, 0u, __ATOMIC_RELEASE);
         }
     }

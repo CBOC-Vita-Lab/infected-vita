@@ -52,6 +52,7 @@ struct SyncFs {
     bool (*read_stamp)(void* ctx, std::vector<uint8_t>* out) = nullptr;
     bool (*write_stamp)(void* ctx, const uint8_t* data, size_t size) = nullptr;
     void (*log)(void* ctx, const char* msg) = nullptr;
+    bool (*file_size)(void* ctx, const char* path, uint64_t* out_size) = nullptr;
 };
 
 // Standard IEEE 802.3 CRC-32.

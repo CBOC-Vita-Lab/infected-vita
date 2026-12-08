@@ -375,6 +375,9 @@ void core3_unlock_allow(bool) {}
 bool core3_usable() { return false; }
 int helper_core() { return 2; }
 void core3_retry_set(int) {}
+void thread_register_self(const char*) {}
+int thread_snapshot(ThreadSnap*, int) { return 0; }
+bool file_write_sync(const char*, const char*, size_t, bool) { return false; }
 bool core3_reprobe() { return false; }
 Core3Stats core3_stats() { return Core3Stats(); }
 void core3_watch_set(bool) {}

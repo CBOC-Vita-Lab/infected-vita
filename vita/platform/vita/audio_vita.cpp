@@ -3,6 +3,7 @@
 // SDK facts (psp2/audioout.h, FW 3.60 documentation): MAIN requires 48000 Hz; BGM/VOICE accept every SceAudioOutSampleRate
 // (incl. 44100) except 44184; len must be a multiple of SCE_AUDIO_MIN_LEN (64) and <= SCE_AUDIO_MAX_LEN (65472).
 #include "../platform.h"
+#include "../progress_beat.h"
 #include "../audio_rate.h"
 #include "../audio_resample.h"
 #include "../retry.h"
@@ -283,7 +284,9 @@ void pump_main(void*) {
         int rc = -1;
         if (g.port >= 0) {
             submitted = true;
+            beat(kBeatAudio, "audio-out");
             rc = sceAudioOutOutput(g.port, out);
+            beat(kBeatAudio, "audio-done");
         }
         uint64_t done = now_us();
         uint32_t dt = (uint32_t)(done - t0);

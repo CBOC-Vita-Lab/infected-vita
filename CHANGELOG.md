@@ -1,5 +1,32 @@
 # What's New
 
+## Version 2.1 (Unreleased — Offline-Verified, Pending Real-Vita Hardware Soak)
+
+**Controls reliability fixes, major boot & mission load-time reductions, cross-port performance/stability upgrades, and automatic on-Vita LiveArea & Home-screen bubble branding.**
+
+### Controls & Input Fixes
+- **Fail-Safe Twin-Stick Drive (`infected_controls`, `app_platform_hooks`):** Only zeroes the PSP analog stick when the twin-stick hook has actively driven the player within the last 2 frames / 250 ms (using Vita monotonic `fast_clock` instead of `gettimeofday`), immediately clearing drive freshness on pause/cutscene/lock-on so movement can never lock up.
+- **10-Step Aim Sensitivity Curve:** Fixed sensitivity indexing to match PortableKit's 10-step `controls.aim_sensitivity` (`1`–`10`, `95–405 deg/s`) instead of clamping `5`–`10` back down.
+- **Resilient Hook Install & AOT `.rodata` Protection:** `controls::install()` no longer aborts if an optional helper is missing from the lean table (falls back to `pk_guest_call`), and AOT analysis excludes patched vtable slots (`mutable_rodata_addrs`) and `R_MIPS_32` sites from `.rodata` constant folding.
+- **Handheld + Paired DS3/DS4 (`ds4vita`) & `SCE_CTRL_INTERCEPTED` Fixes:** Paired DS3/DS4 controllers on ports `1..4` are no longer starved by an idle handheld port `0`; removed `PAD_HOME` (`SCE_CTRL_PSBUTTON == SCE_CTRL_INTERCEPTED`) instant-quit so Quick Menu / plugins never exit the game; raised SELECT map-tap window to `500 ms`; eliminated ~20 MiB `direct_functions_` table expansion for sentinel hook addresses (`< 0x08800000`).
+
+### Boot & In-Game Load-Time Optimizations
+- **In-Game Mission Loading (`fast_loading` in `ClockMode::Realtime` + Native Inflate + `IsoReadCache`):**
+  - Enabled `fast_loading` in `ClockMode::Realtime` via monotonic `fast_load_offset_us_` and bypassed `sceDisplaySetFrameBuf`'s `flip_limit_us()` throttle while silent disc loads are active.
+  - Added opt-in AOT `auto_inflate_hooks` (`raw_inflate` + guarded `zlib_uncompress`) to accelerate `.stream.zpm` level decompression with native ARMv7 `fastinflate`.
+  - Raised `IsoReadCache` bypass threshold to `4 MiB`, enabled immediate 2-block speculative prefetch for `>= 16 KiB` sequential reads, coalesced up to 4 contiguous blocks (`256 KiB`) per `sceIoPread`, and added `64 KiB` host buffering for `ms0:` file I/O.
+- **Warm-Boot Speedups:**
+  - Enabled max clocks early in `plat::init()` (with PSVshellPlus `500 MHz` downclock guard), deferred settings logging until after `log_async_start()`, made `cost_probe` opt-in, consolidated migration markers, and skipped rewriting unchanged `variants.txt`.
+  - Upgraded `PKAOT001` cache loading to direct `sceIoRead`, slicing-by-8 CRC32, in-place relocation, and lazy `aot_profile.txt` parsing on cache miss only.
+  - Eliminated duplicate ISO9660 directory scans and warm-boot `BOOT.BIN` SHA-256 / `boot_art` PNG re-hashing via ISO `(size, mtime)` stamps, made `sha256_bytes()` zero-copy, fast-skipped unchanged `app_livearea_sync` assets with table-driven CRC32, and eliminated redundant vsynced `present()` calls in `app_ui` during loading screens.
+
+### On-Vita Auto-LiveArea & Cross-Port Performance / Stability Upgrades
+- **Automatic On-Vita LiveArea & Home-Screen Bubble Branding (`psp_livearea_autogen`):** Zero-PC AOT VPKs now automatically extract `ICON0.PNG` / `PIC1.PNG` / `PIC0.PNG` from `Infected.iso` on first boot, compose palette-indexed Vita bubble/LiveArea PNGs + `template.xml`, update `ur0:appmeta/<TITLE_ID>/`, and call `ScePromoterUtil` (while preserving user custom art and skipping in `< 1 ms` on warm boots).
+- **PortableKit Framework Sync (Patches `0099`–`0100`):** Brings in `fast_clock`, `fast_wait` (with `PORTABLEKIT_FAST_WAITS_FRAME_CAP=1` and `cap_last` drift fix), AOT VFPU register cache, `sceGeBreak`/`Continue` sub-interrupts, native loading bar (with `overlay=cpu` early-dismiss fix), hardware movie decode scaffolding (`movie_hwdec=0` default), MC3 CPU-movie sharp-resolve & in-bounds RT matching fixes, `64 MiB` offscreen RT budget eviction, `walker-1207b` GE walker optimizations (single-thread `placement_memo`, hoisted peek, inlined matrix store), ATRAC `AheadWorker` shutdown drain/join, scrolling Settings overlay (`MORE ^/v` for 10-row pages), and restored proven v2.0 graphics defaults (`gfx.sharpen=0`, `movie_filter=sharp`, `image_filter=smooth`).
+- **ARMv7 Hot-Path & Platform Hardening:** Replaced per-draw/per-syscall 64-bit `ldrexd`/`strexd` atomics in `GeWorker`, `SplitRenderer`, and `app_status` with 32-bit atomics; removed guarded function-local statics in `frame_stats`; added uncached-VRAM guard and `:256` aligned NEON streaming stores in `vita_neon_memops`; added Core 3 unreaped probe thread cleanup, OLED-safe `power_tick`, `[pace1]` hitch profiler, safe opt-in watchdog dump defaults (`freeze_secs=10`, `freeze_dump=0`), and Galaxy/VitAdhoc Ad-Hoc reliability fixes.
+
+---
+
 ## Version 2.0 — The 60 FPS, 2× Hardware MSAA, Twin-Stick & Zero-PC AOT Release
 
 **Nearly double the frame rate at native `960×544` with `2× Hardware MSAA`, true Twin-Stick shooter controls, real-Vita PGO in `infected-build`, and a brand-new reusable Zero-PC On-Vita ARMv7+NEON AOT compiler.**

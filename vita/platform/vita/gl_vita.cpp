@@ -1,5 +1,6 @@
 // platform/vita/gl_vita.cpp - GL context via vitaGL (see /VITAGL_NOTES.md for the reasoning behind every setting).
 #include "../platform.h"
+#include "../progress_beat.h"
 
 #include <atomic>
 #include <stdio.h>
@@ -269,6 +270,12 @@ bool g_have_vcount = false;
 // The 10 second histogram of the log.
 uint64_t g_pace_window[5] = {};
 uint64_t g_pace_window_start_us = 0;
+// One second window, logged ([pace1]) only when an actual hitch occurred (3+ vblanks, >=40 ms interval, or non-2-vblank
+// pacing at swap interval 2): smooth 60 fps stays silent, so every line is a real stutter with vglSwapBuffers stall ms.
+uint64_t g_p1_bins[5] = {};
+// How long the GL thread sat in vglSwapBuffers (the display queue full: waiting for a buffer to come free), in the [pace1] line.
+uint64_t g_swap_sum_us = 0, g_swap_max_us = 0, g_swap_n = 0;
+uint64_t g_p1_start_us = 0, g_p1_last_us = 0, g_p1_min_us = ~0ull, g_p1_max_us = 0;
 
 void apply_pending_interval() {
     const int want = g_wanted_interval.exchange(-1, std::memory_order_acq_rel);
@@ -286,11 +293,36 @@ void pace_note() {
         const int bin = d >= 4 ? 4 : (int)d;
         g_bins[bin].fetch_add(1, std::memory_order_relaxed);
         g_pace_window[bin]++;
+        g_p1_bins[bin]++;
     } else {
         g_pace_window_start_us = t;
     }
     g_last_vcount = vc;
     g_have_vcount = true;
+    if (g_p1_start_us == 0) g_p1_start_us = t;
+    if (g_p1_last_us != 0) {
+        const uint64_t dt = t - g_p1_last_us;
+        g_p1_min_us = dt < g_p1_min_us ? dt : g_p1_min_us;
+        g_p1_max_us = dt > g_p1_max_us ? dt : g_p1_max_us;
+    }
+    g_p1_last_us = t;
+    if (t - g_p1_start_us >= 1000000ull) {
+        const int interval = g_present_interval.load(std::memory_order_relaxed);
+        const bool hitch = (g_p1_bins[3] || g_p1_bins[4] || g_p1_max_us >= 40000ull) ||
+                           (interval == 2 && (g_p1_bins[0] || g_p1_bins[1] || g_p1_bins[3] || g_p1_bins[4]));
+        if (hitch) {
+            logf("[pace1] %.2fs: vblanks between presents 0:%llu 1:%llu 2:%llu 3:%llu 4+:%llu, present interval min %.1f max %.1f ms | vglSwapBuffers mean %.1f max %.1f ms",
+                 (t - g_p1_start_us) / 1e6, (unsigned long long)g_p1_bins[0], (unsigned long long)g_p1_bins[1],
+                 (unsigned long long)g_p1_bins[2], (unsigned long long)g_p1_bins[3], (unsigned long long)g_p1_bins[4],
+                 g_p1_min_us == ~0ull ? 0.0 : g_p1_min_us / 1000.0, g_p1_max_us / 1000.0,
+                 g_swap_n ? g_swap_sum_us / 1000.0 / (double)g_swap_n : 0.0, g_swap_max_us / 1000.0);
+        }
+        for (uint64_t& b : g_p1_bins) b = 0;
+        g_swap_sum_us = g_swap_max_us = g_swap_n = 0;
+        g_p1_start_us = t;
+        g_p1_min_us = ~0ull;
+        g_p1_max_us = 0;
+    }
     if (t - g_pace_window_start_us >= 10000000ull) {
         const uint64_t n = g_pace_window[0] + g_pace_window[1] + g_pace_window[2] + g_pace_window[3] + g_pace_window[4];
         const double vblanks = (double)(g_pace_window[1] + 2 * g_pace_window[2] + 3 * g_pace_window[3]) + 4.0 * (double)g_pace_window[4];
@@ -307,7 +339,16 @@ void pace_note() {
 void gl_swap() {
     apply_pending_interval();
     if (g_comp_draw) composite_overlay();
+    const uint64_t swap_t0 = now_us();
+    beat(kBeatGlSwap, "swap");
     vglSwapBuffers(GL_FALSE);
+    beat(kBeatGlSwap, "swapped");
+    {
+        const uint64_t d = now_us() - swap_t0;
+        g_swap_sum_us += d;
+        g_swap_n++;
+        if (d > g_swap_max_us) g_swap_max_us = d;
+    }
     pace_note();   // after the swap returned: with the display queue full that is when a buffer came free, i.e. the display's beat
 }
 void gl_set_vsync(bool on) { gl_set_present_interval(on ? 1 : 0); }

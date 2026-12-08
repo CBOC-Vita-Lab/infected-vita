@@ -138,6 +138,7 @@ set(_pk_hot_general
   "${PK}/host/audio/atrac_decoder.cpp")
 set(_pk_hot_single_owner
   "${PK}/host/gpu/ge_state.cpp"
+  "${PK}/host/gpu/ge_capture.cpp"
   "${PK}/host/gpu/split_renderer.cpp"
   "${PK}/host/audio/sas_core.cpp"
   "${PK}/host/audio/audio_sink.cpp")
@@ -189,9 +190,11 @@ set(APP_SOURCES
   src/app_platform_hooks.cpp
   src/app_settings.cpp
   src/app_hd_movie.cpp
+  src/app_movie_hwdec.cpp
   src/app_iso.cpp
   src/app_boot_art.cpp
   src/boot_art_core.cpp
+  src/psp_livearea_autogen.cpp
   src/app_install.cpp
   src/app_bench.cpp
   src/sha256_stream.cpp
@@ -216,6 +219,11 @@ set_source_files_properties(
 set_source_files_properties(
   src/vita_neon_memops.cpp
   PROPERTIES COMPILE_OPTIONS "-O3;-fno-exceptions;-fno-unwind-tables;-fno-asynchronous-unwind-tables")
+
+# The PortableKit loading screen (host/loading): the bar, the plate from the disc's art, the one-way state machine.
+list(APPEND APP_SOURCES "${PK}/host/loading/loading_screen.cpp" "${PK}/host/loading/loading_art.cpp")
+set_source_files_properties(src/psp_livearea_autogen.cpp src/app_iso.cpp PROPERTIES COMPILE_DEFINITIONS "PSP_LIVEAREA_WITH_ISO=1")
+set_property(SOURCE ${APP_SOURCES} APPEND PROPERTY COMPILE_OPTIONS "-fno-unwind-tables;-fno-asynchronous-unwind-tables")
 
 set(_app_pgo_opts)
 if(INFECTED_PGO STREQUAL "GEN")
@@ -259,6 +267,8 @@ if(NOT INFECTED_NO_GL)
     "${PK}/host/gpu/renderer.cpp"
     src/gl_platform_vita.cpp
     PROPERTIES COMPILE_OPTIONS "${_gl_hot_opts}")
+  set_source_files_properties("${PK}/host/gpu/hd_upscale.cpp" TARGET_DIRECTORY pk_runtime PROPERTIES COMPILE_OPTIONS "${_gl_hot_opts}")
+  set_property(SOURCE ${GL_SOURCES} APPEND PROPERTY COMPILE_OPTIONS "-fno-unwind-tables;-fno-asynchronous-unwind-tables")
 endif()
 
 # renderer.cpp's default_window_title() reads this generated header (portablekit_add_game makes it for the desktop port)
@@ -497,6 +507,7 @@ target_link_libraries(infected PRIVATE
   ScePower_stub
   SceSysmodule_stub
   SceVideodec_stub
+  SceSysmem_stub
   SceCommonDialog_stub
   SceNet_stub
   SceNetCtl_stub
@@ -504,6 +515,7 @@ target_link_libraries(infected PRIVATE
   SceNetAdhocMatching_stub
   SceAppMgr_stub
   SceAppUtil_stub
+  ScePromoterUtil_stub_weak
   SceKernelModulemgr_stub
   SceKernelDmacMgr_stub
   SceIofilemgr_stub

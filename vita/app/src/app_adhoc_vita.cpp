@@ -10,6 +10,8 @@
 #include "platform.h"
 
 #if defined(__vita__)
+#include <psp2/appmgr.h>
+#include <psp2/apputil.h>
 #include <psp2/common_dialog.h>
 #include <psp2/gxm.h>
 #include <psp2/net/adhoc_matching.h>
@@ -19,6 +21,7 @@
 #include <psp2/pspnet_adhoc.h>
 #include <psp2/pspnet_adhocctl.h>
 #include <psp2/sysmodule.h>
+#include <psp2/system_param.h>
 #endif
 
 #ifndef INFECTED_VITA_TITLEID
@@ -81,15 +84,18 @@ struct State {
     std::atomic<uint32_t> tx_fail{0};
     std::atomic<uint32_t> rx_pkts{0};
     std::atomic<uint32_t> rx_err{0};
+    std::atomic<uint32_t> rx_err_run{0};
     std::atomic<uint32_t> bcast_calls{0};
     std::atomic<uint32_t> bcast_unicast{0};
 };
 
 State g_st;
 plat::Mutex* g_lock = nullptr;
+plat::Mutex* g_slots_lock = nullptr;
 
 void ensure_lock() {
     if (!g_lock) g_lock = plat::mutex_create("app_adhoc");
+    if (!g_slots_lock) g_slots_lock = plat::mutex_create("app_adhoc_slots");
 }
 
 struct LockGuard {
@@ -134,10 +140,74 @@ void untrack_pdp(int id) {
 // Kept in static BSS because sceNetCheckDialogInit seals the block with its address.
 SceNetCheckDialogParam g_dlg_param;
 SceNetAdhocctlGroupName g_dlg_group;
+bool g_apputil_ready = false;
+bool g_dlg_cfg_ready = false;
+
+bool query_running_title_id(char out[10]) {
+    out[0] = '\0';
+    char t[16]{};
+    if (sceAppMgrAppParamGetString(0, 12, t, sizeof(t)) >= 0 && strlen(t) == 9) {
+        memcpy(out, t, 10);
+        return true;
+    }
+    return false;
+}
+
+bool ensure_common_dialog_configured() {
+    if (!g_apputil_ready) {
+        SceAppUtilInitParam init{};
+        SceAppUtilBootParam boot{};
+        const int rc = sceAppUtilInit(&init, &boot);
+        if (rc >= 0 || (uint32_t)rc == (uint32_t)SCE_APPUTIL_ERROR_BUSY) {
+            g_apputil_ready = true;
+        } else {
+            plat::logf("adhoc: sceAppUtilInit failed (0x%08X)", (unsigned)rc);
+            g_st.last_sce.store((uint32_t)rc, std::memory_order_relaxed);
+            return false;
+        }
+    }
+    if (!g_dlg_cfg_ready) {
+        SceCommonDialogConfigParam config{};
+        sceCommonDialogConfigParamInit(&config);
+        int lang = -1, enter = -1;
+        if (sceAppUtilSystemParamGetInt(SCE_SYSTEM_PARAM_ID_LANG, &lang) >= 0) {
+            config.language = static_cast<SceSystemParamLang>(lang);
+        }
+        if (sceAppUtilSystemParamGetInt(SCE_SYSTEM_PARAM_ID_ENTER_BUTTON, &enter) >= 0) {
+            config.enterButtonAssign = static_cast<SceSystemParamEnterButtonAssign>(enter);
+        }
+        int rc = sceCommonDialogSetConfigParam(&config);
+        if (rc < 0 && (lang >= 0 || enter >= 0)) {
+            sceCommonDialogConfigParamInit(&config);
+            const int second = sceCommonDialogSetConfigParam(&config);
+            if (second >= 0) rc = second;
+        }
+        if (rc >= 0) {
+            g_dlg_cfg_ready = true;
+        } else {
+            plat::logf("adhoc: sceCommonDialogSetConfigParam failed (0x%08X)", (unsigned)rc);
+            g_st.last_sce.store((uint32_t)rc, std::memory_order_relaxed);
+            return false;
+        }
+    }
+    return true;
+}
+
+template <typename Fn>
+void soft_teardown(const char* what, Fn&& fn) {
+    int rc = 0;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        rc = fn();
+        if (rc >= 0) return;
+        if (attempt + 1 < 3) plat::sleep_us(20000);
+    }
+    plat::logf("adhoc: %s failed 0x%08X after 3 tries: continuing teardown", what, (unsigned)rc);
+}
 
 void matching_trampoline(int id, int type, SceNetInAddr* addr, SceSize opt_len, void* opt) {
     MatchingHandler cb = nullptr;
     void* user = nullptr;
+    if (g_slots_lock) plat::mutex_lock(g_slots_lock);
     for (const MatchingSlot& s : g_st.matching_slots) {
         if (s.id == id) {
             cb = s.cb;
@@ -145,6 +215,7 @@ void matching_trampoline(int id, int type, SceNetInAddr* addr, SceSize opt_len, 
             break;
         }
     }
+    if (g_slots_lock) plat::mutex_unlock(g_slots_lock);
     if (cb) {
         const uint32_t ipv4 = addr ? (uint32_t)addr->s_addr : 0u;
         cb(id, type, ipv4, (size_t)opt_len, opt, user);
@@ -180,6 +251,10 @@ int query_peers_locked(PeerInfo* out, int max_peers) {
         g_st.last_sce.store((uint32_t)rc, std::memory_order_relaxed);
         return -1;
     }
+    if (bytes < 0 || bytes > (int)sizeof(raw) || (bytes % (int)sizeof(raw[0])) != 0) {
+        plat::logf("adhoc: sceNetAdhocctlGetPeerList returned invalid size %d", bytes);
+        return -1;
+    }
     int count = bytes / (int)sizeof(raw[0]);
     if (count > kMaxPeers) count = kMaxPeers;
     if (max_peers > 0 && count > max_peers) count = max_peers;
@@ -210,55 +285,66 @@ void shutdown_locked() {
     // Close any lingering PDP sockets first.
     for (int& id : g_st.pdp_ids) {
         if (id >= 0) {
-            sceNetAdhocPdpDelete(id, 0);
+            const int del_id = id;
+            soft_teardown("sceNetAdhocPdpDelete", [&] { return sceNetAdhocPdpDelete(del_id, 0); });
             id = -1;
         }
     }
 
     if (g_st.dlg_open) {
         sceNetCheckDialogAbort();
-        sceNetCheckDialogTerm();
+        soft_teardown("sceNetCheckDialogTerm", [] { return sceNetCheckDialogTerm(); });
         g_st.dlg_open = false;
     }
     g_st.dlg_state = DialogState::Idle;
 
     if (g_st.cell_joined) {
-        sceNetCtlAdhocDisconnect();
+        soft_teardown("sceNetCtlAdhocDisconnect", [] { return sceNetCtlAdhocDisconnect(); });
         g_st.cell_joined = false;
     }
 
     for (MatchingSlot& s : g_st.matching_slots) {
         if (s.id >= 0) {
-            sceNetAdhocMatchingStop(s.id);
-            sceNetAdhocMatchingDelete(s.id);
+            const int mid = s.id;
+            if (g_slots_lock) plat::mutex_lock(g_slots_lock);
             s.id = -1;
             s.cb = nullptr;
             s.user = nullptr;
+            if (g_slots_lock) plat::mutex_unlock(g_slots_lock);
+            soft_teardown("sceNetAdhocMatchingStop", [&] { return sceNetAdhocMatchingStop(mid); });
+            soft_teardown("sceNetAdhocMatchingDelete", [&] { return sceNetAdhocMatchingDelete(mid); });
         }
     }
     if (g_st.matching_ours) {
-        sceNetAdhocMatchingTerm();
+        soft_teardown("sceNetAdhocMatchingTerm", [] { return sceNetAdhocMatchingTerm(); });
         g_st.matching_ours = false;
     }
     free(g_st.matching_pool);
     g_st.matching_pool = nullptr;
     if (g_st.mod_matching_ours) {
-        sceSysmoduleUnloadModule(SCE_SYSMODULE_NET_ADHOC_MATCHING);
+        soft_teardown("sceSysmoduleUnloadModule(ADHOC_MATCHING)",
+                      [] { return sceSysmoduleUnloadModule(SCE_SYSMODULE_NET_ADHOC_MATCHING); });
         g_st.mod_matching_ours = false;
     }
 
-    if (g_st.level >= LVL_CTL && g_st.ctl_ours) sceNetAdhocctlTerm();
-    if (g_st.level >= LVL_ADHOC && g_st.adhoc_ours) sceNetAdhocTerm();
-    if (g_st.level >= LVL_NETCTL && g_st.netctl_ours) sceNetCtlTerm();
+    if (g_st.level >= LVL_CTL && g_st.ctl_ours) {
+        soft_teardown("sceNetAdhocctlTerm", [] { return sceNetAdhocctlTerm(); });
+    }
+    if (g_st.level >= LVL_ADHOC && g_st.adhoc_ours) {
+        soft_teardown("sceNetAdhocTerm", [] { return sceNetAdhocTerm(); });
+    }
+    if (g_st.level >= LVL_NETCTL && g_st.netctl_ours && g_st.net_ours) sceNetCtlTerm();
     if (g_st.level >= LVL_NET && g_st.net_ours) {
-        sceNetTerm();
-        free(g_st.net_pool);
-        g_st.net_pool = nullptr;
+        if (sceNetTerm() >= 0) {
+            free(g_st.net_pool);
+            g_st.net_pool = nullptr;
+        }
     }
     if (g_st.level >= LVL_MOD_ADHOC && g_st.mod_adhoc_ours) {
-        sceSysmoduleUnloadModule(SCE_SYSMODULE_PSPNET_ADHOC);
+        soft_teardown("sceSysmoduleUnloadModule(PSPNET_ADHOC)",
+                      [] { return sceSysmoduleUnloadModule(SCE_SYSMODULE_PSPNET_ADHOC); });
     }
-    if (g_st.level >= LVL_MOD_NET && g_st.mod_net_ours) {
+    if (g_st.level >= LVL_MOD_NET && g_st.mod_net_ours && g_st.net_ours) {
         sceSysmoduleUnloadModule(SCE_SYSMODULE_NET);
     }
 #endif
@@ -298,6 +384,7 @@ bool init(const Config& cfg) {
     g_st.tx_fail.store(0, std::memory_order_relaxed);
     g_st.rx_pkts.store(0, std::memory_order_relaxed);
     g_st.rx_err.store(0, std::memory_order_relaxed);
+    g_st.rx_err_run.store(0, std::memory_order_relaxed);
     g_st.bcast_calls.store(0, std::memory_order_relaxed);
     g_st.bcast_unicast.store(0, std::memory_order_relaxed);
     g_st.has_mac = false;
@@ -366,10 +453,14 @@ bool init(const Config& cfg) {
     }
     g_st.level = LVL_NETCTL;
 
-    // 4. Initialize SceNetAdhoc & SceNetAdhocctl.
+    // 4. Initialize SceNetAdhoc & SceNetAdhocctl (tolerate ALREADY_INITIALIZED if a prior close skipped Term).
     g_st.stage = "adhoc_init";
     {
-        const int rc = sceNetAdhocInit();
+        int rc = sceNetAdhocInit();
+        if ((uint32_t)rc == (uint32_t)SCE_ERROR_NET_ADHOC_ALREADY_INITIALIZED) {
+            plat::logf("adhoc: sceNetAdhocInit already initialized: reusing");
+            rc = 0;
+        }
         if (rc < 0) return fail_init("adhoc_init", rc);
         g_st.adhoc_ours = true;
     }
@@ -380,7 +471,24 @@ bool init(const Config& cfg) {
         SceNetAdhocctlAdhocId id{};
         id.type = SCE_NET_ADHOCCTL_ADHOCTYPE_RESERVED;
         memcpy(id.data, g_st.adhoc_id, SCE_NET_ADHOCCTL_ADHOCID_LEN);
-        const int rc = sceNetAdhocctlInit(&id);
+        int rc = sceNetAdhocctlInit(&id);
+        if ((uint32_t)rc == (uint32_t)SCE_ERROR_NET_ADHOCCTL_ALREADY_INITIALIZED) {
+            plat::logf("adhoc: sceNetAdhocctlInit already initialized: adopting id %.9s", g_st.adhoc_id);
+            rc = 0;
+        } else if (rc < 0) {
+            char title[10]{};
+            if (query_running_title_id(title) && memcmp(title, g_st.adhoc_id, 9) != 0) {
+                const uint32_t first_rc = (uint32_t)rc;
+                memcpy(id.data, title, SCE_NET_ADHOCCTL_ADHOCID_LEN);
+                rc = sceNetAdhocctlInit(&id);
+                if (rc >= 0 || (uint32_t)rc == (uint32_t)SCE_ERROR_NET_ADHOCCTL_ALREADY_INITIALIZED) {
+                    memcpy(g_st.adhoc_id, title, 9);
+                    plat::logf("adhoc: sceNetAdhocctlInit fell back to title id %.9s after 0x%08X",
+                               g_st.adhoc_id, (unsigned)first_rc);
+                    rc = 0;
+                }
+            }
+        }
         if (rc < 0) return fail_init("ctl_init", rc);
         g_st.ctl_ours = true;
     }
@@ -427,6 +535,10 @@ bool dialog_start(DialogMode mode, const char* group_name, uint32_t timeout_us) 
 #if defined(__vita__)
     LockGuard guard;
     if (g_st.level < LVL_CTL || g_st.dlg_open) return false;
+    if (!ensure_common_dialog_configured()) {
+        g_st.dlg_state = DialogState::Error;
+        return false;
+    }
 
     int sce_mode = SCE_NETCHECK_DIALOG_MODE_PSP_ADHOC_CONN;
     switch (mode) {
@@ -435,27 +547,53 @@ bool dialog_start(DialogMode mode, const char* group_name, uint32_t timeout_us) 
         case DialogMode::Join: sce_mode = SCE_NETCHECK_DIALOG_MODE_PSP_ADHOC_JOIN; break;
     }
 
+    const bool has_group = (group_name && *group_name);
     memset(g_st.group, 0, sizeof(g_st.group));
-    if (group_name && *group_name) {
+    if (has_group) {
         const size_t n = strnlen(group_name, sizeof(g_st.group));
         memcpy(g_st.group, group_name, n);
     }
 
-    sceNetCheckDialogParamInit(&g_dlg_param);
-    memcpy(g_dlg_group.data, g_st.group, SCE_NET_ADHOCCTL_GROUPNAME_LEN);
-    g_dlg_param.groupName = &g_dlg_group;
-    memcpy(g_dlg_param.npCommunicationId.data, g_st.adhoc_id, 9);
-    g_dlg_param.npCommunicationId.term = '\0';
-    g_dlg_param.npCommunicationId.num = 0;
-    g_dlg_param.mode = sce_mode;
-    g_dlg_param.timeoutUs = timeout_us;
+    char title[10]{};
+    const bool have_title = query_running_title_id(title);
 
     g_st.stage = "dialog";
-    const int rc = sceNetCheckDialogInit(&g_dlg_param);
+    int rc = -1;
+    int used_variant = -1;
+    uint32_t first_rc = 0;
+    for (int variant = has_group ? 0 : 1; variant < 3; ++variant) {
+        char id[9];
+        if (variant == 2) {
+            if (!have_title || memcmp(title, g_st.adhoc_id, 9) == 0) continue;
+            memcpy(id, title, 9);
+        } else {
+            memcpy(id, g_st.adhoc_id, 9);
+        }
+        sceNetCheckDialogParamInit(&g_dlg_param);
+        if (variant == 0) {
+            memcpy(g_dlg_group.data, g_st.group, SCE_NET_ADHOCCTL_GROUPNAME_LEN);
+            g_dlg_param.groupName = &g_dlg_group;
+        } else {
+            g_dlg_param.groupName = nullptr;
+        }
+        memcpy(g_dlg_param.npCommunicationId.data, id, 9);
+        g_dlg_param.npCommunicationId.term = '\0';
+        g_dlg_param.npCommunicationId.num = 0;
+        g_dlg_param.mode = sce_mode;
+        g_dlg_param.timeoutUs = timeout_us;
+        rc = sceNetCheckDialogInit(&g_dlg_param);
+        used_variant = variant;
+        if (rc >= 0) break;
+        if (!first_rc) first_rc = (uint32_t)rc;
+    }
     if (rc < 0) {
         g_st.last_sce.store((uint32_t)rc, std::memory_order_relaxed);
         g_st.dlg_state = DialogState::Error;
+        plat::logf("adhoc: sceNetCheckDialogInit failed (0x%08X, first 0x%08X)", (unsigned)rc, (unsigned)first_rc);
         return false;
+    }
+    if (used_variant > (has_group ? 0 : 1)) {
+        plat::logf("adhoc: NetCheck dialog started on fallback variant %d after 0x%08X", used_variant, (unsigned)first_rc);
     }
     g_st.dlg_open = true;
     g_st.dlg_state = DialogState::Running;
@@ -575,6 +713,9 @@ bool local_mac(uint8_t out_mac[6]) {
         if (rc < 0) {
             g_st.last_sce.store((uint32_t)rc, std::memory_order_relaxed);
             return false;
+        }
+        if (!(me.data[0] | me.data[1] | me.data[2] | me.data[3] | me.data[4] | me.data[5])) {
+            plat::logf("adhoc: WARNING: local ad hoc MAC address is all zero");
         }
         memcpy(g_st.mac, me.data, 6);
         g_st.has_mac = true;
@@ -699,6 +840,7 @@ int pdp_recv(int pdp_id, uint8_t src_mac[6], uint16_t* src_port, void* buf, int*
     const int flags = nonblock ? SCE_NET_ADHOC_F_NONBLOCK : 0;
     const int rc = sceNetAdhocPdpRecv(pdp_id, &src, &sport, buf, &rx_len, timeout_us, flags);
     if (rc >= 0) {
+        g_st.rx_err_run.store(0, std::memory_order_relaxed);
         // VitAdhoc H1 guard: PSP/Vita writes byte count to *len (or returns >0 if *len untouched).
         if (rc > 0 && rc < cap && rx_len == cap) rx_len = rc;
         if (rx_len <= 0 || rx_len > cap) {
@@ -713,13 +855,18 @@ int pdp_recv(int pdp_id, uint8_t src_mac[6], uint16_t* src_port, void* buf, int*
     }
     if ((unsigned)rc == (unsigned)SCE_ERROR_NET_ADHOC_WOULD_BLOCK ||
         (unsigned)rc == (unsigned)SCE_ERROR_NET_ADHOC_TIMEOUT) {
+        g_st.rx_err_run.store(0, std::memory_order_relaxed);
         *len = 0;
         return 0;
     }
     g_st.rx_err.fetch_add(1, std::memory_order_relaxed);
     g_st.last_sce.store((uint32_t)rc, std::memory_order_relaxed);
+    const uint32_t err_run = g_st.rx_err_run.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (err_run == 1) {
+        plat::logf("adhoc: PdpRecv unexpected error 0x%08X (tolerating transient errors)", (unsigned)rc);
+    }
     *len = 0;
-    return -1;
+    return err_run >= 5 ? -1 : 0;
 #else
     (void)pdp_id;
     (void)src_mac;
@@ -773,21 +920,25 @@ void matching_term() {
     LockGuard guard;
     for (MatchingSlot& s : g_st.matching_slots) {
         if (s.id >= 0) {
-            sceNetAdhocMatchingStop(s.id);
-            sceNetAdhocMatchingDelete(s.id);
+            const int mid = s.id;
+            if (g_slots_lock) plat::mutex_lock(g_slots_lock);
             s.id = -1;
             s.cb = nullptr;
             s.user = nullptr;
+            if (g_slots_lock) plat::mutex_unlock(g_slots_lock);
+            soft_teardown("sceNetAdhocMatchingStop", [&] { return sceNetAdhocMatchingStop(mid); });
+            soft_teardown("sceNetAdhocMatchingDelete", [&] { return sceNetAdhocMatchingDelete(mid); });
         }
     }
     if (g_st.matching_ours) {
-        sceNetAdhocMatchingTerm();
+        soft_teardown("sceNetAdhocMatchingTerm", [] { return sceNetAdhocMatchingTerm(); });
         g_st.matching_ours = false;
     }
     free(g_st.matching_pool);
     g_st.matching_pool = nullptr;
     if (g_st.mod_matching_ours) {
-        sceSysmoduleUnloadModule(SCE_SYSMODULE_NET_ADHOC_MATCHING);
+        soft_teardown("sceSysmoduleUnloadModule(ADHOC_MATCHING)",
+                      [] { return sceSysmoduleUnloadModule(SCE_SYSMODULE_NET_ADHOC_MATCHING); });
         g_st.mod_matching_ours = false;
     }
 #endif
@@ -815,7 +966,9 @@ int matching_create(MatchingMode mode, int max_members, uint16_t port, int rx_bu
         g_st.last_sce.store((uint32_t)id, std::memory_order_relaxed);
         return -1;
     }
+    if (g_slots_lock) plat::mutex_lock(g_slots_lock);
     g_st.matching_slots[free_idx] = MatchingSlot{id, cb, user};
+    if (g_slots_lock) plat::mutex_unlock(g_slots_lock);
     return id;
 #else
     (void)mode;
@@ -866,7 +1019,7 @@ void matching_delete(int id) {
 #if defined(__vita__)
     if (id < 0) return;
     LockGuard guard;
-    sceNetAdhocMatchingDelete(id);
+    if (g_slots_lock) plat::mutex_lock(g_slots_lock);
     for (MatchingSlot& s : g_st.matching_slots) {
         if (s.id == id) {
             s.id = -1;
@@ -874,6 +1027,8 @@ void matching_delete(int id) {
             s.user = nullptr;
         }
     }
+    if (g_slots_lock) plat::mutex_unlock(g_slots_lock);
+    sceNetAdhocMatchingDelete(id);
 #else
     (void)id;
 #endif

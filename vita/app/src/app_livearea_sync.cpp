@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <algorithm>
+#include <array>
 #include <map>
 #include <string>
 
@@ -25,7 +27,19 @@ namespace app::livearea_sync {
 namespace {
 
 constexpr const char* kStampRel = "art/livearea_sync.ver";
+constexpr const char* kAppVerRel = "art/livearea_sync.appver";
+constexpr const char* kAutogenStampRel = "art/livearea_autogen.stamp";
 constexpr const char* kStampHeader = "# infected-livearea-sync 1";
+
+constexpr std::array<uint32_t, 256> kCrc32Table = [] {
+    std::array<uint32_t, 256> t{};
+    for (uint32_t i = 0; i < 256; i++) {
+        uint32_t c = i;
+        for (int b = 0; b < 8; b++) c = (c & 1u) ? ((c >> 1) ^ 0xEDB88320u) : (c >> 1);
+        t[i] = c;
+    }
+    return t;
+}();
 #if defined(__vita__)
 constexpr size_t kMaxAssetBytes = 4u * 1024u * 1024u;
 #endif
@@ -106,6 +120,13 @@ void log_msg(const SyncFs& fs, const char* msg) {
 bool vita_dir_exists(void*, const char* path) {
     SceIoStat st{};
     return sceIoGetstat(path, &st) >= 0 && SCE_S_ISDIR(st.st_mode);
+}
+
+bool vita_file_size(void*, const char* path, uint64_t* out_size) {
+    SceIoStat st{};
+    if (sceIoGetstat(path, &st) < 0 || !SCE_S_ISREG(st.st_mode) || st.st_size < 0) return false;
+    if (out_size) *out_size = static_cast<uint64_t>(st.st_size);
+    return true;
 }
 
 bool vita_ensure_dir(void*, const char* path) {
@@ -224,10 +245,7 @@ uint32_t crc32(const void* data, size_t size, uint32_t seed) {
     const uint8_t* p = static_cast<const uint8_t*>(data);
     uint32_t c = ~seed;
     for (size_t i = 0; i < size; i++) {
-        c ^= p[i];
-        for (int b = 0; b < 8; b++) {
-            c = (c & 1u) ? ((c >> 1) ^ 0xEDB88320u) : (c >> 1);
-        }
+        c = kCrc32Table[(c ^ p[i]) & 0xFFu] ^ (c >> 8);
     }
     return ~c;
 }
@@ -244,6 +262,43 @@ SyncReport sync_with_fs(const SyncFs& fs, const char* title_id, const KnownHash*
         return rep;
     }
 
+    std::vector<uint8_t> stamp_bytes;
+    std::map<std::string, StampEntry> stamp;
+    if (fs.read_stamp && fs.read_stamp(fs.ctx, &stamp_bytes)) {
+        stamp = parse_stamp(stamp_bytes.data(), stamp_bytes.size());
+    }
+
+    constexpr size_t kTrackedCount = sizeof(kTrackedAssets) / sizeof(kTrackedAssets[0]);
+    if (fs.file_size && stamp.size() >= kTrackedCount) {
+        bool all_match = true;
+        for (const char* rel : kTrackedAssets) {
+            const auto it = stamp.find(rel);
+            if (it == stamp.end()) {
+                all_match = false;
+                break;
+            }
+            char src_path[160];
+            char dst_path[160];
+            snprintf(src_path, sizeof(src_path), "app0:sce_sys/%s", rel);
+            snprintf(dst_path, sizeof(dst_path), "%s/%s", meta_root, rel);
+            uint64_t src_sz = 0;
+            uint64_t dst_sz = 0;
+            if (!fs.file_size(fs.ctx, src_path, &src_sz) || src_sz != it->second.size ||
+                !fs.file_size(fs.ctx, dst_path, &dst_sz) || dst_sz != it->second.size) {
+                all_match = false;
+                break;
+            }
+        }
+        if (all_match) {
+            rep.meta_writable = true;
+            rep.unchanged = static_cast<int>(kTrackedCount);
+            char msg[192];
+            snprintf(msg, sizeof(msg), "livearea sync (%s): up-to-date (fast-skip, %d assets)", title_id, rep.unchanged);
+            log_msg(fs, msg);
+            return rep;
+        }
+    }
+
     if (!fs.probe_writable || !fs.probe_writable(fs.ctx, meta_root)) {
         char msg[192];
         snprintf(msg, sizeof(msg), "livearea sync: %s is read-only; leaving shell art as installed", meta_root);
@@ -254,11 +309,6 @@ SyncReport sync_with_fs(const SyncFs& fs, const char* title_id, const KnownHash*
     }
     rep.meta_writable = true;
 
-    std::vector<uint8_t> stamp_bytes;
-    std::map<std::string, StampEntry> stamp;
-    if (fs.read_stamp && fs.read_stamp(fs.ctx, &stamp_bytes)) {
-        stamp = parse_stamp(stamp_bytes.data(), stamp_bytes.size());
-    }
     const std::map<std::string, StampEntry> orig_stamp = stamp;
 
     std::vector<uint8_t> src_buf;
@@ -352,19 +402,37 @@ SyncReport sync(const SyncOptions& opts) {
         return r;
     }
 
+    if (plat::file_exists(plat::Root::Data, kAutogenStampRel)) {
+        plat::logf("livearea sync: skipping (ISO-generated art stamp present)");
+        SyncReport r;
+        r.skipped = true;
+        return r;
+    }
+
     const char* title_id = opts.title_id;
-    if (!valid_title_id(title_id)) {
 #if defined(__vita__)
-        char resolved_id[32] = {};
+    char resolved_id[32] = {};
+    if (!valid_title_id(title_id)) {
         if (sceAppMgrAppParamGetString(0, 12, resolved_id, sizeof(resolved_id)) >= 0 &&
             valid_title_id(resolved_id)) {
             title_id = resolved_id;
         } else {
             title_id = INFECTED_VITA_TITLEID;
         }
+    }
 #else
-        title_id = INFECTED_VITA_TITLEID;
+    if (!valid_title_id(title_id)) title_id = INFECTED_VITA_TITLEID;
 #endif
+
+    static constexpr const char kAppVer[] = INFECTED_VITA_TITLEID "|" __DATE__ "|" __TIME__;
+    bool appver_match = false;
+    {
+        void* raw = nullptr;
+        size_t sz = 0;
+        if (plat::file_read_all(plat::Root::Data, kAppVerRel, &raw, &sz)) {
+            appver_match = (sz == strlen(kAppVer) && memcmp(raw, kAppVer, sz) == 0);
+            free(raw);
+        }
     }
 
     SyncFs fs;
@@ -374,7 +442,9 @@ SyncReport sync(const SyncOptions& opts) {
     fs.probe_writable = &vita_probe_writable;
     fs.read_file = &vita_read_file;
     fs.replace_file = &vita_replace_file;
+    if (appver_match) fs.file_size = &vita_file_size;
 #else
+    (void)appver_match;
     fs.dir_exists = &desktop_dir_exists;
     fs.ensure_dir = &desktop_ensure_dir;
     fs.probe_writable = &desktop_probe_writable;
@@ -385,7 +455,12 @@ SyncReport sync(const SyncOptions& opts) {
     fs.write_stamp = &plat_write_stamp;
     fs.log = &plat_log;
 
-    return sync_with_fs(fs, title_id, opts.known, opts.known_count);
+    SyncReport rep = sync_with_fs(fs, title_id, opts.known, opts.known_count);
+    if (!appver_match && !rep.skipped && rep.errors == 0 && rep.meta_writable) {
+        plat::dir_make(plat::Root::Data, "art");
+        plat::file_write_all(plat::Root::Data, kAppVerRel, kAppVer, strlen(kAppVer));
+    }
+    return rep;
 }
 
 }  // namespace app::livearea_sync

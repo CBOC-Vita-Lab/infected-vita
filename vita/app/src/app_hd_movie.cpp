@@ -74,6 +74,7 @@
 #include <vitaGL.h>
 
 #include "app_config.h"
+#include "app_videodec_lease.h"
 #include "gpu/gl/gl_hd_movie.hpp"
 #include "movie/hd_movie.hpp"
 #include "movie/mp4_reader.hpp"
@@ -281,6 +282,7 @@ public:
 private:
     bool fail(const std::string& text) {
         error_ = text;
+        videodec_lease_release(VideodecOwner::HdMovie);   // no-op when the lease was never ours (see setup)
         plat::logf("hdmovie: hardware decoder unavailable: %s", text.c_str());
         return false;
     }
@@ -294,6 +296,9 @@ private:
 
     // Mutex held (acquire).
     bool setup() {
+        // SceVideodec has one library and one decoder: the decoder of the game's own movies (app_movie_hwdec.cpp) may hold it. Not final
+        // (failed_ stays false): the original picture shows for this movie and the next one asks again.
+        if (!videodec_lease_acquire(VideodecOwner::HdMovie)) return fail("the hardware decoder is in use by the movie player");
         // The knobs for what could not be checked without a device (docs/HD_MOVIES_HARDWARE_TEST.md).
         const std::string layout = cfg_str("hd_movie_layout", "packed");
         planar_ = layout == "planar";
@@ -384,6 +389,7 @@ private:
         if (library_) sceVideodecTermLibrary(SCE_VIDEODEC_TYPE_HW_AVCDEC);
         library_ = false;
         unload_module();
+        videodec_lease_release(VideodecOwner::HdMovie);
         std::lock_guard<std::mutex> lock(frames_mutex_);
         free_.clear();
     }

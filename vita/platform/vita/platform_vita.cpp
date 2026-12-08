@@ -2,6 +2,7 @@
 // Audio lives in audio_vita.cpp, GL in gl_vita.cpp. All SDK signatures used here were checked against
 // $VITASDK/arm-vita-eabi/include (see LOG.md); anything not checkable offline is marked UNVERIFIED.
 #include "../platform.h"
+#include "../progress_beat.h"
 #include "../file_replace.h"
 #include "../log_queue.h"
 #include "../retry.h"
@@ -70,6 +71,8 @@ static uint64_t spin_chunk_rate_per_ms(uint32_t duration_us) {
     return dt > 0 ? (iters * 1000ull) / dt : 0;
 }
 
+static SceUID g_unreaped_probe = -1;
+
 static int core3_probe_main(SceSize, void*) {
     const int cpu = (int)sceKernelGetCpuId();
     g_probe_cpu.store(cpu, std::memory_order_release);
@@ -79,6 +82,12 @@ static int core3_probe_main(SceSize, void*) {
     return 0;
 }
 static bool core3_probe_once() {
+    if (g_unreaped_probe >= 0) {
+        SceUInt no_wait = 0;
+        if (sceKernelWaitThreadEnd(g_unreaped_probe, nullptr, &no_wait) < 0 ||
+            sceKernelDeleteThread(g_unreaped_probe) < 0) return false;
+        g_unreaped_probe = -1;
+    }
     g_probe_cpu.store(-1, std::memory_order_relaxed);
     g_probe_rate_per_ms.store(0, std::memory_order_relaxed);
     SceUID id = sceKernelCreateThread("core3-probe", core3_probe_main, prio_abs(0), 0x4000, 0, kCpu3Mask, nullptr);
@@ -93,9 +102,13 @@ static bool core3_probe_once() {
         SceUInt timeout = 500000;
         if (sceKernelWaitThreadEnd(id, &stat, &timeout) >= 0) ok = 1;
     }
-    // Always migrate affinity off Core 3 before deleting the probe thread (even on timeout).
-    sceKernelChangeThreadCpuAffinityMask(id, SCE_KERNEL_CPU_MASK_USER_2);
-    sceKernelDeleteThread(id);
+    if (rc >= 0 && !ok) {
+        // Let the short-lived worker finish on Core 2 instead of deleting a live thread.
+        sceKernelChangeThreadCpuAffinityMask(id, SCE_KERNEL_CPU_MASK_USER_2);
+        g_unreaped_probe = id;
+    } else {
+        sceKernelDeleteThread(id);
+    }
     const int cpu = g_probe_cpu.load(std::memory_order_acquire);
     int spin_share_permille = 0;
     if (ok && cpu == 3) {
@@ -324,6 +337,7 @@ static void log_write_direct(const char* text, size_t len) {
         g_log_fd = sceIoOpen(g_log_path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0777);
     }
     if (g_log_fd >= 0) {
+        beat(kBeatLogWriter, "io-write");   // a write that never returns leaves this label (and its age) in the freeze snapshot
         if (sceIoWrite(g_log_fd, text, len) < 0 && g_log_path[0]) {
             sceIoClose(g_log_fd);
             g_log_fd = sceIoOpen(g_log_path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0777);
@@ -392,11 +406,13 @@ static void log_writer_main(void*) {
     while (g_log_writer_run.load(std::memory_order_acquire)) {
         const uint32_t taken = log_drain();
         if (g_log_flush_req.exchange(false, std::memory_order_acq_rel)) {
+            beat(kBeatLogWriter, "drain");
             log_drain();
             log_lock();
             log_flush_locked();
             log_unlock();
         }
+        beat(kBeatLogWriter, "sleep");
         if (taken == 0) sceKernelDelayThread(20000);
         else sceKernelDelayThread(2000);   // let more lines gather: one write for many
     }
@@ -874,13 +890,21 @@ ClockReport clocks_set_max() {
     ClockReport c;
     c.req_arm = 444; c.req_bus = 222; c.req_gpu = 222; c.req_xbar = 166;
     const int cur_arm = scePowerGetArmClockFrequency();
-    if (cur_arm > 444) {
+    // PSVshellPlus/overclock plugins run the core at 500 MHz while the system still reports 333: measure first and never
+    // lower a faster clock with the 444 request.
+    const int measured_arm = clock_measure_mhz();
+    bool set_arm = false;
+    if (measured_arm >= 470) {
+        c.req_arm = 500;
+        c.rc_arm = 0;
+    } else if (cur_arm > 444) {
         c.req_arm = cur_arm;
         c.rc_arm = 0;
     } else {
         c.rc_arm = scePowerSetArmClockFrequency(c.req_arm);
+        set_arm = true;
     }
-    g_arm_requested = c.req_arm;
+    g_arm_requested = measured_arm >= 470 ? 0 : c.req_arm;   // 0: a plugin owns the ARM clock, resume leaves it alone
     g_bus_requested = c.req_bus;
     g_gpu_requested = c.req_gpu;
     g_xbar_requested = c.req_xbar;
@@ -889,10 +913,11 @@ ClockReport clocks_set_max() {
     c.rc_xbar = scePowerSetGpuXbarClockFrequency(c.req_xbar);
     ClockReport r = clocks_read();
     c.arm = r.arm; c.bus = r.bus; c.gpu = r.gpu; c.xbar = r.xbar;
+    const int final_mhz = set_arm ? clock_measure_mhz() : measured_arm;
     logf("clocks: arm %d->%d (rc=0x%08X) bus %d->%d (rc=0x%08X) gpu %d->%d (rc=0x%08X) xbar %d->%d (rc=0x%08X)",
          c.req_arm, c.arm, (unsigned)c.rc_arm, c.req_bus, c.bus, (unsigned)c.rc_bus, c.req_gpu, c.gpu, (unsigned)c.rc_gpu,
          c.req_xbar, c.xbar, (unsigned)c.rc_xbar);
-    logf("clocks: the ARM core measures %d MHz (the system reports %d)", clock_measure_mhz(), c.arm);
+    logf("clocks: the ARM core measures %d MHz (the system reports %d)", final_mhz, c.arm);
     return c;
 }
 
@@ -991,6 +1016,69 @@ static int thread_tramp(SceSize args, void* argp) {
     return 0;
 }
 
+// ---- the thread table of the freeze watchdog: every thread thread_start makes, the main thread and the power thread.
+namespace {
+struct RegThread {
+    std::atomic<int> ready{0};   // set last: a reader on another thread never sees a half-written row
+    SceUID id = -1;
+    char name[24]{};
+    int core = -1;
+    int prio = 0;
+};
+constexpr int kMaxRegThreads = 40;
+RegThread g_reg[kMaxRegThreads];
+std::atomic<int> g_reg_n{0};
+void reg_add(SceUID id, const char* name, int core, int prio) {
+    const int i = g_reg_n.fetch_add(1, std::memory_order_relaxed);
+    if (i >= kMaxRegThreads) return;
+    RegThread& r = g_reg[i];
+    r.id = id;
+    snprintf(r.name, sizeof(r.name), "%s", name ? name : "?");
+    r.core = core;
+    r.prio = prio;
+    r.ready.store(1, std::memory_order_release);
+}
+}  // namespace
+
+void thread_register_self(const char* name) { reg_add(sceKernelGetThreadId(), name, -1, 0); }
+
+int thread_snapshot(ThreadSnap* out, int max) {
+    int n = 0;
+    const int have = g_reg_n.load(std::memory_order_relaxed);
+    for (int i = 0; i < have && i < kMaxRegThreads && n < max; i++) {
+        const RegThread& r = g_reg[i];
+        if (!r.ready.load(std::memory_order_acquire)) continue;
+        ThreadSnap& s = out[n++];
+        snprintf(s.name, sizeof(s.name), "%s", r.name);
+        s.id = (int)r.id;
+        s.core = r.core;
+        s.prio = r.prio;
+        SceKernelThreadInfo info;
+        memset(&info, 0, sizeof(info));
+        info.size = sizeof(info);
+        if (sceKernelGetThreadInfo(r.id, &info) == 0) {
+            s.status = (int)info.status;
+            s.wait_type = (unsigned)info.waitType;
+            s.wait_id = (int)info.waitId;
+            s.cpu = (int)info.currentCpuId;
+            s.run_us = (uint64_t)info.runClocks;
+        } else {
+            s.status = -1;
+        }
+    }
+    return n;
+}
+
+bool file_write_sync(const char* path, const char* data, size_t len, bool append) {
+    if (!append) sceIoRemove(path);   // Vita3K ignores SCE_O_TRUNC: remove first to avoid trailing bytes
+    SceUID fd = sceIoOpen(path, SCE_O_WRONLY | SCE_O_CREAT | (append ? SCE_O_APPEND : SCE_O_TRUNC), 0777);
+    if (fd < 0) return false;
+    const SceSSize w = len ? sceIoWrite(fd, data, (SceSize)len) : 0;
+    sceIoSyncByFd(fd, 0);
+    sceIoClose(fd);
+    return w == (SceSSize)len;
+}
+
 Thread* thread_start(const ThreadDesc& d) {
     Thread* t = new Thread();
     t->fn = d.fn;
@@ -1009,6 +1097,7 @@ Thread* thread_start(const ThreadDesc& d) {
         delete t;
         return nullptr;
     }
+    reg_add(t->thid, d.name, d.core, d.priority);
     if (d.core == 3 && core3_usable()) {
         helpers_lock();
         for (int i = 0; i < kMaxHelpers; i++)
@@ -1125,6 +1214,13 @@ TbSpinLock g_pad_lock;
 SceCtrlPortInfo g_port_info{};
 uint64_t g_port_info_us = 0;
 bool g_port_info_ok = false;
+int g_last_active_port = -1;
+
+bool ctrl_has_input(const SceCtrlData& d) {
+    auto stick_moved = [](uint8_t v) { return v > 148 || v < 108; };  // |v - 128| > 20
+    return d.buttons != 0 || stick_moved(d.lx) || stick_moved(d.ly) ||
+           stick_moved(d.rx) || stick_moved(d.ry) || d.lt >= 32 || d.rt >= 32;
+}
 
 struct HwPadCache {
     uint64_t stamp_us = 0;
@@ -1197,39 +1293,93 @@ bool pad_poll(PadState* out) {
 
     refresh_port_info_locked(now);
 
-    int cands[5] = {0, 0, 0, 0, 0};
-    int cand_count = 0;
-    auto push_cand = [&](int port) {
-        for (int i = 0; i < cand_count; ++i)
-            if (cands[i] == port) return;
-        if (cand_count < 5) cands[cand_count++] = port;
-    };
-
-    if (g_port_info_ok) {
-        // Auto-select real port 0 or 1..4 across handheld Vita, PSTV, MiniVitaTV, ds4vita, and reVita.
-        if (g_port_info.port[0] == SCE_CTRL_TYPE_PHY) push_cand(0);
-        for (int i = 1; i <= 4; ++i)
-            if (g_port_info.port[i] == SCE_CTRL_TYPE_DS3 || g_port_info.port[i] == SCE_CTRL_TYPE_DS4) push_cand(i);
-        for (int i = 1; i <= 4; ++i)
-            if (g_port_info.port[i] == SCE_CTRL_TYPE_PHY) push_cand(i);
-        if (g_port_info.port[0] == SCE_CTRL_TYPE_DS3 || g_port_info.port[0] == SCE_CTRL_TYPE_DS4) push_cand(0);
-        for (int i = 1; i <= 4; ++i)
-            if (g_port_info.port[i] != SCE_CTRL_TYPE_UNPAIRED && g_port_info.port[i] != SCE_CTRL_TYPE_VIRT) push_cand(i);
-        push_cand(0);
-    } else {
-        cands[0] = 0;
-        cand_count = 1;
-    }
-
     SceCtrlData d;
     memset(&d, 0, sizeof(d));
     bool got = false;
     int active_port = -1;
-    for (int i = 0; i < cand_count; ++i) {
-        if (sceCtrlPeekBufferPositive2(cands[i], &d, 1) > 0) {
-            active_port = cands[i];
+
+    if (g_port_info_ok) {
+        // Poll any connected DS3/DS4 on ports 1..4 alongside handheld port 0 so ds4vita is never starved.
+        SceCtrlData polled[5]{};
+        bool valid[5]{};
+        for (int p = 1; p <= 4; ++p) {
+            if (g_port_info.port[p] == SCE_CTRL_TYPE_DS3 || g_port_info.port[p] == SCE_CTRL_TYPE_DS4) {
+                if (sceCtrlPeekBufferPositive2(p, &polled[p], 1) > 0) {
+                    valid[p] = true;
+                    if (!got && ctrl_has_input(polled[p])) {
+                        d = polled[p];
+                        active_port = p;
+                        g_last_active_port = p;
+                        got = true;
+                    }
+                }
+            }
+        }
+        if (!got && (g_port_info.port[0] == SCE_CTRL_TYPE_PHY ||
+                     g_port_info.port[0] == SCE_CTRL_TYPE_DS3 ||
+                     g_port_info.port[0] == SCE_CTRL_TYPE_DS4)) {
+            if (sceCtrlPeekBufferPositive2(0, &polled[0], 1) > 0) {
+                valid[0] = true;
+                if (ctrl_has_input(polled[0])) {
+                    d = polled[0];
+                    active_port = 0;
+                    g_last_active_port = 0;
+                    got = true;
+                }
+            }
+        }
+        // While idle, stick to g_last_active_port if still responding, otherwise fall back to port 0 or any valid DS3/DS4.
+        if (!got && g_last_active_port >= 0 && g_last_active_port <= 4 && valid[g_last_active_port]) {
+            d = polled[g_last_active_port];
+            active_port = g_last_active_port;
             got = true;
-            break;
+        }
+        if (!got && valid[0]) {
+            d = polled[0];
+            active_port = 0;
+            g_last_active_port = 0;
+            got = true;
+        }
+        if (!got) {
+            for (int p = 1; p <= 4; ++p) {
+                if (valid[p]) {
+                    d = polled[p];
+                    active_port = p;
+                    g_last_active_port = p;
+                    got = true;
+                    break;
+                }
+            }
+        }
+        // Fallback candidates: other PHY/paired ports, then SCE_CTRL_TYPE_VIRT (reVita/MiniVitaTV), then port 0.
+        if (!got) {
+            int cands[5] = {0, 0, 0, 0, 0};
+            int cand_count = 0;
+            auto push_cand = [&](int port) {
+                for (int i = 0; i < cand_count; ++i)
+                    if (cands[i] == port) return;
+                if (cand_count < 5) cands[cand_count++] = port;
+            };
+            for (int i = 1; i <= 4; ++i)
+                if (g_port_info.port[i] == SCE_CTRL_TYPE_PHY) push_cand(i);
+            for (int i = 1; i <= 4; ++i)
+                if (g_port_info.port[i] != SCE_CTRL_TYPE_UNPAIRED && g_port_info.port[i] != SCE_CTRL_TYPE_VIRT) push_cand(i);
+            for (int i = 0; i <= 4; ++i)
+                if (g_port_info.port[i] == SCE_CTRL_TYPE_VIRT) push_cand(i);
+            push_cand(0);
+            for (int i = 0; i < cand_count; ++i) {
+                if (sceCtrlPeekBufferPositive2(cands[i], &d, 1) > 0) {
+                    active_port = cands[i];
+                    g_last_active_port = active_port;
+                    got = true;
+                    break;
+                }
+            }
+        }
+    } else {
+        if (sceCtrlPeekBufferPositive2(0, &d, 1) > 0) {
+            active_port = 0;
+            got = true;
         }
     }
     if (!got) {
@@ -1249,7 +1399,9 @@ bool pad_poll(PadState* out) {
     if (g_port_info_ok && active_port >= 0 && active_port <= 4) {
         port_type = g_port_info.port[active_port];
     }
-    const bool ext_triggers = (port_type == SCE_CTRL_TYPE_DS3 || port_type == SCE_CTRL_TYPE_DS4);
+    const bool ext_triggers = (port_type == SCE_CTRL_TYPE_DS3 || port_type == SCE_CTRL_TYPE_DS4 ||
+                               (port_type == SCE_CTRL_TYPE_VIRT &&
+                                (d.lt >= 64 || d.rt >= 64 || (d.buttons & (SCE_CTRL_L1 | SCE_CTRL_R1)) != 0)));
     out->has_ext_triggers = ext_triggers;
     out->lt = d.lt;
     out->rt = d.rt;
@@ -1422,14 +1574,17 @@ void power_set_keep_awake_mode(KeepAwakeMode mode) { g_keep_awake_mode.store(mod
 uint64_t power_tick_count() { return g_power_ticks.load(); }
 void power_tick(uint32_t min_interval_ms) {
     if (!g_power_tick_on.load(std::memory_order_relaxed)) return;
-    if (g_keep_awake_mode.load(std::memory_order_relaxed) != KeepAwakeMode::Active) return;
+    const KeepAwakeMode mode = g_keep_awake_mode.load(std::memory_order_relaxed);
     const uint64_t now = now_us();
     const uint64_t last = g_power_last_us.load(std::memory_order_relaxed);
     if (last != 0 && now - last < (uint64_t)min_interval_ms * 1000u) return;
     g_power_last_us.store(now, std::memory_order_relaxed);
-    sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND);   // the console does not suspend by itself
-    sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_OLED_OFF);       // the screen does not switch off
-    sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_OLED_DIMMING);   // and does not dim first
+    // In Idle mode only prevent unattended auto-suspend so the OLED can still dim and turn off to avoid burn-in.
+    sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND);
+    if (mode == KeepAwakeMode::Active) {
+        sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_OLED_OFF);       // the screen does not switch off
+        sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_OLED_DIMMING);   // and does not dim first
+    }
     g_power_ticks++;
 }
 
@@ -1558,13 +1713,16 @@ void power_callbacks_start() {
     static bool started = false;
     if (started) return;
     started = true;
-    const SceInt32 affinity = helper_core() == 3 ? 0x80000 : SCE_KERNEL_CPU_MASK_USER_2;
+    const int core = helper_core();
+    const SceInt32 affinity = core == 3 ? kCpu3Mask : SCE_KERNEL_CPU_MASK_USER_2;
     const SceUID id = sceKernelCreateThread("plat-power", power_thread_main, prio_abs(20), 0x10000, 0, affinity, nullptr);
     if (id < 0 || sceKernelStartThread(id, 0, nullptr) < 0) logf("power: the callback thread did not start (0x%08X)", (unsigned)id);
+    else reg_add(id, "plat-power", core, 20);
 }
 
 // ------------------------------------------------------------------------------------------------ lifecycle
 bool init(const InitParams& p) {
+    thread_register_self("main");
     clock_sync_wide();
     g_t0 = now_us();
     if (sceKernelCreateLwMutex(&g_log_mtx, "plat-log", 0, 0, nullptr) >= 0) g_log_mtx_ok = true;

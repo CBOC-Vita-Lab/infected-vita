@@ -8,6 +8,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+namespace portablekit {
+class IsoImage;
+}
+
 namespace app::boot_art {
 
 // Right after the screen exists: shows the pictures of the last start, when ui_boot_art is on and the cache is there.
@@ -15,5 +19,7 @@ void load_cached();
 // With the path of a disc image whose BOOT.BIN was found to be the right one: when the pictures on it are not the cached ones, makes and caches
 // the new ones and shows them. Never throws; logs one line.
 void refresh_from_disc(const char* iso_path);
+// Overload reusing an already-open IsoImage and skipping PIC1/ICON0 reads on warm boot when {iso_size, iso_mtime} matches art/boot_art.iso.
+void refresh_from_disc(portablekit::IsoImage& iso, uint64_t iso_size, int64_t iso_mtime);
 
 }  // namespace app::boot_art

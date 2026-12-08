@@ -33,13 +33,14 @@ All measurements at **`960×544` native, `2× Hardware MSAA`, `GL_LINEAR` smooth
 | Iter 3 | Zero-stall NEON (`vld1`/`vst1` lane & dup, `vtrn`/`vswp`), `ConstPageBase`, native `vi2c`, resolved 849-fn profile | 53.6 | 17.6 ms | 8.17 MiB | 4 |
 | **Iter 4 (Final)** | Dual-path zero-transpose `vmmul`, `r0..r3`-only VFPU scratch + `RegCache` `lv.q`/`sv.q`, fallthrough cache carry, out-of-line `indirect_slow_helper`, CFG-aware dead `fcr31` fusion | **55.0** | **16.5 ms** | **7.03 MiB** | **4** |
 
-### Build & Offline Verification Gates (December 2026)
+### Build & Offline Verification Gates (December 2026 — v2.1 Work)
 
-* **`INFECTED_AOT_ONLY=ON` production VPK:** Builds `3.6 MiB` VPK (`3.3 MiB` `eboot.bin` + `module/infected_core3.skprx` + `shader_cache/variants.txt` + `aot_profile.txt`), zero VFP instructions in `aot_div`/`lwl`/`swl`.
-* **`INFECTED_AOT_ONLY=OFF` default static-recomp build:** Links cleanly with **zero `kubridge` symbols** and **zero `AotProgram` symbols**.
-* **PortableKit patch replay:** `scripts/get-portablekit.sh` replays all **98 patches** on upstream `33800c4060c53f3233e08f8ab2cc4590a0872063` to exact tree `3c1789a8971f29440421f9d2b380e92bba8987e8`.
-* **Go `builder/` (`go vet` + `go test ./...`):** All packages pass, including cross-OS PGO `.gcda` staging and `--fast` vs PGO+`order.ld` link tests.
-* **Host & static checks:** `vita/scripts/test-host.sh`, `psprecomp_tests`, `check_printf_args.py`, `pack_shaders.py --selftest`, and `checkvpk_closure.py --selftest` all pass.
+* **`INFECTED_AOT_ONLY=ON` production VPK:** Builds `4.0 MiB` VPK (`3.9 MiB` `eboot.bin` + `module/infected_core3.skprx` + `shader_cache/variants.txt` + `aot_profile.txt` + on-Vita `psp_livearea_autogen`), passes `checkvpk_closure.py`, zero static `g_lean_entry`, zero weak undefined `pthread_*`.
+* **`INFECTED_AOT_ONLY=OFF` default static-recomp build:** Builds `3.8 MiB` stub VPK, passes `checkvpk_closure.py`, links cleanly with **zero `kubridge` symbols** and **zero weak undefined `pthread_*` symbols**.
+* **PortableKit patch replay:** `scripts/get-portablekit.sh` replays all **100 patches** on upstream `33800c4060c53f3233e08f8ab2cc4590a0872063` to exact tree `89c22f859c2cb4ec49cb86301b84f736b477f2cb`.
+* **PortableKit Host CTest (`PORTABLEKIT_ARM_AOT=ON`):** **41 / 41 runnable tests pass (100%)**, including ASan+UBSan `portablekit_split_renderer_tests`, `portablekit_settings_smoke_tests` (30 rows / 91 values), `portablekit_overlay_tests`, `portablekit_iso_cache_tests`, `portablekit_fast_loading_tests`, `portablekit_hd_live_gl_tests`, and `psprecomp_tests`.
+* **Host & static checks:** `vita/scripts/test-host.sh`, `t_pad_layout_host`, `vita_neon_memops` host stress test, `app_livearea_sync` ASan+UBSan, `psp_livearea_autogen` ASan+UBSan, `check_printf_args.py` (0 `%z` violations), `pack_shaders.py --selftest`, `checkvpk_closure.py --selftest`, `bash -n`, and `py_compile` all pass.
+* **Pending real-Vita hardware test:** Real-console smoke/benchmark verification of v2.1 (controls, warm/cold boot & mission load timing, Mission 1 / Heavy Horde fps vs v2.0 baseline, and first-boot auto-LiveArea) will run once the console is free.
 
 ---
 

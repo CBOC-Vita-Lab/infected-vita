@@ -1,6 +1,7 @@
 #include "app_status.h"
 #include "kernel/iso_image.hpp"
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -16,6 +17,7 @@
 #include "app_stdio_lock.h"
 #include "app_ui.h"
 #include "platform.h"
+#include "progress_beat.h"
 #include "vita_rend_arena.h"
 
 #include "psprecomp/allegrex_context.hpp"
@@ -77,7 +79,8 @@ int g_hle_top = 0;               // cached once from config.txt hle_top=N (never
 // The watchdog's view of the guest: the last HLE import it called (the stall is usually inside or right after one).
 std::atomic<uint32_t> g_last_nid{0};
 std::atomic<const char*> g_last_library{nullptr};
-std::atomic<uint64_t> g_import_calls{0};
+std::atomic<uint32_t> g_import_calls{0};
+std::atomic<uint64_t> g_last_presented{0};
 std::atomic<bool> g_wd_stop{false};
 plat::Thread* g_wd_thread = nullptr;
 
@@ -128,6 +131,7 @@ Snap take() {
     s.underruns = (plat::audio_is_open() ? plat::audio_stats().underruns : 0) + portablekit::audio::AudioSink::instance().telemetry().underruns;
     if (gpu::Renderer* r = media_renderer()) {
         s.presented = r->frames_presented();
+        g_last_presented.store(s.presented, std::memory_order_relaxed);
         s.submits = r->draws_submitted();
 #if !defined(INFECTED_NO_GL)
         // total_stats() only takes in a frame's counters when reset_frame_stats() is called (the replay tools do; the game does not): add the open frame.
@@ -489,17 +493,171 @@ void report(const char* why) {
     g_last = now;
 }
 
-// A thread on core 2 that logs when the game has not flipped for `watchdog` seconds (config.txt, default 8, 0 = off): the last HLE
-// import called, the guest pc and the thread table. It only reads; the stall itself is not touched.
+// The watchdog (config.txt: watchdog=8 seconds without a presentation, freeze_secs=10 seconds without ANY progress, freeze_dump=0
+// opt-in, watchdog_core=2). It reads only; the stall itself is not touched. Three things it does:
+//   1. START+SELECT+L+R held for 3 s ends the process (a game that no longer reads the pad).
+//   2. "[watchdog] no presentation ..." in the log, as before (the log is written by the plat-log thread, so it needs that thread).
+//   3. When nothing at all moves for freeze_secs (no flip, no presentation, no guest import call, no
+//      GL swap, no hardware movie decode) it writes a snapshot straight to ux0:data/infected/freeze.txt with plain sceIo calls
+//      and sceIoSyncByFd, bypassing the log queue and its writer thread: the table of every platform thread (state, what it
+//      waits on, the core it ran on, CPU time used and how much of it in the last 100 ms), the last checkpoint ("beat") of the
+//      log writer, the audio pump, the GL swap and the hardware decoder with its age, the counters and the guest's own
+//      view. When freeze_dump > 0 (opt-in diagnostic, e.g. 60) it faults on purpose after that many seconds so the console
+//      writes a psp2core dump with every thread's PC, LR and stack.
+// It runs on core 2 and above the helpers' priority: it used to sit on core 3 below everything, i.e. on the core and at the rank
+// where a stall of the helper core silenced it together with the log writer.
+constexpr size_t kSnapBytes = 24 * 1024;
+char g_snap[kSnapBytes];   // only the watchdog thread writes it (a 64 KiB stack is not the place for 24 KiB)
+size_t g_snap_len = 0;
+
+void snap_add(const char* fmt, ...) PLAT_PRINTF(1, 2);
+void snap_add(const char* fmt, ...) {
+    if (g_snap_len + 1 >= kSnapBytes) return;
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = vsnprintf(g_snap + g_snap_len, kSnapBytes - g_snap_len, fmt, ap);
+    va_end(ap);
+    if (n > 0) g_snap_len = std::min(kSnapBytes - 1, g_snap_len + (size_t)n);
+}
+
+const char* thread_status_name(int s) {
+    switch (s) {
+        case 1: return "RUNNING";
+        case 2: return "READY";
+        case 4: return "STANDBY";
+        case 8: return "WAITING";
+        case 16: return "DORMANT";
+        case 32: return "DEAD";
+        default: return s < 0 ? "gone" : "?";
+    }
+}
+
+struct Progress {
+    uint64_t flips = 0, presented = 0, swaps = 0, movie_hw = 0;
+    uint32_t imports = 0;
+    bool operator==(const Progress& o) const {
+        return flips == o.flips && presented == o.presented && imports == o.imports && swaps == o.swaps && movie_hw == o.movie_hw;
+    }
+};
+
+Progress read_progress() {
+    Progress p;
+    p.flips = bringup::flip_count();
+    p.presented = g_last_presented.load(std::memory_order_relaxed);
+    p.imports = g_import_calls.load(std::memory_order_relaxed);
+    p.swaps = plat::g_beats[plat::kBeatGlSwap].n.load(std::memory_order_relaxed);
+    p.movie_hw = plat::g_beats[plat::kBeatMovieHw].n.load(std::memory_order_relaxed);
+    return p;
+}
+
+void freeze_path(char* out, size_t n) {
+    const char* lp = plat::log_path();
+    snprintf(out, n, "%s", lp && lp[0] ? lp : "ux0:data/infected/log.txt");
+    char* slash = strrchr(out, '/');
+    if (slash) *(slash + 1) = 0;
+    else out[0] = 0;
+    strncat(out, "freeze.txt", n - strlen(out) - 1);
+}
+
+// Stage 1 (platform threads, beats, counters: nothing in it can wait for a lock the game holds) is on the card, synced, before stage 2
+// (the guest's thread table, which allocates and so could wait for a lock a stuck thread holds) is tried.
+void write_freeze_snapshot(const char* why, uint64_t stalled_us, int event_no, const Progress& p) {
+    char path[300];
+    freeze_path(path, sizeof(path));
+    const uint64_t now = plat::now_us();
+    g_snap_len = 0;
+    snap_add("=== freeze snapshot #%d at process time %.3f s: %s (nothing moved for %.1f s)\n", event_no, now / 1e6, why, stalled_us / 1e6);
+    snap_add("counters: flips=%llu presented=%llu guest_imports=%u gl_swaps=%llu movie_hw_calls=%llu power_ticks=%llu\n",
+             (unsigned long long)p.flips, (unsigned long long)p.presented, (unsigned)p.imports, (unsigned long long)p.swaps,
+             (unsigned long long)p.movie_hw, (unsigned long long)plat::power_tick_count());
+    {
+        const plat::LogStats ls = plat::log_stats();
+        snap_add("log: async=%d queued=%llu dropped=%llu max_depth=%u (a writer that is stuck in sceIoWrite shows as beat log-writer 'io-write' below)\n",
+                 ls.async ? 1 : 0, (unsigned long long)ls.queued, (unsigned long long)ls.dropped, ls.max_depth);
+    }
+    for (int i = 0; i < plat::kBeatCount; i++) {
+        const plat::BeatSlot& b = plat::g_beats[i];
+        const uint64_t t = b.t_us.load(std::memory_order_relaxed);
+        const char* what = b.what.load(std::memory_order_relaxed);
+        snap_add("beat %-10s n=%llu last='%s' %s%.3f s ago\n", plat::beat_name(i), (unsigned long long)b.n.load(std::memory_order_relaxed),
+                 what ? what : "-", t ? "" : "never, ", t ? (now - t) / 1e6 : 0.0);
+    }
+    plat::ThreadSnap a[40], b[40];
+    const int na = plat::thread_snapshot(a, 40);
+    plat::sleep_us(100000);
+    const int nb = plat::thread_snapshot(b, 40);
+    snap_add("threads (state now; run_us = CPU time used so far, +d = used in the 100 ms between two samples):\n");
+    int ready_idle_c3 = 0, c3 = 0;
+    for (int i = 0; i < nb; i++) {
+        const plat::ThreadSnap& t = b[i];
+        const uint64_t before = i < na && a[i].id == t.id ? a[i].run_us : t.run_us;
+        const uint64_t d = t.run_us - before;
+        snap_add("  id=0x%08X %-16s core=%d prio=%d %-8s wait_type=0x%X wait_id=0x%X cpu=%d run_us=%llu (+%llu)\n", (unsigned)t.id, t.name, t.core,
+                 t.prio, thread_status_name(t.status), t.wait_type, (unsigned)t.wait_id, t.cpu, (unsigned long long)t.run_us, (unsigned long long)d);
+        if (t.core == 3 && t.status > 0) {
+            c3++;
+            if (t.status == 2 && d == 0) ready_idle_c3++;
+        }
+    }
+    if (c3 > 0 && ready_idle_c3 > 0)
+        snap_add("verdict hint: %d of %d live core-3 helper threads are READY yet used no CPU in 100 ms: the helper core is not running them\n", ready_idle_c3, c3);
+    plat::file_write_sync(path, g_snap, g_snap_len, event_no > 1);
+
+    // Stage 2: the guest's view.
+    g_snap_len = 0;
+    const char* lib = g_last_library.load(std::memory_order_relaxed);
+    std::string name = "?";
+    if (psprecomp::Runtime* rt = g_rt.load(std::memory_order_acquire); rt && lib) {
+        const auto n = rt->nids().resolve(std::string(lib), g_last_nid.load(std::memory_order_relaxed));
+        if (n) name = *n;
+    }
+    snap_add("guest: last HLE import %s | guest pc 0x%08X | gl %s\n", name.c_str(), g_cpu_pc(), plat::gl_is_ready() ? "up" : "down");
+    plat::file_write_sync(path, g_snap, g_snap_len, true);
+    if (stalled_us >= 10000000ull && g_import_calls.load(std::memory_order_relaxed) == p.imports) {
+        g_snap_len = 0;
+        const std::string text = kernel().describe_threads();
+        snap_add("guest threads:\n%.*s\n", (int)std::min<size_t>(text.size(), 8 * 1024), text.c_str());
+        plat::file_write_sync(path, g_snap, g_snap_len, true);
+    }
+    plat::logf("[watchdog] freeze snapshot #%d written to %s (%s)", event_no, path, why);
+}
+
 void watchdog_main(void*) {
     const uint64_t limit_us = (uint64_t)cfg_int("watchdog", 8) * 1000000ull;
-    uint64_t last_flips = bringup::flip_count();
+    const uint64_t freeze_us = (uint64_t)cfg_int("freeze_secs", 10) * 1000000ull;
+    const uint64_t dump_us = (uint64_t)cfg_int("freeze_dump", 0) * 1000000ull;
+    uint64_t last_presented = g_last_presented.load(std::memory_order_relaxed);
     uint64_t last_change = plat::now_us();
     uint64_t last_report = 0;
     uint64_t combo_since = 0;
+    Progress prog = read_progress();
+    uint64_t prog_change = plat::now_us();
+    int events = 0;
+    uint64_t next_event_us = freeze_us;   // the stall length at which the next snapshot is taken (10 s, then 30 s, 90 s ...)
+    bool dumped = false;
+    uint64_t slept_from = plat::now_us();
     while (!g_wd_stop.load(std::memory_order_relaxed)) {
-        plat::sleep_us(500000);
+        plat::sleep_us(250000);
         const uint64_t now = plat::now_us();
+        // If this thread's own 250 ms sleep took over 2 s, the whole process was stopped (PS button / LiveArea, suspend
+        // and resume, or a system dialog) or this thread was not served. Restart the stall windows so freeze_dump never
+        // faults a process that was merely suspended.
+        if (now - slept_from > 2000000ull) {
+            plat::logf("[watchdog] own sleep took %.1f s (process suspended?): stall windows restarted", (now - slept_from) / 1e6);
+            prog = read_progress();
+            prog_change = now;
+            events = 0;
+            next_event_us = freeze_us;
+            dumped = false;
+            last_change = now;
+            last_report = 0;
+            slept_from = plat::now_us();
+            continue;
+        }
+        struct SleptFrom {   // the next sleep is timed from the end of this pass (a snapshot's card writes are not part of the sleep)
+            uint64_t& v;
+            ~SleptFrom() { v = plat::now_us(); }
+        } slept_from_guard{slept_from};
         // Last resort out of a game that no longer reads the pad: START+SELECT+L+R held for 3 s ends the process.
         {
             plat::PadState pad;
@@ -515,15 +673,44 @@ void watchdog_main(void*) {
                 combo_since = 0;
             }
         }
+        // Nothing moves at all: the whole-process freeze (also a stalled helper core, which silences the log with it).
+        if (freeze_us > 0) {
+            const Progress now_prog = read_progress();
+            if (!(now_prog == prog)) {
+                if (events > 0) plat::logf("[watchdog] progress resumed after %.1f s", (now - prog_change) / 1e6);
+                prog = now_prog;
+                prog_change = now;
+                events = 0;
+                next_event_us = freeze_us;
+                dumped = false;
+            } else {
+                const uint64_t stalled = now - prog_change;
+                if (stalled >= next_event_us && events < 6) {
+                    events++;
+                    next_event_us = stalled * 3;
+                    write_freeze_snapshot("no flip, presentation, guest import call, GL swap or hardware decode", stalled, events, now_prog);
+                }
+                if (dump_us > 0 && !dumped && stalled >= dump_us) {
+                    dumped = true;
+                    static const char msg[] = "freeze_dump: still no progress: faulting on purpose now so the console writes a psp2core dump of every thread\n";
+                    char path[300];
+                    freeze_path(path, sizeof(path));
+                    plat::file_write_sync(path, msg, sizeof(msg) - 1, true);
+                    volatile uint32_t* bad = reinterpret_cast<volatile uint32_t*>(0x10);
+                    *bad = 0xF0E0D0C0u;
+                }
+            }
+        }
         const uint64_t flips = bringup::flip_count();
-        if (flips != last_flips) {
-            if (last_report) plat::logf("[watchdog] flips resumed after %.1f s", (now - last_change) / 1e6);
-            last_flips = flips;
+        const auto presented = g_last_presented.load(std::memory_order_relaxed);
+        if (presented != last_presented) {
+            if (last_report) plat::logf("[watchdog] presentations resumed after %.1f s", (now - last_change) / 1e6);
+            last_presented = presented;
             last_change = now;
             last_report = 0;
             continue;
         }
-        if (now - last_change < limit_us || (last_report && now - last_report < 10000000ull)) continue;
+        if (limit_us == 0 || now - last_change < limit_us || (last_report && now - last_report < 10000000ull)) continue;
         last_report = now;
         const char* lib = g_last_library.load(std::memory_order_relaxed);
         std::string name = "?";
@@ -531,8 +718,8 @@ void watchdog_main(void*) {
             const auto n = rt->nids().resolve(std::string(lib), g_last_nid.load(std::memory_order_relaxed));
             if (n) name = *n;
         }
-        plat::logf("[watchdog] no flip for %.1f s (flips=%llu) | last HLE import %s | %llu imports so far | guest pc 0x%08X | gl %s", (now - last_change) / 1e6,
-                   (unsigned long long)flips, name.c_str(), (unsigned long long)g_import_calls.load(std::memory_order_relaxed), g_cpu_pc(),
+        plat::logf("[watchdog] no presentation observed for %.1f s (guest flips=%llu, presented=%llu) | last HLE import %s | %u imports so far | guest pc 0x%08X | gl %s", (now - last_change) / 1e6,
+                   (unsigned long long)flips, (unsigned long long)presented, name.c_str(), (unsigned)g_import_calls.load(std::memory_order_relaxed), g_cpu_pc(),
                    plat::gl_is_ready() ? "up" : "down");
         plat::log_flush();
     }
@@ -561,13 +748,13 @@ void install() {
         if (plat::now_us() - g_last.t_us >= 1000000ull) report("");
     });
     plat::logf("status: per-second [stat] lines enabled");
-    if (cfg_int("watchdog", 8) > 0 && !g_wd_thread) {
+    if ((cfg_int("watchdog", 8) > 0 || cfg_int("freeze_secs", 10) > 0) && !g_wd_thread) {
         plat::ThreadDesc d;
         d.name = "watchdog";
         d.fn = &watchdog_main;
         d.stack_bytes = 64 * 1024;
-        d.core = plat::helper_core();
-        d.priority = 8;   // below everything that matters
+        d.core = cfg_int("watchdog_core", 0) == 2 ? 2 : plat::helper_core();   // Use measured helper_core() by default; watchdog_core=2 pins to core 2.
+        d.priority = -8;   // it sleeps 250 ms between 20 us of work: above the helpers, so a busy helper cannot starve it
         g_wd_thread = plat::thread_start(d);
     }
 }

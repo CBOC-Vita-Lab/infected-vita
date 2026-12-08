@@ -76,6 +76,25 @@ struct LogStats {
 };
 LogStats log_stats();
 
+// ---- freeze diagnosis (docs/MOVIE-FREEZE.md)
+// One row per platform thread the watchdog may look at. status: Vita SCE_KERNEL_THREADSTATUS_* (1 running, 2 ready, 4 standby,
+// 8 waiting, 16 dormant, 32 dead), -1 when the thread no longer exists. run_us: CPU time the thread has used so far.
+struct ThreadSnap {
+    char name[24];
+    int id = 0;
+    int core = -1;            // the core it was started for (-1 unknown)
+    int prio = 0;             // the relative priority it was started with
+    int status = -1;
+    unsigned wait_type = 0;
+    int wait_id = 0;
+    int cpu = -1;             // the core it last ran on
+    uint64_t run_us = 0;
+};
+void thread_register_self(const char* name);              // adds the calling thread to the table (platform threads are added by thread_start)
+int thread_snapshot(ThreadSnap* out, int max);            // rows written; reads kernel state only, takes no lock the game holds
+// Writes (or appends) text to a file by plain sceIo calls (no log queue, no log lock), sceIoSyncByFd before the close. Desktop: false.
+bool file_write_sync(const char* path, const char* data, size_t len, bool append);
+
 // ============================================================================================ clock
 // Monotonic microseconds since process start. Vita: sceKernelGetProcessTimeLow() with lock-free atomic 64-bit extension
 // synced from sceKernelGetProcessTimeWide() on init() and resume. Never goes backwards.

@@ -33,6 +33,19 @@ void hud_enable(bool on);
 void message_show(const char* title, const char* body, const char* footer);
 void message_hide();
 
+// The loading screen (PortableKit host/loading, config.txt ui_loading_bar, default 1): a loading BAR over the game's own art from the disc,
+// shown from the start of the program until the game's FIRST present, from whatever path it comes (the overlay sees every swap that did not
+// come from present() below). The start-up code names the phase it is in and how much of the whole bar the phase owns; the screen does the
+// rest (spinner, percentage, remaining time, fade). It ends once and for good: nothing brings it back over the game. With ui_loading_bar=0
+// the old text boot screen is used.
+void loading_begin();   // fades in (once; never after the game's first picture)
+// A phase: the caption, the share of the whole bar it owns (from..to), eta (show the remaining time), creep_tau_s > 0 for a phase without a
+// progress of its own (the bar creeps so it never sits still), a footer line.
+void loading_phase(const char* caption, float from, float to, bool eta = false, float creep_tau_s = 0.0f, const char* footer = nullptr);
+void loading_progress(float local, const char* detail = nullptr);   // 0..1 inside the phase; draws at most every 150 ms
+void loading_pump();                                                // draws if 150 ms passed (long loops with no progress of their own)
+bool loading_active();                                              // the screen is up (or fading out)
+
 // Draws one frame of the current screen from the GL thread (clear + swap). Used while nothing else presents frames.
 void present();
 

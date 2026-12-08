@@ -12,6 +12,7 @@
 namespace app::settings {
 
 void init();
+void log_non_default();
 int msaa_samples();
 bool vsync();
 void install_appliers();

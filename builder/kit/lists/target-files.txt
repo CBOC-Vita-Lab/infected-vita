@@ -109,6 +109,7 @@ arm-vita-eabi/lib/libSceNetCtl_stub.a
 arm-vita-eabi/lib/libSceNet_stub.a
 arm-vita-eabi/lib/libScePower_stub.a
 arm-vita-eabi/lib/libSceProcessmgr_stub.a
+arm-vita-eabi/lib/libScePromoterUtil_stub_weak.a
 arm-vita-eabi/lib/libScePspnetAdhoc_stub.a
 arm-vita-eabi/lib/libSceRtc_stub.a
 arm-vita-eabi/lib/libSceShaccCg_stub.a
