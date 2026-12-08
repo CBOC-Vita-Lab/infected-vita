@@ -3,6 +3,7 @@
 #include "infected_controls.hpp"
 
 #include "profile.hpp"
+#include "perf/fast_clock.hpp"
 #include "settings/port_settings.hpp"
 #include "psprecomp/corpus_abi.hpp"
 #include "psprecomp/exec.hpp"
@@ -205,9 +206,9 @@ void frame(Runtime &runtime, std::uint64_t flip) {
     if (s.wanted == 1.0f && s.applied == 1.0f && s.cells.empty()) return;
     if (flip >= s.scan_due) {
         const std::size_t before = s.cells.size();
-        const auto t0 = std::chrono::steady_clock::now();
+        const auto t0 = portablekit::fast_clock::now();
         scan_cells(runtime, flip);
-        if (s.verbose) std::fprintf(stderr, "[tune] scan took %.2f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        if (s.verbose) std::fprintf(stderr, "[tune] scan took %.2f ms\n", std::chrono::duration<double, std::milli>(portablekit::fast_clock::now() - t0).count());
         // a level creates its CellVolumes while it loads: look again a few times, then now and then
         s.scan_due = flip + std::clamp<std::uint64_t>(flip - s.world_since, 30u, 900u);
         // a scan walks the whole 24 MB (about 10 ms on this host, more on a Vita): the CellVolumes of a level all exist within a second of its renderer, so

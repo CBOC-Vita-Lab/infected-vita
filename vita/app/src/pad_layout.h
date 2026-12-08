@@ -26,7 +26,7 @@ constexpr uint32_t kL3       = 0x00080000u;
 constexpr uint32_t kR3       = 0x00100000u;
 
 constexpr uint64_t kAutoFireHalfPeriodUs = 33333;   // ~15 Hz fallback pulse (33.3 ms down, 33.3 ms up), synced to 30 Hz game loop
-constexpr uint64_t kSelectTapMaxUs       = 350000;  // SELECT pressed & released < 350 ms (without START) -> Map pulse
+constexpr uint64_t kSelectTapMaxUs       = 500000;  // SELECT pressed & released < 500 ms (without START) -> Map pulse
 constexpr uint64_t kMapPulseUs           = 120000;  // 120 ms Map pulse so the 30 Hz game reliably samples it
 constexpr uint8_t  kStickLow             = 40;      // fallback right stick y flick thresholds (when twin_stick_hooks == false)
 constexpr uint8_t  kStickHigh            = 216;
@@ -128,7 +128,7 @@ inline uint32_t apply(State& st, const Input& in, const Options& opt, uint64_t n
 
     uint32_t out = (in.buttons & kPspMask) & ~(kLTrigger | kRTrigger);
 
-    // Track short SELECT tap (< 350 ms, without START) -> 120 ms Map (PSP L) pulse.
+    // Track short SELECT tap (< 500 ms, without START) -> 120 ms Map (PSP L) pulse.
     if (in.buttons & kSelect) {
         if (!st.select_down) {
             st.select_down = true;

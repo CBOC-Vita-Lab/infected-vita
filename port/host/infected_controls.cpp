@@ -1,6 +1,7 @@
 #include "infected_controls.hpp"
 
 #include "overlay/overlay_host.hpp"
+#include "perf/fast_clock.hpp"
 #include "psprecomp/corpus_abi.hpp"
 #include "psprecomp/exec.hpp"
 #include "psprecomp/runtime.hpp"
@@ -8,8 +9,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -82,6 +85,27 @@ std::atomic<float> g_ly{0.0f};
 std::atomic<float> g_rx{0.0f};
 std::atomic<float> g_ry{0.0f};
 std::atomic<bool> g_fire_held{false};
+// Last time/frame the twin-stick hook really drove the player. The PSP stick is only zeroed for the game while this is
+// fresh, so a hook that never fires cannot leave the game with a dead stick, and pausing/cutscenes reset it immediately.
+std::atomic<std::int64_t> g_drive_ms{-1000000};
+std::atomic<std::uint64_t> g_frame_seq{1u};
+std::atomic<std::uint64_t> g_drive_frame{0u};
+
+std::int64_t fast_ms() noexcept {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               portablekit::fast_clock::now().time_since_epoch())
+        .count();
+}
+
+psprecomp::LeanEntry g_orig_ctrl = nullptr;
+psprecomp::LeanEntry g_orig_cam = nullptr;
+psprecomp::LeanEntry g_turn_fn = nullptr;
+psprecomp::LeanEntry g_cycle_fn = nullptr;
+
+inline void call_guest_fast_or_dispatch(psprecomp::LeanEntry fast_fn, std::uint32_t pc) {
+    if (fast_fn != nullptr) fast_fn();
+    else pk_guest_call(pc);
+}
 
 std::atomic<float> g_pitch_bias_deg{0.0f};
 std::atomic<std::uint32_t> g_last_cam{0u};
@@ -104,10 +128,6 @@ float read_msg_dt(std::uint32_t msg) noexcept {
 }
 
 void player_ctrl_wrapper(psprecomp::CorpusRuntime &, psprecomp::AllegrexContext &ctx) {
-    static const psprecomp::LeanEntry original = psprecomp::exec_lean_entry(kPlayerCtrlHandleEvents);
-    static const psprecomp::LeanEntry turn_fn = psprecomp::exec_lean_entry(kTurnPlayerFn);
-    static const psprecomp::LeanEntry cycle_fn = psprecomp::exec_lean_entry(kCycleTargetFn);
-
     const std::uint32_t ctrl = ctx.gpr[4];
     const std::uint32_t msg = ctx.gpr[5];
     const std::uint32_t saved_ra = ctx.gpr[31];
@@ -117,12 +137,17 @@ void player_ctrl_wrapper(psprecomp::CorpusRuntime &, psprecomp::AllegrexContext 
                          in_ram(msg) &&
                          rd32(msg) == rd32(kMsgDoTickIdAddr);
     const bool active = is_tick && live_gate();
+    {
+        static bool said_tick = false, said_active = false;
+        if (is_tick && !said_tick) { said_tick = true; std::fprintf(stderr, "[controls] hook: first player tick seen\n"); }
+        if (active && !said_active) { said_active = true; std::fprintf(stderr, "[controls] hook: first live-gameplay tick (twin-stick is driving)\n"); }
+    }
 
     if (active && portablekit::port::auto_fire() && g_fire_held.load(std::memory_order_relaxed)) {
         wr32(ctrl + 0x1E4u, 0u);
     }
 
-    if (original != nullptr) original();
+    call_guest_fast_or_dispatch(g_orig_ctrl, kPlayerCtrlHandleEvents);
 
     if (active) {
         const std::uint32_t player = rd32(ctrl + 0x258u);
@@ -136,17 +161,20 @@ void player_ctrl_wrapper(psprecomp::CorpusRuntime &, psprecomp::AllegrexContext 
             const float rx = g_rx.load(std::memory_order_relaxed);
 
             if ((lock_state == 0u || lock_state == 3u) && flip_state == 0u) {
+                g_drive_ms.store(fast_ms(), std::memory_order_relaxed);
+                const std::uint64_t seq = g_frame_seq.load(std::memory_order_relaxed);
+                g_drive_frame.store(seq > 0u ? seq : 1u, std::memory_order_relaxed);
                 if (std::fabs(rx) < 0.40f) g_flick_armed = true;
                 g_flick_cooldown = 0.0f;
 
                 // 1. Right Stick X -> Smooth Yaw Turning
                 const float abs_rx = std::fabs(rx);
                 const float rx_c = (rx >= 0.0f ? 1.0f : -1.0f) * (0.35f * abs_rx + 0.65f * rx * rx);
-                static constexpr float kSensDegPerSec[4] = {125.0f, 190.0f, 260.0f, 340.0f};
+                static constexpr float kSensDegPerSec[10] = {95.0f, 125.0f, 155.0f, 190.0f, 225.0f, 260.0f, 295.0f, 330.0f, 365.0f, 405.0f};
                 const std::uint8_t sens_idx = portablekit::port::aim_sensitivity_index();
-                const float sens_deg_s = kSensDegPerSec[sens_idx < 4u ? sens_idx : 1u];
+                const float sens_deg_s = kSensDegPerSec[sens_idx < 10u ? sens_idx : 3u];
 
-                if (std::fabs(rx_c) > 0.001f && dt > 0.0f && turn_fn != nullptr) {
+                if (std::fabs(rx_c) > 0.001f && dt > 0.0f) {
                     const float delta_deg = -rx_c * sens_deg_s * dt;
                     const float orig_max_turn = rdf(player + 0x478u);
                     if (std::fabs(delta_deg) > orig_max_turn) {
@@ -155,7 +183,7 @@ void player_ctrl_wrapper(psprecomp::CorpusRuntime &, psprecomp::AllegrexContext 
                     const psprecomp::AllegrexContext saved = ctx;
                     ctx.gpr[4] = player;
                     ctx.fpr[12] = delta_deg;
-                    turn_fn();
+                    call_guest_fast_or_dispatch(g_turn_fn, kTurnPlayerFn);
                     ctx = saved;
                     wrf(player + 0x478u, orig_max_turn);
 
@@ -203,12 +231,12 @@ void player_ctrl_wrapper(psprecomp::CorpusRuntime &, psprecomp::AllegrexContext 
                 const float abs_rx = std::fabs(rx);
                 if (abs_rx < 0.40f) {
                     g_flick_armed = true;
-                } else if (g_flick_armed && abs_rx > 0.78f && g_flick_cooldown <= 0.0f && cycle_fn != nullptr) {
+                } else if (g_flick_armed && abs_rx > 0.78f && g_flick_cooldown <= 0.0f) {
                     g_flick_armed = false;
                     g_flick_cooldown = 0.25f;
                     const psprecomp::AllegrexContext saved = ctx;
                     ctx.gpr[4] = ctrl;
-                    cycle_fn();
+                    call_guest_fast_or_dispatch(g_cycle_fn, kCycleTargetFn);
                     ctx = saved;
                 }
             } else {
@@ -221,8 +249,6 @@ void player_ctrl_wrapper(psprecomp::CorpusRuntime &, psprecomp::AllegrexContext 
 }
 
 void camera_handle_events_wrapper(psprecomp::CorpusRuntime &, psprecomp::AllegrexContext &ctx) {
-    static const psprecomp::LeanEntry original = psprecomp::exec_lean_entry(kCameraHandleEvents);
-
     const std::uint32_t cam = ctx.gpr[4];
     const std::uint32_t msg = ctx.gpr[5];
     const std::uint32_t saved_ra = ctx.gpr[31];
@@ -250,12 +276,12 @@ void camera_handle_events_wrapper(psprecomp::CorpusRuntime &, psprecomp::Allegre
         wrf(cam + 0x170u, std::clamp(orig_min + bias, -10.0f, 65.0f));
         wrf(cam + 0x174u, std::clamp(orig_max + bias, -10.0f, 65.0f));
 
-        if (original != nullptr) original();
+        call_guest_fast_or_dispatch(g_orig_cam, kCameraHandleEvents);
 
         wrf(cam + 0x170u, orig_min);
         wrf(cam + 0x174u, orig_max);
     } else {
-        if (original != nullptr) original();
+        call_guest_fast_or_dispatch(g_orig_cam, kCameraHandleEvents);
     }
 
     ctx.pc = saved_ra;
@@ -264,35 +290,65 @@ void camera_handle_events_wrapper(psprecomp::CorpusRuntime &, psprecomp::Allegre
 } // namespace
 
 void install(psprecomp::Runtime &runtime) {
-    if (bot_or_script_active() ||
-        !psprecomp::exec_have_lean_table() ||
-        psprecomp::exec_lean_entry(kPlayerCtrlHandleEvents) == nullptr ||
-        psprecomp::exec_lean_entry(kCameraHandleEvents) == nullptr ||
-        psprecomp::exec_lean_entry(kTurnPlayerFn) == nullptr ||
-        psprecomp::exec_lean_entry(kCycleTargetFn) == nullptr) {
+    g_orig_ctrl = nullptr;
+    g_orig_cam = nullptr;
+    g_turn_fn = nullptr;
+    g_cycle_fn = nullptr;
+    g_drive_ms.store(-1000000, std::memory_order_relaxed);
+    g_frame_seq.store(1u, std::memory_order_relaxed);
+    g_drive_frame.store(0u, std::memory_order_relaxed);
+    g_live_gameplay.store(false, std::memory_order_release);
+    g_unlocked_gameplay.store(false, std::memory_order_release);
+    g_pitch_bias_deg.store(0.0f, std::memory_order_relaxed);
+    g_last_cam.store(0u, std::memory_order_relaxed);
+    g_flick_armed = true;
+    g_flick_cooldown = 0.0f;
+
+    if (bot_or_script_active()) {
+        std::fprintf(stderr, "[controls] twin-stick hooks NOT installed: bot/script active (the stick passes through to the game)\n");
         g_hooks_installed.store(false, std::memory_order_release);
         return;
     }
 
     auto &mem = runtime.memory();
     if (!mem.contains(kPlayerCtrlVtableSlot, 4u) || mem.load32(kPlayerCtrlVtableSlot) != kPlayerCtrlHandleEvents) {
+        std::fprintf(stderr, "[controls] twin-stick hooks NOT installed: player controller vtable slot holds 0x%08X, expected 0x%08X\n",
+                     mem.contains(kPlayerCtrlVtableSlot, 4u) ? mem.load32(kPlayerCtrlVtableSlot) : 0u, kPlayerCtrlHandleEvents);
         g_hooks_installed.store(false, std::memory_order_release);
         return;
+    }
+
+    if (psprecomp::exec_have_lean_table()) {
+        g_orig_ctrl = psprecomp::exec_lean_entry(kPlayerCtrlHandleEvents);
+        g_orig_cam = psprecomp::exec_lean_entry(kCameraHandleEvents);
+        g_turn_fn = psprecomp::exec_lean_entry(kTurnPlayerFn);
+        g_cycle_fn = psprecomp::exec_lean_entry(kCycleTargetFn);
     }
 
     // Patch only the vtable pointers to sentinel addresses outside g_lean_entry[] so g_lean_fast_ok stays 1.
     runtime.register_function(kPlayerCtrlHookAddr, &player_ctrl_wrapper, "infected_player_ctrl_handle_events");
     runtime.register_function(kCameraHookAddr, &camera_handle_events_wrapper, "infected_camera_handle_events");
     mem.store32(kPlayerCtrlVtableSlot, kPlayerCtrlHookAddr);
+    int cam_patched = 0;
     for (std::uint32_t slot : kCameraVtableSlots) {
         if (mem.contains(slot, 4u) && mem.load32(slot) == kCameraHandleEvents) {
             mem.store32(slot, kCameraHookAddr);
+            ++cam_patched;
         }
     }
     g_hooks_installed.store(true, std::memory_order_release);
+    std::fprintf(stderr,
+                 "[controls] twin-stick hooks installed (ctrl=%s cam=%s turn=%s cycle=%s cam_slots=%d)\n",
+                 g_orig_ctrl != nullptr ? "lean" : "dispatch",
+                 g_orig_cam != nullptr ? "lean" : "dispatch",
+                 g_turn_fn != nullptr ? "lean" : "dispatch",
+                 g_cycle_fn != nullptr ? "lean" : "dispatch",
+                 cam_patched);
 }
 
 void frame(psprecomp::Runtime &) {
+    g_frame_seq.fetch_add(1u, std::memory_order_relaxed);
+
     const std::uint32_t world = rd32(kWorldSingleton);
     const std::uint32_t paused_mode = rd32(kPausedMode);
     const std::uint32_t ctrl = rd32(kPlayerCtrlSingleton);
@@ -315,10 +371,23 @@ void frame(psprecomp::Runtime &) {
         g_pitch_bias_deg.store(0.0f, std::memory_order_relaxed);
     }
 
+    if (!live || !unlocked || portablekit::port::control_layout() != portablekit::port::ControlLayout::Modern) {
+        g_drive_ms.store(-1000000, std::memory_order_relaxed);
+        g_drive_frame.store(0u, std::memory_order_relaxed);
+    }
+
     if (portablekit::port::control_layout() != portablekit::port::ControlLayout::Modern) {
         g_pitch_bias_deg.store(0.0f, std::memory_order_relaxed);
     }
 
+    {
+        static int last_live = -1, last_unlocked = -1;
+        if (static_cast<int>(live) != last_live || static_cast<int>(unlocked) != last_unlocked) {
+            last_live = live; last_unlocked = unlocked;
+            std::fprintf(stderr, "[controls] gameplay state: live=%d unlocked=%d (world=%d paused_mode=%u ctrl_ok=%d player_ok=%d) hooks=%d\n", live ? 1 : 0, unlocked ? 1 : 0,
+                         in_ram(world) ? 1 : 0, paused_mode, ctrl_ok ? 1 : 0, player_ok ? 1 : 0, g_hooks_installed.load() ? 1 : 0);
+        }
+    }
     g_live_gameplay.store(live, std::memory_order_release);
     g_unlocked_gameplay.store(unlocked, std::memory_order_release);
 }
@@ -329,6 +398,16 @@ bool is_live_gameplay() noexcept {
 
 bool is_unlocked_gameplay() noexcept {
     return g_unlocked_gameplay.load(std::memory_order_acquire);
+}
+
+bool hook_drive_fresh() noexcept {
+    const std::uint64_t drive_frame = g_drive_frame.load(std::memory_order_relaxed);
+    const std::uint64_t frame_seq = g_frame_seq.load(std::memory_order_relaxed);
+    if (drive_frame > 0u && frame_seq >= drive_frame && (frame_seq - drive_frame) <= 2u) {
+        return true;
+    }
+    const std::int64_t drive_ms = g_drive_ms.load(std::memory_order_relaxed);
+    return drive_ms >= 0 && (fast_ms() - drive_ms) < 250;
 }
 
 bool hooks_installed() noexcept {

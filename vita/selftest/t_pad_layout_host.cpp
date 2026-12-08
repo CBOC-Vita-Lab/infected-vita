@@ -33,7 +33,7 @@ int main() {
         in.buttons = kL2 | kR2 | kL3 | kR3 | kStart;
         CHECK(apply(st, in, opt, 2000) == (kLTrigger | kRTrigger | kStart));
 
-        // Modern in menus (in_gameplay = false): passthrough + state reset.
+        // Modern in menus (in_gameplay = false): passthrough + state reset (no trigger/rear-touch remapping).
         opt.modern = true;
         opt.in_gameplay = false;
         in.has_ext_triggers = false;
@@ -41,6 +41,20 @@ int main() {
         in.rear_left = true;
         in.rear_right = true;
         CHECK(apply(st, in, opt, 3000) == (kLTrigger | kRTrigger | kSelect));
+        // Menu passthrough does NOT treat R1 or R2 as Modern fire, only Cross.
+        in.buttons = kRTrigger;
+        CHECK(!is_fire_held(in, opt));
+        in.buttons = kCross;
+        CHECK(is_fire_held(in, opt));
+        in.has_ext_triggers = true;
+        in.buttons = kR2;
+        CHECK(!is_fire_held(in, opt));
+        in.has_ext_triggers = false;
+        opt.modern = false;
+        in.buttons = kRTrigger;
+        CHECK(!is_fire_held(in, opt));
+        in.buttons = kCross;
+        CHECK(is_fire_held(in, opt));
     }
 
     // 2. Modern live gameplay on handheld Vita.
@@ -66,9 +80,14 @@ int main() {
         // L1 -> Lock-on (kRTrigger); R1 -> Fire (kCross).
         in.buttons = kLTrigger;
         CHECK(apply(st, in, opt, 12000) == kRTrigger);
+        CHECK(!is_fire_held(in, opt));
         in.buttons = kRTrigger;
         CHECK(apply(st, in, opt, 13000) == kCross);
         CHECK(is_fire_held(in, opt));
+        in.buttons = kCross;
+        CHECK(is_fire_held(in, opt));
+        in.buttons = kR2;
+        CHECK(!is_fire_held(in, opt));
 
         // Twin-stick hooks active: right_y extremes do NOT open Map.
         in.buttons = 0;
@@ -124,30 +143,53 @@ int main() {
         CHECK(apply(st, in, opt, 319999) == kLTrigger);
         CHECK(apply(st, in, opt, 320000) == 0);
 
-        // Long hold (400 ms >= 350 ms): NO Map pulse on release.
+        // Forgiving tap (400 ms < 500 ms): still emits 120 ms kLTrigger pulse after release.
         in.buttons = kSelect;
-        CHECK(apply(st, in, opt, 500000) == kSelect);
+        CHECK(apply(st, in, opt, 400000) == kSelect);
         in.buttons = 0;
-        CHECK(apply(st, in, opt, 900000) == 0);
+        CHECK(apply(st, in, opt, 800000) == kLTrigger);
+        CHECK(apply(st, in, opt, 919999) == kLTrigger);
+        CHECK(apply(st, in, opt, 920000) == 0);
+
+        // Long hold (550 ms >= 500 ms): NO Map pulse on release.
+        in.buttons = kSelect;
+        CHECK(apply(st, in, opt, 1000000) == kSelect);
+        in.buttons = 0;
+        CHECK(apply(st, in, opt, 1550000) == 0);
 
         // SELECT + START combo (START pressed while SELECT held): NO Map pulse!
         in.buttons = kSelect;
-        CHECK(apply(st, in, opt, 1000000) == kSelect);
+        CHECK(apply(st, in, opt, 1600000) == kSelect);
         in.buttons = kSelect | kStart;
-        CHECK(apply(st, in, opt, 1050000) == (kSelect | kStart));
+        CHECK(apply(st, in, opt, 1650000) == (kSelect | kStart));
         in.buttons = kStart;
-        CHECK(apply(st, in, opt, 1100000) == kStart);
+        CHECK(apply(st, in, opt, 1700000) == kStart);
         in.buttons = 0;
-        CHECK(apply(st, in, opt, 1150000) == 0);
+        CHECK(apply(st, in, opt, 1750000) == 0);
 
-        // Opening overlay menu during SELECT hold resets tap state (no Map pulse on resume).
+        // START + SELECT combo (START pressed before SELECT): NO Map pulse!
+        in.buttons = kStart | kSelect;
+        CHECK(apply(st, in, opt, 1800000) == (kStart | kSelect));
+        in.buttons = 0;
+        CHECK(apply(st, in, opt, 1850000) == 0);
+
+        // Opening overlay menu during SELECT hold or active Map pulse resets state (no Map pulse on resume).
         in.buttons = kSelect;
-        CHECK(apply(st, in, opt, 1200000) == kSelect);
+        CHECK(apply(st, in, opt, 1900000) == kSelect);
         opt.in_gameplay = false;
-        CHECK(apply(st, in, opt, 1250000) == kSelect);
+        CHECK(apply(st, in, opt, 1950000) == kSelect);
         opt.in_gameplay = true;
         in.buttons = 0;
-        CHECK(apply(st, in, opt, 1300000) == 0);
+        CHECK(apply(st, in, opt, 2000000) == 0);
+
+        in.buttons = kSelect;
+        CHECK(apply(st, in, opt, 2100000) == kSelect);
+        in.buttons = 0;
+        CHECK(apply(st, in, opt, 2150000) == kLTrigger);
+        opt.in_gameplay = false;
+        CHECK(apply(st, in, opt, 2160000) == 0);
+        opt.in_gameplay = true;
+        CHECK(apply(st, in, opt, 2170000) == 0);
     }
 
     // 4. PSTV / DS3 / DS4 triggers + swap_triggers.
@@ -194,6 +236,11 @@ int main() {
         CHECK(apply(st, in, opt, 24000) == kCircle);
         in.buttons = kR3;
         CHECK(apply(st, in, opt, 25000) == kLTrigger);
+        in.buttons = kCross;
+        CHECK(is_fire_held(in, opt));
+        opt.swap_triggers = false;
+        in.buttons = kCross;
+        CHECK(is_fire_held(in, opt));
     }
 
     // 5. Radial deadzone rescaling & cardinal independence.
@@ -224,10 +271,31 @@ int main() {
         CHECK(up.x == 0.0f && nearf(up.y, -1.0f));
         CHECK(pack_stick_u8(up.y) == 0);
 
-        // Full corner (255, 255) clamped to unit circle.
+        // Full corners clamped to unit circle.
         StickVec corner = radial_deadzone(255, 255, 10);
         CHECK(nearf(std::hypot(corner.x, corner.y), 1.0f));
         CHECK(nearf(corner.x, 0.707107f) && nearf(corner.y, 0.707107f));
+        StickVec neg_corner = radial_deadzone(0, 0, 10);
+        CHECK(nearf(std::hypot(neg_corner.x, neg_corner.y), 1.0f));
+        CHECK(nearf(neg_corner.x, -0.707107f) && nearf(neg_corner.y, -0.707107f));
+
+        // 0% deadzone: center stays 0, tiny 1-unit deflection passes through smoothly.
+        StickVec dz0_center = radial_deadzone(128, 128, 0);
+        CHECK(nearf(dz0_center.x, 0.0f) && nearf(dz0_center.y, 0.0f));
+        StickVec dz0_step = radial_deadzone(129, 128, 0);
+        CHECK(dz0_step.x > 0.0f && nearf(dz0_step.x, 1.0f / 127.0f) && dz0_step.y == 0.0f);
+
+        // 20% deadzone: 25/127 = 0.19685 <= 0.20 -> zero; 26/127 = 0.20472 > 0.20 -> positive.
+        StickVec dz20_in = radial_deadzone(153, 128, 20);
+        CHECK(nearf(dz20_in.x, 0.0f) && nearf(dz20_in.y, 0.0f));
+        StickVec dz20_out = radial_deadzone(154, 128, 20);
+        CHECK(dz20_out.x > 0.0f && dz20_out.x < 0.02f && dz20_out.y == 0.0f);
+
+        // Negative extreme raw=0 clamps cleanly to -1.0f and packs to 0.
+        StickVec left_max = radial_deadzone(0, 128, 20);
+        CHECK(nearf(left_max.x, -1.0f) && left_max.y == 0.0f);
+        CHECK(pack_stick_u8(left_max.x) == 0);
+        CHECK(pack_stick_u8(-1.5f) == 0 && pack_stick_u8(1.5f) == 255);
     }
 
     // 6. Native solid auto-fire vs fallback 15 Hz auto-fire.

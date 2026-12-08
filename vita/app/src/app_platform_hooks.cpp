@@ -3,6 +3,7 @@
 #include "platform.h"
 #include "app_config.h"
 #include "app_hd_movie.h"
+#include "app_movie_hwdec.h"
 #include "app_settings.h"
 #include "infected_controls.hpp"
 #include "pad_layout.h"
@@ -68,11 +69,14 @@ void* io_thread_start(void (*fn)(void*), void* arg, const char* name, int core, 
     d.priority = priority;
     return plat::thread_start(d);
 }
+// The texture loader's pause between the rows and blocks of a texture it builds (see HdThreadPlatform::sleep_us).
+void hd_sleep_us(uint32_t us) { plat::sleep_us(us); }
 void gw_pin_current(int core) { (void)plat::thread_set_core(nullptr, core); }
 
-// The way out of the game: START+SELECT+L+R (or L2+R2 on PSTV) held for 0.7 s, or the PS button when the system lets the
-// application see it. The pad read of the guest (executor thread) turns it into a normal stop of the scheduler; the watchdog
-// thread (app_status.cpp) is the way out when the guest does not read the pad any more.
+// The way out of the game: START+SELECT+L+R (or L2+R2 on PSTV) held for 0.7 s. SCE_CTRL_PSBUTTON shares its bit
+// (0x00010000) with SCE_CTRL_INTERCEPTED on Vita, so it must never trigger a quit. The pad read of the guest (executor
+// thread) turns it into a normal stop of the scheduler; the watchdog thread (app_status.cpp) is the way out when
+// the guest does not read the pad any more.
 constexpr uint32_t kQuitFace = plat::PAD_START | plat::PAD_SELECT;
 constexpr uint32_t kQuitShoulders = plat::PAD_LTRIGGER | plat::PAD_RTRIGGER;
 constexpr uint32_t kQuitTriggers = plat::PAD_L2 | plat::PAD_R2;
@@ -91,12 +95,12 @@ bool pad_read(portablekit::PadSample& out) {
     const bool quit_lr = ((s.buttons & kQuitShoulders) == kQuitShoulders) ||
                          (s.has_ext_triggers && (s.buttons & kQuitTriggers) == kQuitTriggers);
     const bool quit_combo = ((s.buttons & kQuitFace) == kQuitFace) && quit_lr;
-    if (quit_combo || (s.buttons & plat::PAD_HOME) != 0) {
+    if (quit_combo) {
         if (g_combo_since_us == 0) g_combo_since_us = now;
-        if ((s.buttons & plat::PAD_HOME) != 0 || now - g_combo_since_us >= 700000ull) {
+        if (now - g_combo_since_us >= 700000ull) {
             portablekit::Kernel& k = portablekit::kernel();
             if (!k.runtime().stopped()) {
-                plat::logf("quit requested from the pad (%s)", (s.buttons & plat::PAD_HOME) ? "PS button" : "START+SELECT+L+R");
+                plat::logf("quit requested from the pad (START+SELECT+L+R)");
                 k.runtime().stop("quit: requested from the pad");
             }
         }
@@ -145,7 +149,7 @@ bool pad_read(portablekit::PadSample& out) {
 
     // In unlocked Modern twin-stick gameplay, zero the PSP analog stick so CPSPStndController does not tank-turn
     // Officer Stevens from Left Stick X while the engine hook drives true 360-degree strafe + movement.
-    if (modern && !menu_open && hooks && infected::controls::is_unlocked_gameplay()) {
+    if (modern && !menu_open && hooks && infected::controls::is_unlocked_gameplay() && infected::controls::hook_drive_fresh()) {
         out.analog_x = 128u;
         out.analog_y = 128u;
     } else {
@@ -238,8 +242,9 @@ void install_platform_hooks() {
     hd.event_signal = &gw_event_signal;
     hd.thread_start = &io_thread_start;
     hd.thread_join = &gw_thread_join;
+    hd.sleep_us = &hd_sleep_us;
     hd.core = plat::helper_core();
-    hd.priority = 8;
+    hd.priority = 8;   // Low priority on helper core so background texture loading does not preempt gameplay.
     portablekit::gpu::set_hd_thread_platform(hd);
     plat::logf("hdtex: the async texture loader will run on core %d at low priority", hd.core);
 
@@ -255,6 +260,7 @@ void install_platform_hooks() {
     out.set_paused = &audio_pause_dev;
     portablekit::audio::set_audio_output(out);
     plat::resume_handler_add(&on_resume);   // after a suspend the disc image is opened again before its next read
+    app::movie_hwdec_install();   // SceAvcdec for the game's own movies (config movie_hwdec, default off); FFmpeg stays the fallback
     app::hd_movie_install();   // the hardware source of the HD replacement movies (nothing is loaded until one is opened)
     plat::logf("hooks: kernel clock/idle, pad provider and audio output (%s) bound to the platform layer", out.pulls ? "pulled by the device" : "pushed");
 }
