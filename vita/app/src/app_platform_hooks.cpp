@@ -132,7 +132,8 @@ bool pad_read(portablekit::PadSample& out) {
     popt.modern = modern;
     popt.in_gameplay = in_gameplay && !menu_open;
     popt.auto_fire = port::auto_fire();
-    popt.native_auto_fire = hooks && popt.modern && popt.in_gameplay && popt.auto_fire;
+    popt.native_auto_fire = hooks && popt.modern && popt.in_gameplay && popt.auto_fire &&
+                            infected::controls::hook_tick_fresh();
     popt.twin_stick_hooks = hooks;
     popt.rear_touch = port::rear_touch();
     popt.swap_triggers = port::swap_triggers();

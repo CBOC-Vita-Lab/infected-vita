@@ -85,12 +85,16 @@ std::atomic<float> g_ly{0.0f};
 std::atomic<float> g_rx{0.0f};
 std::atomic<float> g_ry{0.0f};
 std::atomic<bool> g_fire_held{false};
-// Last time/frame the twin-stick hook really drove the player. The PSP stick is only zeroed for the game while this is
-// fresh, so a hook that never fires cannot leave the game with a dead stick, and pausing/cutscenes reset it immediately.
+// Last time/frame the twin-stick hook really drove the player (unlocked) or ticked (any live gameplay, including lock-on).
+// The PSP stick is only zeroed while drive is fresh, and native auto-fire (solid Cross + ctrl+0x1E4 clear) is only used
+// while tick is fresh — otherwise pad_layout falls back to 15 Hz fire pulsing so holding R always shoots.
 std::atomic<bool> g_drive_ever{false};
 std::atomic<std::uint32_t> g_drive_ms{0u};
 std::atomic<std::uint32_t> g_frame_seq{1u};
 std::atomic<std::uint32_t> g_drive_frame{0u};
+std::atomic<bool> g_tick_ever{false};
+std::atomic<std::uint32_t> g_tick_ms{0u};
+std::atomic<std::uint32_t> g_tick_frame{0u};
 
 std::uint32_t fast_ms_u32() noexcept {
     return static_cast<std::uint32_t>(
@@ -145,8 +149,14 @@ void player_ctrl_wrapper(psprecomp::CorpusRuntime &, psprecomp::AllegrexContext 
         if (active && !said_active) { said_active = true; std::fprintf(stderr, "[controls] hook: first live-gameplay tick (twin-stick is driving)\n"); }
     }
 
-    if (active && portablekit::port::auto_fire() && g_fire_held.load(std::memory_order_relaxed)) {
-        wr32(ctrl + 0x1E4u, 0u);
+    if (active) {
+        g_tick_ms.store(fast_ms_u32(), std::memory_order_relaxed);
+        const std::uint32_t seq = g_frame_seq.load(std::memory_order_relaxed);
+        g_tick_frame.store(seq > 0u ? seq : 1u, std::memory_order_relaxed);
+        g_tick_ever.store(true, std::memory_order_release);
+        if (portablekit::port::auto_fire() && g_fire_held.load(std::memory_order_relaxed)) {
+            wr32(ctrl + 0x1E4u, 0u);
+        }
     }
 
     call_guest_fast_or_dispatch(g_orig_ctrl, kPlayerCtrlHandleEvents);
@@ -301,6 +311,9 @@ void install(psprecomp::Runtime &runtime) {
     g_drive_ms.store(0u, std::memory_order_relaxed);
     g_frame_seq.store(1u, std::memory_order_relaxed);
     g_drive_frame.store(0u, std::memory_order_relaxed);
+    g_tick_ever.store(false, std::memory_order_relaxed);
+    g_tick_ms.store(0u, std::memory_order_relaxed);
+    g_tick_frame.store(0u, std::memory_order_relaxed);
     g_live_gameplay.store(false, std::memory_order_release);
     g_unlocked_gameplay.store(false, std::memory_order_release);
     g_pitch_bias_deg.store(0.0f, std::memory_order_relaxed);
@@ -375,6 +388,12 @@ void frame(psprecomp::Runtime &) {
         g_pitch_bias_deg.store(0.0f, std::memory_order_relaxed);
     }
 
+    if (!live || portablekit::port::control_layout() != portablekit::port::ControlLayout::Modern) {
+        g_tick_ever.store(false, std::memory_order_relaxed);
+        g_tick_ms.store(0u, std::memory_order_relaxed);
+        g_tick_frame.store(0u, std::memory_order_relaxed);
+    }
+
     if (!live || !unlocked || portablekit::port::control_layout() != portablekit::port::ControlLayout::Modern) {
         g_drive_ever.store(false, std::memory_order_relaxed);
         g_drive_ms.store(0u, std::memory_order_relaxed);
@@ -417,6 +436,20 @@ bool hook_drive_fresh() noexcept {
     const std::uint32_t drive_u32 = g_drive_ms.load(std::memory_order_relaxed);
     const std::uint32_t now_u32 = fast_ms_u32();
     return (now_u32 - drive_u32) < 250u;
+}
+
+bool hook_tick_fresh() noexcept {
+    if (!g_tick_ever.load(std::memory_order_acquire)) {
+        return false;
+    }
+    const std::uint32_t tick_frame_u32 = g_tick_frame.load(std::memory_order_relaxed);
+    const std::uint32_t seq_u32 = g_frame_seq.load(std::memory_order_relaxed);
+    if (tick_frame_u32 > 0u && (seq_u32 - tick_frame_u32) <= 2u) {
+        return true;
+    }
+    const std::uint32_t tick_u32 = g_tick_ms.load(std::memory_order_relaxed);
+    const std::uint32_t now_u32 = fast_ms_u32();
+    return (now_u32 - tick_u32) < 250u;
 }
 
 bool hooks_installed() noexcept {

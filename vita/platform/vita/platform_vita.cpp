@@ -1263,6 +1263,7 @@ SceCtrlPortInfo g_port_info{};
 uint64_t g_port_info_us = 0;
 bool g_port_info_ok = false;
 int g_last_active_port = -1;
+bool g_virt_ext_triggers = false;
 
 bool ctrl_has_input(const SceCtrlData& d) {
     auto stick_moved = [](uint8_t v) { return v > 148 || v < 108; };  // |v - 128| > 20
@@ -1447,9 +1448,17 @@ bool pad_poll(PadState* out) {
     if (g_port_info_ok && active_port >= 0 && active_port <= 4) {
         port_type = g_port_info.port[active_port];
     }
+    if (port_type == SCE_CTRL_TYPE_VIRT) {
+        if (d.lt >= 64 || d.rt >= 64) g_virt_ext_triggers = true;
+    } else {
+        g_virt_ext_triggers = false;
+    }
+    // Never treat SCE_CTRL_L1/SCE_CTRL_R1 on SCE_CTRL_TYPE_VIRT as a 4-trigger DS3/DS4:
+    // sceCtrlPeekBufferPositive2 reports handheld Vita L/R as SCE_CTRL_L1/SCE_CTRL_R1, so
+    // virtual-pad plugins spoofing port 0 as VIRT would otherwise route handheld R to Viral
+    // Gun (Square) instead of Primary Fire (Cross).
     const bool ext_triggers = (port_type == SCE_CTRL_TYPE_DS3 || port_type == SCE_CTRL_TYPE_DS4 ||
-                               (port_type == SCE_CTRL_TYPE_VIRT &&
-                                (d.lt >= 64 || d.rt >= 64 || (d.buttons & (SCE_CTRL_L1 | SCE_CTRL_R1)) != 0)));
+                               (port_type == SCE_CTRL_TYPE_VIRT && g_virt_ext_triggers));
     out->has_ext_triggers = ext_triggers;
     out->lt = d.lt;
     out->rt = d.rt;
