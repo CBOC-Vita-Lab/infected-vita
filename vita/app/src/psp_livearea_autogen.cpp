@@ -16,14 +16,10 @@
 
 #if defined(__vita__)
 #include <psp2/appmgr.h>
-#include <psp2/io/dirent.h>
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
 #include <psp2/kernel/processmgr.h>
-#include <psp2/kernel/threadmgr.h>
 #include <psp2/power.h>
-#include <psp2/promoterutil.h>
-#include <psp2/sysmodule.h>
 #endif
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -847,10 +843,8 @@ bool read_file_vita(const char* path, std::vector<uint8_t>& out, size_t max_byte
     return true;
 }
 
-bool atomic_write_vita(const char* path, const uint8_t* data, size_t len) {
-    if (!path || !data || len == 0) return false;
-    std::string tmp = std::string(path) + ".tmp";
-    const SceUID fd = sceIoOpen(tmp.c_str(), SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
+bool write_all_vita(const char* path, const uint8_t* data, size_t len) {
+    const SceUID fd = sceIoOpen(path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
     if (fd < 0) return false;
     size_t done = 0;
     bool ok = true;
@@ -861,30 +855,25 @@ bool atomic_write_vita(const char* path, const uint8_t* data, size_t len) {
         done += static_cast<size_t>(w);
     }
     if (sceIoClose(fd) < 0) ok = false;
+    return ok;
+}
+
+bool atomic_write_vita(const char* path, const uint8_t* data, size_t len) {
+    if (!path || !data || len == 0) return false;
+    std::string tmp = std::string(path) + ".tmp";
+    bool ok = write_all_vita(tmp.c_str(), data, len);
     if (ok) {
         if (sceIoRename(tmp.c_str(), path) < 0) {
             sceIoRemove(path);
-            if (sceIoRename(tmp.c_str(), path) < 0) ok = false;
+            if (sceIoRename(tmp.c_str(), path) < 0) {
+                // Direct-write fallback so sceIoRemove can never leave the target asset missing.
+                sceIoRemove(tmp.c_str());
+                return write_all_vita(path, data, len);
+            }
         }
     }
     if (!ok) sceIoRemove(tmp.c_str());
     return ok;
-}
-
-void remove_dir_tree_vita(const char* dir) {
-    const SceUID d = sceIoDopen(dir);
-    if (d < 0) return;
-    SceIoDirent ent{};
-    while (sceIoDread(d, &ent) > 0) {
-        if (std::strcmp(ent.d_name, ".") != 0 && std::strcmp(ent.d_name, "..") != 0) {
-            const std::string child = std::string(dir) + "/" + ent.d_name;
-            if (SCE_S_ISDIR(ent.d_stat.st_mode)) remove_dir_tree_vita(child.c_str());
-            else sceIoRemove(child.c_str());
-        }
-        std::memset(&ent, 0, sizeof(ent));
-    }
-    sceIoDclose(d);
-    sceIoRmdir(dir);
 }
 
 struct Stamp {
@@ -910,48 +899,7 @@ Stamp read_stamp_vita(const char* path) {
     return st;
 }
 
-int invoke_promoter_la(const char* title_id, const char* path) {
-    ScePromoterUtilityLAUpdate args{};
-    std::snprintf(args.titleid, sizeof(args.titleid), "%s", title_id);
-    std::snprintf(args.path, sizeof(args.path), "%s", path);
-    int upd = scePromoterUtilityUpdateLiveArea(&args);
-    if (upd == 0) {
-        int state = 1;
-        for (int i = 0; i < 100 && state != 0; ++i) {
-            if (scePromoterUtilityGetState(&state) < 0) break;
-            if (state != 0) sceKernelDelayThread(50000);
-        }
-        int res = 0;
-        if (scePromoterUtilityGetResult(&res) == 0 && res < 0) upd = res;
-    }
-    return upd;
-}
-
-int try_promoter_refresh(const char* title_id, const char* stage_dir, const char* contents_dir) {
-    unsigned paf_args[] = {0x180000u, 0xffffffffu, 0xffffffffu, 1u, 0xffffffffu, 0xffffffffu};
-    int paf_res = -1;
-    SceSysmoduleOpt opt = {sizeof(SceSysmoduleOpt), &paf_res, {-1, -1}};
-    const int paf = sceSysmoduleLoadModuleInternalWithArg(SCE_SYSMODULE_INTERNAL_PAF, sizeof(paf_args), paf_args, &opt);
-    const int mod = paf >= 0 ? sceSysmoduleLoadModuleInternal(SCE_SYSMODULE_INTERNAL_PROMOTER_UTIL) : -1;
-    const int init = mod >= 0 ? scePromoterUtilityInit() : -1;
-    int upd = -1;
-    if (init >= 0) {
-        upd = invoke_promoter_la(title_id, stage_dir);
-        if (upd < 0 && contents_dir && *contents_dir) {
-            const int upd2 = invoke_promoter_la(title_id, contents_dir);
-            if (upd2 == 0) upd = 0;
-        }
-        scePromoterUtilityExit();
-    }
-    if (mod >= 0) sceSysmoduleUnloadModuleInternal(SCE_SYSMODULE_INTERNAL_PROMOTER_UTIL);
-    if (paf >= 0) {
-        SceSysmoduleOpt uopt{};
-        sceSysmoduleUnloadModuleInternalWithArg(SCE_SYSMODULE_INTERNAL_PAF, 0, nullptr, &uopt);
-    }
-    return upd;
-}
-
-int write_asset_set_vita(const char* root_dir, const BuiltAssets& art) {
+int write_asset_set_vita(const char* root_dir, const BuiltAssets& art, bool overwrite_template) {
     char la_dir[200], p[240];
     std::snprintf(la_dir, sizeof(la_dir), "%s/livearea/contents", root_dir);
     ensure_dir_tree(la_dir);
@@ -967,7 +915,13 @@ int write_asset_set_vita(const char* root_dir, const BuiltAssets& art) {
     std::snprintf(p, sizeof(p), "%s/startup.png", la_dir);
     if (atomic_write_vita(p, art.startup_png.data(), art.startup_png.size())) ++ok;
     std::snprintf(p, sizeof(p), "%s/template.xml", la_dir);
-    if (atomic_write_vita(p, reinterpret_cast<const uint8_t*>(art.template_xml.data()), art.template_xml.size())) ++ok;
+    // Preserve an existing installed template.xml in ur0:appmeta so SceShell never sees an unexpected
+    // layout/content-rev change on exit; only synthesize template.xml when missing or explicitly requested.
+    if (!overwrite_template && file_exists_vita(p)) {
+        ++ok;
+    } else if (atomic_write_vita(p, reinterpret_cast<const uint8_t*>(art.template_xml.data()), art.template_xml.size())) {
+        ++ok;
+    }
     return ok;
 }
 
@@ -1161,41 +1115,12 @@ ApplyResult apply_from_iso_if_needed(const char* iso_path,
     if (opts.cancel && *opts.cancel) return res;
     sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT);
 
-    // 1. Write atomically to ur0:appmeta/<TITLE_ID>/ (active SceShell cache)
-    res.meta_written = write_asset_set_vita(meta_root, art);
-
-    // 2. Also update ux0:app/<TITLE_ID>/sce_sys/ (survives VitaShell Refresh LiveArea)
-    char app_sys[128];
-    std::snprintf(app_sys, sizeof(app_sys), "ux0:app/%s/sce_sys", title_id);
-    res.app_written = write_asset_set_vita(app_sys, art);
-
-    // 3. Notify ScePromoterUtil with bumped content-rev so LiveArea updates immediately
-    char stage[200], stage_c[240], p[256];
-    std::snprintf(stage, sizeof(stage), "%s/art/la_stage", opts.data_dir ? opts.data_dir : "ux0:data/pspgame");
-    std::snprintf(stage_c, sizeof(stage_c), "%s/livearea/contents", stage);
-    ensure_dir_tree(stage_c);
-
-    std::string bumped = bump_template_content_rev(art.template_xml);
-    bool staged = true;
-    std::snprintf(p, sizeof(p), "%s/template.xml", stage_c);
-    staged = staged && atomic_write_vita(p, reinterpret_cast<const uint8_t*>(bumped.data()), bumped.size());
-    std::snprintf(p, sizeof(p), "%s/bg.png", stage_c);
-    staged = staged && atomic_write_vita(p, art.bg_png.data(), art.bg_png.size());
-    std::snprintf(p, sizeof(p), "%s/logo0.png", stage_c);
-    staged = staged && atomic_write_vita(p, art.logo0_png.data(), art.logo0_png.size());
-    std::snprintf(p, sizeof(p), "%s/startup.png", stage_c);
-    staged = staged && atomic_write_vita(p, art.startup_png.data(), art.startup_png.size());
-
-    if (staged && !(opts.cancel && *opts.cancel)) {
-        res.promoter_rc = try_promoter_refresh(title_id, stage, stage_c);
-    }
-    remove_dir_tree_vita(stage);
-
-    // Ensure ur0:appmeta still holds all 6 generated files after Promoter runs.
-    if (res.promoter_rc == 0) {
-        art.template_xml = bumped;
-        res.meta_written = write_asset_set_vita(meta_root, art);
-    }
+    // Write atomically to ur0:appmeta/<TITLE_ID>/ (active SceShell metadata cache), preserving existing
+    // template.xml. Do NOT mutate ux0:app/<self>/sce_sys/ while running and do NOT load PAF / invoke
+    // ScePromoterUtil IPC against SceShell while the title itself is active.
+    res.meta_written = write_asset_set_vita(meta_root, art, /*overwrite_template=*/false);
+    res.app_written = 0;
+    res.promoter_rc = 0;
 
     res.elapsed_ms = static_cast<unsigned>((sceKernelGetProcessTimeWide() - t0) / 1000u);
     res.ok = (res.meta_written == 6);
@@ -1211,8 +1136,8 @@ ApplyResult apply_from_iso_if_needed(const char* iso_path,
         atomic_write_vita(stamp_path, reinterpret_cast<const uint8_t*>(stamp_txt), std::strlen(stamp_txt));
     }
 
-    log_line(opts, "[livearea] %s: meta=%d/6 app=%d/6 promoter=0x%08X in %u ms (icon=%u bg=%u logo=%u startup=%u pic0=%u B)",
-             title_id, res.meta_written, res.app_written, static_cast<unsigned>(res.promoter_rc), res.elapsed_ms,
+    log_line(opts, "[livearea] %s: meta=%d/6 in %u ms (icon=%u bg=%u logo=%u startup=%u pic0=%u B)",
+             title_id, res.meta_written, res.elapsed_ms,
              static_cast<unsigned>(art.icon0_png.size()), static_cast<unsigned>(art.bg_png.size()),
              static_cast<unsigned>(art.logo0_png.size()), static_cast<unsigned>(art.startup_png.size()),
              static_cast<unsigned>(art.pic0_png.size()));

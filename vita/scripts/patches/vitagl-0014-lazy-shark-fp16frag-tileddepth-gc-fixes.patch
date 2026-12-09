@@ -510,32 +510,222 @@ index fe91ce8..bd9fd27 100644
  }
  
  void glGetActiveUniform(GLuint prog, GLuint index, GLsizei bufSize, GLsizei *length, GLint *size, GLenum *type, GLchar *name) {
+diff --git a/source/draw.c b/source/draw.c
+index 66e8576..a9b01c5 100644
+--- a/source/draw.c
++++ b/source/draw.c
+@@ -185,6 +185,10 @@ void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
+ 		if (!(ffp_vertex_attrib_state & (1 << 0)))
+ 			return;
+ 		_glDrawArrays_FixedFunctionIMPL(first, count);
++		if (!ffp_shaders_ready) {
++			restore_polygon_mode(gxm_p);
++			return;
++		}
+ 	}
+ 
+ #ifndef SKIP_ERROR_HANDLING
+@@ -377,6 +381,10 @@ void glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid *gl_in
+ 		if (!(ffp_vertex_attrib_state & (1 << 0)))
+ 			return;
+ 		_glDrawElements_FixedFunctionIMPL(src, count, 0, 0, type != GL_UNSIGNED_INT ? SCE_GXM_INDEX_SOURCE_INDEX_16BIT : SCE_GXM_INDEX_SOURCE_INDEX_32BIT);
++		if (!ffp_shaders_ready) {
++			restore_polygon_mode(gxm_p);
++			return;
++		}
+ 	}
+ 
+ #ifndef SKIP_ERROR_HANDLING
+@@ -424,6 +432,10 @@ void glDrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const GLv
+ 		if (!(ffp_vertex_attrib_state & (1 << 0)))
+ 			return;
+ 		_glDrawElements_FixedFunctionIMPL(src, count, 0, baseVertex, type == GL_UNSIGNED_SHORT ? SCE_GXM_INDEX_SOURCE_INDEX_16BIT : SCE_GXM_INDEX_SOURCE_INDEX_32BIT);
++		if (!ffp_shaders_ready) {
++			restore_polygon_mode(gxm_p);
++			return;
++		}
+ 	}
+ 
+ #ifndef SKIP_ERROR_HANDLING
+@@ -472,6 +484,10 @@ void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, G
+ 		if (!(ffp_vertex_attrib_state & (1 << 0)))
+ 			return;
+ 		_glDrawElements_FixedFunctionIMPL(src, count, end + 1, 0, type == GL_UNSIGNED_SHORT ? SCE_GXM_INDEX_SOURCE_INDEX_16BIT : SCE_GXM_INDEX_SOURCE_INDEX_32BIT);
++		if (!ffp_shaders_ready) {
++			restore_polygon_mode(gxm_p);
++			return;
++		}
+ 	}
+ 
+ #ifndef SKIP_ERROR_HANDLING
+@@ -518,6 +534,10 @@ void glDrawRangeElementsBaseVertex(GLenum mode, GLuint start, GLuint end, GLsize
+ 		if (!(ffp_vertex_attrib_state & (1 << 0)))
+ 			return;
+ 		_glDrawElements_FixedFunctionIMPL(src, count, end + baseVertex + 1, baseVertex, type == GL_UNSIGNED_SHORT ? SCE_GXM_INDEX_SOURCE_INDEX_16BIT : SCE_GXM_INDEX_SOURCE_INDEX_32BIT);
++		if (!ffp_shaders_ready) {
++			restore_polygon_mode(gxm_p);
++			return;
++		}
+ 	}
+ 
+ #ifndef SKIP_ERROR_HANDLING
+@@ -601,6 +621,10 @@ void vglDrawObjects(GLenum mode, GLsizei count) {
+ 		sceGxmDraw(gxm_context, gxm_p, SCE_GXM_INDEX_FORMAT_U16, index_object, count);
+ 	} else if (ffp_vertex_attrib_state & (1 << FFP_ATTRIB_POSITION)) {
+ 		reload_ffp_shaders(NULL, NULL, SCE_GXM_INDEX_SOURCE_INDEX_16BIT);
++		if (!ffp_shaders_ready) {
++			restore_polygon_mode(gxm_p);
++			return;
++		}
+ 		if (ffp_vertex_attrib_state & (1 << FFP_ATTRIB_TEX0)) {
+ 			if (texture_slots[tex_unit->tex_id[0]].status != TEX_VALID)
+ 				return;
 diff --git a/source/ffp.c b/source/ffp.c
-index c03a924..1db4665 100644
+index c03a924..51dd223 100644
 --- a/source/ffp.c
 +++ b/source/ffp.c
-@@ -834,8 +834,8 @@ uint8_t reload_ffp_shaders(SceGxmVertexAttribute *attrs, SceGxmVertexStream *str
+@@ -391,8 +391,9 @@ SceGxmShaderPatcherId ffp_vertex_program_id;
+ SceGxmShaderPatcherId ffp_fragment_program_id;
+ SceGxmProgram *ffp_fragment_program = NULL;
+ SceGxmProgram *ffp_vertex_program = NULL;
+-SceGxmVertexProgram *ffp_vertex_program_patched; // Patched vertex program for the fixed function pipeline implementation
+-SceGxmFragmentProgram *ffp_fragment_program_patched; // Patched fragment program for the fixed function pipeline implementation
++SceGxmVertexProgram *ffp_vertex_program_patched = NULL; // Patched vertex program for the fixed function pipeline implementation
++SceGxmFragmentProgram *ffp_fragment_program_patched = NULL; // Patched fragment program for the fixed function pipeline implementation
++GLboolean ffp_shaders_ready = GL_FALSE;
+ GLboolean ffp_dirty_frag = GL_TRUE;
+ GLboolean ffp_dirty_vert = GL_TRUE;
+ uint16_t ffp_dirty_vert_attr = 0xFFFF;
+@@ -572,6 +573,7 @@ void setup_combiner_pass(int i, char *dst) {
+ #endif
+ 
+ uint8_t reload_ffp_shaders(SceGxmVertexAttribute *attrs, SceGxmVertexStream *streams, SceGxmIndexSource index_type) {
++	ffp_shaders_ready = GL_FALSE;
+ #ifdef HAVE_PROFILING
+ 	uint32_t reload_ffp_shaders_start = sceKernelGetProcessTimeLow();
+ #endif
+@@ -834,22 +836,38 @@ uint8_t reload_ffp_shaders(SceGxmVertexAttribute *attrs, SceGxmVertexStream *str
  			sceIoClose(f);
  		} else {
  			// Restarting vitaShaRK if we released it before
 -			if (!is_shark_online)
 -				start_shader_compiler();
-+			if (!__atomic_load_n(&is_shark_online, __ATOMIC_ACQUIRE))
-+				vgl_ensure_shader_compiler();
++			vgl_compiler_lock();
++			if (!__atomic_load_n(&is_shark_online, __ATOMIC_ACQUIRE) && !vgl_ensure_shader_compiler()) {
++				vgl_compiler_unlock();
++				return 0;
++			}
  
  			// Compiling the new shader
  			char vshader[8192];
-@@ -1062,8 +1062,8 @@ uint8_t reload_ffp_shaders(SceGxmVertexAttribute *attrs, SceGxmVertexStream *str
+ 			sprintf(vshader, ffp_vert_src, mask.clip_planes_num, mask.num_textures, mask.has_colors, mask.lights_num, mask.lighting, mask.shading_mode, mask.normalize, mask.fixed_mask, mask.pos_fixed_mask, WVP_ON_GPU, mask.fast_perspective_correction);
+ 			uint32_t size = strlen(vshader);
+ 			SceGxmProgram *t = shark_compile_shader_extended(vshader, &size, SHARK_VERTEX_SHADER, compiler_opts, compiler_fastmath, compiler_fastprecision, compiler_fastint);
++			if (!t || !size) {
++				shark_clear_output();
++				vgl_compiler_unlock();
++				return 0;
++			}
+ 			ffp_vertex_program = (SceGxmProgram *)vglMalloc(size);
++			if (!ffp_vertex_program) {
++				shark_clear_output();
++				vgl_compiler_unlock();
++				return 0;
++			}
+ 			vgl_fast_memcpy((void *)ffp_vertex_program, (void *)t, size);
+ 			shark_clear_output();
++			vgl_compiler_unlock();
+ 				
+ 			// Saving compiled shader in filesystem cache
+ 			f = sceIoOpen(fname, SCE_O_WRONLY | SCE_O_TRUNC | SCE_O_CREAT, 0777);
+-			sceIoWrite(f, ffp_vertex_program, size);
+-			sceIoClose(f);
++			if (f >= 0) {
++				sceIoWrite(f, ffp_vertex_program, size);
++				sceIoClose(f);
++			}
+ 		}
+ 		sceGxmShaderPatcherRegisterProgram(gxm_shader_patcher, ffp_vertex_program, &ffp_vertex_program_id);
+ 		ffp_vertex_unif_buf_size = sceGxmProgramGetDefaultUniformBufferSize(ffp_vertex_program);
+@@ -1062,8 +1080,11 @@ uint8_t reload_ffp_shaders(SceGxmVertexAttribute *attrs, SceGxmVertexStream *str
  			sceIoClose(f);
  		} else {
  			// Restarting vitaShaRK if we released it before
 -			if (!is_shark_online)
 -				start_shader_compiler();
-+			if (!__atomic_load_n(&is_shark_online, __ATOMIC_ACQUIRE))
-+				vgl_ensure_shader_compiler();
++			vgl_compiler_lock();
++			if (!__atomic_load_n(&is_shark_online, __ATOMIC_ACQUIRE) && !vgl_ensure_shader_compiler()) {
++				vgl_compiler_unlock();
++				return 0;
++			}
  
  			// Compiling the new shader
  			char fshader[8192];
+@@ -1130,14 +1151,27 @@ uint8_t reload_ffp_shaders(SceGxmVertexAttribute *attrs, SceGxmVertexStream *str
+ #endif
+ 			uint32_t size = strlen(fshader);
+ 			SceGxmProgram *t = shark_compile_shader_extended(fshader, &size, SHARK_FRAGMENT_SHADER, compiler_opts, compiler_fastmath, compiler_fastprecision, compiler_fastint);
++			if (!t || !size) {
++				shark_clear_output();
++				vgl_compiler_unlock();
++				return 0;
++			}
+ 			ffp_fragment_program = (SceGxmProgram *)vglMalloc(size);
++			if (!ffp_fragment_program) {
++				shark_clear_output();
++				vgl_compiler_unlock();
++				return 0;
++			}
+ 			vgl_fast_memcpy((void *)ffp_fragment_program, (void *)t, size);
+ 			shark_clear_output();
++			vgl_compiler_unlock();
+ 
+ 			// Saving compiled shader in filesystem cache
+ 			f = sceIoOpen(fname, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
+-			sceIoWrite(f, ffp_fragment_program, size);
+-			sceIoClose(f);
++			if (f >= 0) {
++				sceIoWrite(f, ffp_fragment_program, size);
++				sceIoClose(f);
++			}
+ 		}
+ 		sceGxmShaderPatcherRegisterProgram(gxm_shader_patcher, ffp_fragment_program, &ffp_fragment_program_id);
+ 		ffp_fragment_unif_buf_size = sceGxmProgramGetDefaultUniformBufferSize(ffp_fragment_program);
+@@ -1333,6 +1367,7 @@ uint8_t reload_ffp_shaders(SceGxmVertexAttribute *attrs, SceGxmVertexStream *str
+ #ifdef HAVE_PROFILING
+ 	ffp_reload_profiler_cnt += sceKernelGetProcessTimeLow() - reload_ffp_shaders_start;
+ #endif
++	ffp_shaders_ready = GL_TRUE;
+ 	return draw_mask_state;
+ }
+ 
+@@ -1360,6 +1395,8 @@ static inline __attribute__((always_inline)) void *ffp_client_color_shared(void
+ 
+ void _glDrawArrays_FixedFunctionIMPL(GLint first, GLsizei count) {
+ 	uint8_t mask_state = reload_ffp_shaders(NULL, NULL, SCE_GXM_INDEX_SOURCE_INDEX_16BIT);
++	if (!ffp_shaders_ready)
++		return;
+ #ifdef HAVE_PROFILING
+ 	uint32_t draw_start = sceKernelGetProcessTimeLow();
+ #endif
+@@ -1493,6 +1530,8 @@ void _glDrawArrays_FixedFunctionIMPL(GLint first, GLsizei count) {
+ 
+ void _glMultiDrawArrays_FixedFunctionIMPL(SceGxmPrimitiveType gxm_p, uint16_t *idx_ptr, const GLint *first, const GLsizei *count, GLint lowest, GLsizei highest, GLsizei drawcount) {
+ 	uint8_t mask_state = reload_ffp_shaders(NULL, NULL, SCE_GXM_INDEX_SOURCE_INDEX_16BIT);
++	if (!ffp_shaders_ready)
++		return;
+ #ifdef HAVE_PROFILING
+ 	uint32_t draw_start = sceKernelGetProcessTimeLow();
+ #endif
+@@ -1644,6 +1683,8 @@ void _glMultiDrawArrays_FixedFunctionIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
+ 
+ void _glDrawElements_FixedFunctionIMPL(uint16_t *idx_buf, GLsizei count, uint32_t top_idx, uint32_t base_idx, SceGxmIndexSource index_type) {
+ 	uint8_t mask_state = reload_ffp_shaders(NULL, NULL, index_type);
++	if (!ffp_shaders_ready)
++		return;
+ #ifdef HAVE_PROFILING
+ 	uint32_t draw_start = sceKernelGetProcessTimeLow();
+ #endif
 diff --git a/source/framebuffers.c b/source/framebuffers.c
 index 13ad83d..5f8468b 100644
 --- a/source/framebuffers.c
@@ -653,7 +843,7 @@ index 13ad83d..5f8468b 100644
  			sceGxmTextureInitLinear(&tex->gxm_tex, active_read_fb->depthbuffer_ptr->depthData, SCE_GXM_TEXTURE_FORMAT_DF32M, active_read_fb->width, active_read_fb->height, 0);
  		} else {
 diff --git a/source/gxm.c b/source/gxm.c
-index 521a7dc..e1235fb 100644
+index 521a7dc..ab349f4 100644
 --- a/source/gxm.c
 +++ b/source/gxm.c
 @@ -67,6 +67,7 @@ GLboolean dirty_query = GL_FALSE; // Flag whether occlusion queries needs result
@@ -872,12 +1062,12 @@ index 521a7dc..e1235fb 100644
  			// If the depthbuffer is dirty, we re-gen it
  			if (!(active_write_fb->depthbuffer_state & DEPTHBUFFER_READY)) {
 -				init_depth_stencil_buffer(active_write_fb->width, active_write_fb->height, &active_write_fb->depthbuffer, active_write_fb->depthbuffer_state == DEPTHBUFFER_WANTS_STENCIL, VGL_FRAMEBUFFER_MSAA(active_write_fb));
-+				const GLboolean use_tiled = vgl_tiled_offscreen_depth && !active_write_fb->depth_sampled;
++				const GLboolean use_tiled = vgl_tiled_offscreen_depth && !active_write_fb->depth_sampled && !(active_write_fb->width & 31) && !(active_write_fb->height & 31);
 +				if (!init_depth_stencil_buffer_ex(active_write_fb->width, active_write_fb->height, &active_write_fb->depthbuffer, active_write_fb->depthbuffer_state == DEPTHBUFFER_WANTS_STENCIL, VGL_FRAMEBUFFER_MSAA(active_write_fb), use_tiled)) {
-+					needs_scene_reset = GL_TRUE;
-+					needs_end_scene = GL_FALSE;
-+					in_use_framebuffer = NULL;
-+					return;
++					vgl_stats_cur.scene_begin_failures++;
++					if (scene_fail_callback)
++						scene_fail_callback(SCE_GXM_ERROR_OUT_OF_MEMORY, 0);
++					sceKernelExitProcess(0);
 +				}
  				active_write_fb->depthbuffer_ptr = &active_write_fb->depthbuffer;
  				vgl_stats_cur.depth_buffers_made++;
@@ -954,7 +1144,7 @@ index 4443fa3..b09cc91 100644
  	refresh_stencil_settings();
  
 diff --git a/source/shared.h b/source/shared.h
-index 92998a6..a04c844 100644
+index 92998a6..de631d1 100644
 --- a/source/shared.h
 +++ b/source/shared.h
 @@ -620,6 +620,8 @@ static inline __attribute__((always_inline)) void mark_depth_stencil_as_dirty(Sc
@@ -993,7 +1183,15 @@ index 92998a6..a04c844 100644
  
  /* framebuffers.c */
  uint32_t get_alpha_channel_size(SceGxmColorFormat type); // Get alpha channel size in bits
-@@ -1410,7 +1418,7 @@ static inline __attribute__((always_inline)) void _glFramebufferTexture2D(frameb
+@@ -1293,6 +1301,7 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean
+ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *idx_buf, const GLint *first, const GLsizei *count, GLint lowest, GLsizei highest, GLsizei drawcount); // glMultiDrawArrays implementation for rendering with custom shaders
+ 
+ /* ffp.c */
++extern GLboolean ffp_shaders_ready;
+ void _glDrawElements_FixedFunctionIMPL(uint16_t *idx_buf, GLsizei count, uint32_t top_idx, uint32_t base_idx, GLboolean is_short); // glDrawElements implementation for rendering with ffp
+ void _glDrawArrays_FixedFunctionIMPL(GLint first, GLsizei count); // glDrawArrays implementation for rendering with ffp
+ void _glMultiDrawArrays_FixedFunctionIMPL(SceGxmPrimitiveType gxm_p, uint16_t *idx_buf, const GLint *first, const GLsizei *count, GLint lowest, GLsizei highest, GLsizei drawcount); // glMultiDrawArrays implementation for rendering with ffp
+@@ -1410,7 +1419,7 @@ static inline __attribute__((always_inline)) void _glFramebufferTexture2D(frameb
  		fb->format = tex->format;
  
  		// Clearing previously attached texture
@@ -1002,7 +1200,7 @@ index 92998a6..a04c844 100644
  			fb->tex->ref_counter--;
  			if (fb->tex->dirty && fb->tex->ref_counter == 0) {
  				gpu_free_texture(fb->tex);
-@@ -1424,6 +1432,7 @@ static inline __attribute__((always_inline)) void _glFramebufferTexture2D(frameb
+@@ -1424,6 +1433,7 @@ static inline __attribute__((always_inline)) void _glFramebufferTexture2D(frameb
  				fb->target = NULL;
  			}
  			fb->tex = NULL;
@@ -1010,7 +1208,7 @@ index 92998a6..a04c844 100644
  			return;
  		} else if (old_w != fb->width || old_h != fb->height) {
  			if (fb->target) {
-@@ -1436,12 +1445,15 @@ static inline __attribute__((always_inline)) void _glFramebufferTexture2D(frameb
+@@ -1436,12 +1446,15 @@ static inline __attribute__((always_inline)) void _glFramebufferTexture2D(frameb
  #endif
  				fb->depthbuffer_ptr = NULL;
  				fb->depthbuffer_state &= ~DEPTHBUFFER_READY;

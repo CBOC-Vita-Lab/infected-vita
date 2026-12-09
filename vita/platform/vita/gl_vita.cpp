@@ -222,7 +222,9 @@ bool gl_init(const GlParams& p) {
         ? (int64_t)p.cached_stream_kib * 1024 * (p.display_buffers > 0 ? p.display_buffers : 3)
         : 0;
     const int64_t kInitGxmRamOverhead = 8 * MiB + stream_arena_bytes;
-    const int64_t kMinUserReserve = 76 * MiB;
+    // Reserve enough USER_RW for the 66 MiB guest arena, on-device AOT RX code (~8-12 MiB), lazy libshacccg (~8 MiB),
+    // thread stacks, AND stream_arena_bytes (allocated inside vglInit after the threshold calculation).
+    const int64_t kMinUserReserve = 92 * MiB + stream_arena_bytes;
     int64_t want_ram_thr = (int64_t)fm.size_user - ((int64_t)p.ram_pool_mib * MiB + kInitGxmRamOverhead);
     if (want_ram_thr < kMinUserReserve) want_ram_thr = fm.size_user > kMinUserReserve ? kMinUserReserve : (int64_t)fm.size_user;
     if (want_ram_thr < 0) want_ram_thr = 0;

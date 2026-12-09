@@ -527,7 +527,6 @@ target_link_libraries(infected PRIVATE
   SceNetAdhocMatching_stub
   SceAppMgr_stub
   SceAppUtil_stub
-  ScePromoterUtil_stub_weak
   SceKernelModulemgr_stub
   SceKernelDmacMgr_stub
   SceIofilemgr_stub

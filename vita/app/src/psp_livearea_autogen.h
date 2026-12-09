@@ -13,9 +13,9 @@
 //
 // Zero retail artwork is shipped in the VPK or repository. On first boot on a PS Vita,
 // apply_from_iso_if_needed() detects the shipped generic placeholder icon, composes the
-// game's real bubble & LiveArea from the player's own ISO, writes them atomically to
-// ur0:appmeta/<TITLE_ID>/ and ux0:app/<TITLE_ID>/sce_sys/, and notifies ScePromoterUtil
-// so the PS Vita Home screen updates automatically (while never overwriting custom art).
+// game's real bubble & LiveArea from the player's own ISO, and writes them atomically to
+// ur0:appmeta/<TITLE_ID>/ (never mutating ux0:app/ while running and never calling
+// ScePromoterUtil/PAF IPC against SceShell, while preserving custom user artwork).
 
 #include <cstddef>
 #include <cstdint>
@@ -108,10 +108,10 @@ bool build_from_iso(const char* iso_path,
 #endif
 
 #if defined(__vita__) && defined(PSP_LIVEAREA_WITH_ISO)
-// Fast check (<1 ms) + atomic apply to ur0:appmeta/<TITLE_ID>/ and ux0:app/<TITLE_ID>/sce_sys/
-// + ScePromoterUtil LiveArea refresh (link -lScePromoterUtil_stub_weak).
+// Fast check (<1 ms) + atomic apply to ur0:appmeta/<TITLE_ID>/ (preserving existing template.xml
+// and any custom user-installed bubble artwork; never writes ux0:app/ or invokes PAF/PromoterUtil).
 // Safe to call once right after the player's PSP ISO is verified on boot, or on a low-priority
-// background thread. Never overwrites custom user-installed bubble artwork.
+// background thread.
 ApplyResult apply_from_iso_if_needed(const char* iso_path,
                                      const ApplyOptions& opts,
                                      portablekit::IsoImage* preopened_iso = nullptr);
