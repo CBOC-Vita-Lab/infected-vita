@@ -55,7 +55,7 @@ fi
 [ -n "$pk" ] && extra+=("-DPORTABLEKIT_DIR=$pk")
 [ -n "$shcache" ] && extra+=("-DINFECTED_SHADER_CACHE_DIR=$shcache")
 nice -n 10 cmake -S "$here" -B "$outdir" -DVITAGL_VARIANT="$vgl" -DFFMPEG_VARIANT="$ffm" -DVITA_ATTRIBUTE2="$attr2" \
-      -DLIVEAREA_DIR="$art/livearea" -DRETROFLOW_DIR="$art/retroflow" -DCMAKE_BUILD_TYPE=Release "${extra[@]}" > "$outdir/configure.log" 2>&1 \
+      -DLIVEAREA_DIR="$art/livearea" -DRETROFLOW_DIR="$art/retroflow" -DCMAKE_BUILD_TYPE=Release ${extra[@]+"${extra[@]}"} > "$outdir/configure.log" 2>&1 \
       || { tail -40 "$outdir/configure.log"; exit 1; }
 echo "== build"
 if [ -n "$target" ]; then
@@ -72,7 +72,7 @@ loads=[l.split() for l in sys.stdin if l.strip().startswith('LOAD')]
 # LOAD offset vaddr paddr filesz memsz flags align: the code segment ends at vaddr+filesz, the data segment starts at its vaddr
 print(int(loads[1][2],16) - (int(loads[0][2],16) + int(loads[0][4],16)) if len(loads) > 1 else 1 << 20)")
 if [ -n "$free" ] && [ "$free" -lt "$need" ]; then
-  pad=$(grep -o "INFECTED_TEXT_PAD:STRING=[0-9]*" "$outdir/CMakeCache.txt" | cut -d= -f2)
+  pad=$(grep -o "INFECTED_TEXT_PAD:STRING=[0-9]*" "$outdir/CMakeCache.txt" | cut -d= -f2 || true)
   pad=$(( ${pad:-0} + need + 4096 - free ))
   echo "== padding .text by $pad bytes (only $free bytes before the data segment)"
   nice -n 10 cmake -S "$here" -B "$outdir" -DINFECTED_TEXT_PAD="$pad" > "$outdir/configure2.log" 2>&1 || { tail -20 "$outdir/configure2.log"; exit 1; }

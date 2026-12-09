@@ -144,10 +144,13 @@ void power_set_keep_awake_mode(KeepAwakeMode mode);
 // Processes any pending suspend/resume events signalled by the lock-free power callback. Also pumped by the plat-power thread.
 void power_poll_events();
 // Suspend and resume. power_callbacks_start() registers a power callback (scePowerRegisterCallback) handled on a thread of its
-// own. On a resume it re-probes core 3 (core3_reprobe), puts the ARM clock back and measures it (logged), tells the audio pump to
-// check its port, and then calls every handler added with resume_handler_add (on that thread; keep them short).
+// own. suspend_handler_add() runs on suspend; resume_early_handler_add() runs immediately on resume before the settle delay;
+// on a resume it re-probes core 3 (core3_reprobe), puts the ARM clock back and measures it (logged), tells the audio pump to
+// check its port, and calls every handler added with resume_handler_add (on that thread; keep them short).
 using ResumeHandler = void (*)();
 void resume_handler_add(ResumeHandler h);
+void resume_early_handler_add(ResumeHandler h);
+void suspend_handler_add(ResumeHandler h);
 void power_callbacks_start();
 struct PowerStats {
     uint32_t suspends = 0, resumes = 0;

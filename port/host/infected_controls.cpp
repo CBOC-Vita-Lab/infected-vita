@@ -115,10 +115,34 @@ inline void call_guest_fast_or_dispatch(psprecomp::LeanEntry fast_fn, std::uint3
 
 std::atomic<float> g_pitch_bias_deg{0.0f};
 std::atomic<std::uint32_t> g_last_cam{0u};
+std::atomic<bool> g_last_unlocked{false};
 
 // Lock-on target cycle edge-trigger state (guest thread only).
 bool g_flick_armed{true};
 float g_flick_cooldown{0.0f};
+
+constexpr std::uint32_t kFreshFrames = 2u;
+constexpr float kPitchMinDeg = -10.0f;
+constexpr float kPitchMaxDeg = 65.0f;
+constexpr float kPitchBiasMaxDeg = 22.0f;
+constexpr float kPitchSensScale = 0.55f;
+
+inline float aim_curve(float v) noexcept {
+    const float av = std::fabs(v);
+    return (v >= 0.0f ? 1.0f : -1.0f) * (0.35f * av + 0.65f * v * v);
+}
+
+inline float aim_sens_deg_per_sec() noexcept {
+    static constexpr float kSensDegPerSec[10] = {95.0f, 125.0f, 155.0f, 190.0f, 225.0f, 260.0f, 295.0f, 330.0f, 365.0f, 405.0f};
+    const std::uint8_t sens_idx = portablekit::port::aim_sensitivity_index();
+    return kSensDegPerSec[sens_idx < 10u ? sens_idx : 3u];
+}
+
+inline bool is_ctrl_unlocked(std::uint32_t ctrl) noexcept {
+    const std::uint32_t lock_state = rd32(ctrl + 0x1F4u);
+    const std::uint32_t flip_state = rd32(ctrl + 0x120u);
+    return (lock_state == 0u || lock_state == 3u) && flip_state == 0u;
+}
 
 bool live_gate() noexcept {
     return !bot_or_script_active() &&
@@ -166,13 +190,15 @@ void player_ctrl_wrapper(psprecomp::CorpusRuntime &, psprecomp::AllegrexContext 
         if (in_ram(player) && rd32(player + 0x14u) == kPlayerVtable) {
             const std::uint32_t lock_state = rd32(ctrl + 0x1F4u);
             const std::uint32_t flip_state = rd32(ctrl + 0x120u);
+            const bool unlocked = (lock_state == 0u || lock_state == 3u) && flip_state == 0u;
+            g_last_unlocked.store(unlocked, std::memory_order_relaxed);
             const float dt = read_msg_dt(msg);
 
             const float lx = g_lx.load(std::memory_order_relaxed);
             const float ly = g_ly.load(std::memory_order_relaxed);
             const float rx = g_rx.load(std::memory_order_relaxed);
 
-            if ((lock_state == 0u || lock_state == 3u) && flip_state == 0u) {
+            if (unlocked) {
                 g_drive_ms.store(fast_ms_u32(), std::memory_order_relaxed);
                 const std::uint32_t seq = g_frame_seq.load(std::memory_order_relaxed);
                 g_drive_frame.store(seq > 0u ? seq : 1u, std::memory_order_relaxed);
@@ -181,11 +207,8 @@ void player_ctrl_wrapper(psprecomp::CorpusRuntime &, psprecomp::AllegrexContext 
                 g_flick_cooldown = 0.0f;
 
                 // 1. Right Stick X -> Smooth Yaw Turning
-                const float abs_rx = std::fabs(rx);
-                const float rx_c = (rx >= 0.0f ? 1.0f : -1.0f) * (0.35f * abs_rx + 0.65f * rx * rx);
-                static constexpr float kSensDegPerSec[10] = {95.0f, 125.0f, 155.0f, 190.0f, 225.0f, 260.0f, 295.0f, 330.0f, 365.0f, 405.0f};
-                const std::uint8_t sens_idx = portablekit::port::aim_sensitivity_index();
-                const float sens_deg_s = kSensDegPerSec[sens_idx < 10u ? sens_idx : 3u];
+                const float rx_c = aim_curve(rx);
+                const float sens_deg_s = aim_sens_deg_per_sec();
 
                 if (std::fabs(rx_c) > 0.001f && dt > 0.0f) {
                     const float delta_deg = -rx_c * sens_deg_s * dt;
@@ -274,20 +297,31 @@ void camera_handle_events_wrapper(psprecomp::CorpusRuntime &, psprecomp::Allegre
     if (is_cam_tick) g_last_cam.store(cam, std::memory_order_relaxed);
 
     if (is_cam_tick && live_gate()) {
-        const float dt = read_msg_dt(msg);
-        const float ry = g_ry.load(std::memory_order_relaxed);
-        const float pitch_in = portablekit::port::invert_y() ? -ry : ry;
-
-        float bias = g_pitch_bias_deg.load(std::memory_order_relaxed);
-        if (dt > 0.0f && std::fabs(pitch_in) > 0.001f) {
-            bias = std::clamp(bias + pitch_in * 75.0f * dt, -12.0f, 22.0f);
-            g_pitch_bias_deg.store(bias, std::memory_order_relaxed);
-        }
+        const std::uint32_t ctrl = rd32(kPlayerCtrlSingleton);
+        const bool unlocked = (in_ram(ctrl) && rd32(ctrl + 4u) == kPlayerCtrlVtable)
+                                  ? is_ctrl_unlocked(ctrl)
+                                  : g_last_unlocked.load(std::memory_order_relaxed);
 
         const float orig_min = rdf(cam + 0x170u);
         const float orig_max = rdf(cam + 0x174u);
-        wrf(cam + 0x170u, std::clamp(orig_min + bias, -10.0f, 65.0f));
-        wrf(cam + 0x174u, std::clamp(orig_max + bias, -10.0f, 65.0f));
+        const float min_bias = std::max(-kPitchBiasMaxDeg, std::min(0.0f, kPitchMinDeg - orig_min));
+        const float max_bias = std::min(kPitchBiasMaxDeg, std::max(0.0f, kPitchMaxDeg - orig_max));
+
+        float bias = std::clamp(g_pitch_bias_deg.load(std::memory_order_relaxed), min_bias, max_bias);
+        if (unlocked) {
+            const float dt = read_msg_dt(msg);
+            const float ry = g_ry.load(std::memory_order_relaxed);
+            const float pitch_in = portablekit::port::invert_y() ? -ry : ry;
+            const float ry_c = aim_curve(pitch_in);
+            if (dt > 0.0f && std::fabs(ry_c) > 0.001f) {
+                const float pitch_deg_s = kPitchSensScale * aim_sens_deg_per_sec();
+                bias = std::clamp(bias + ry_c * pitch_deg_s * dt, min_bias, max_bias);
+                g_pitch_bias_deg.store(bias, std::memory_order_relaxed);
+            }
+        }
+
+        wrf(cam + 0x170u, orig_min + bias);
+        wrf(cam + 0x174u, orig_max + bias);
 
         call_guest_fast_or_dispatch(g_orig_cam, kCameraHandleEvents);
 
@@ -318,6 +352,7 @@ void install(psprecomp::Runtime &runtime) {
     g_unlocked_gameplay.store(false, std::memory_order_release);
     g_pitch_bias_deg.store(0.0f, std::memory_order_relaxed);
     g_last_cam.store(0u, std::memory_order_relaxed);
+    g_last_unlocked.store(false, std::memory_order_relaxed);
     g_flick_armed = true;
     g_flick_cooldown = 0.0f;
 
@@ -379,28 +414,26 @@ void frame(psprecomp::Runtime &) {
                       ctrl_ok &&
                       player_ok;
 
+    const bool modern = portablekit::port::control_layout() == portablekit::port::ControlLayout::Modern;
     bool unlocked = false;
     if (live) {
-        const std::uint32_t lock_state = rd32(ctrl + 0x1F4u);
-        const std::uint32_t flip_state = rd32(ctrl + 0x120u);
-        unlocked = (lock_state == 0u || lock_state == 3u) && flip_state == 0u;
+        unlocked = is_ctrl_unlocked(ctrl);
+        g_last_unlocked.store(unlocked, std::memory_order_relaxed);
     } else {
+        g_last_unlocked.store(false, std::memory_order_relaxed);
         g_pitch_bias_deg.store(0.0f, std::memory_order_relaxed);
     }
 
-    if (!live || portablekit::port::control_layout() != portablekit::port::ControlLayout::Modern) {
+    if (!live || !modern) {
         g_tick_ever.store(false, std::memory_order_relaxed);
         g_tick_ms.store(0u, std::memory_order_relaxed);
         g_tick_frame.store(0u, std::memory_order_relaxed);
-    }
-
-    if (!live || !unlocked || portablekit::port::control_layout() != portablekit::port::ControlLayout::Modern) {
         g_drive_ever.store(false, std::memory_order_relaxed);
         g_drive_ms.store(0u, std::memory_order_relaxed);
         g_drive_frame.store(0u, std::memory_order_relaxed);
     }
 
-    if (portablekit::port::control_layout() != portablekit::port::ControlLayout::Modern) {
+    if (!modern) {
         g_pitch_bias_deg.store(0.0f, std::memory_order_relaxed);
     }
 
@@ -430,7 +463,7 @@ bool hook_drive_fresh() noexcept {
     }
     const std::uint32_t drive_frame_u32 = g_drive_frame.load(std::memory_order_relaxed);
     const std::uint32_t seq_u32 = g_frame_seq.load(std::memory_order_relaxed);
-    if (drive_frame_u32 > 0u && (seq_u32 - drive_frame_u32) <= 2u) {
+    if (drive_frame_u32 > 0u && (seq_u32 - drive_frame_u32) <= kFreshFrames) {
         return true;
     }
     const std::uint32_t drive_u32 = g_drive_ms.load(std::memory_order_relaxed);
@@ -444,7 +477,7 @@ bool hook_tick_fresh() noexcept {
     }
     const std::uint32_t tick_frame_u32 = g_tick_frame.load(std::memory_order_relaxed);
     const std::uint32_t seq_u32 = g_frame_seq.load(std::memory_order_relaxed);
-    if (tick_frame_u32 > 0u && (seq_u32 - tick_frame_u32) <= 2u) {
+    if (tick_frame_u32 > 0u && (seq_u32 - tick_frame_u32) <= kFreshFrames) {
         return true;
     }
     const std::uint32_t tick_u32 = g_tick_ms.load(std::memory_order_relaxed);

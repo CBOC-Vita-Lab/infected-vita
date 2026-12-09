@@ -437,8 +437,13 @@ void report(const char* why) {
                        (unsigned)s6[3], (unsigned)s6[4], (unsigned)(s6[5] >> 10));
         }
     }
-    if (why && strcmp(why, "final") == 0) plat::log_flush();
-    else plat::log_request_flush();   // asynchronous flush on the log writer thread: never stall Core 0 on SD card I/O
+    static uint32_t flush_ticks = 0;
+    if (why && strcmp(why, "final") == 0) {
+        plat::log_flush();
+    } else if (++flush_ticks >= 10u) {
+        flush_ticks = 0u;
+        plat::log_request_flush();   // asynchronous flush on the log writer thread every 10 s: never stall Core 0 on SD card I/O
+    }
 
     // hle_top=N: the N most called HLE imports of the last second, each with the return address of its most frequent call site.
     if (psprecomp::Runtime* rt = g_rt.load(std::memory_order_acquire); rt != nullptr && g_hle_top > 0) {
@@ -475,17 +480,19 @@ void report(const char* why) {
         }
     }
 
-    ui::hud_enable(cfg_bool("hud", false));
-    char h1[160], h2[160];
-    snprintf(h1, sizeof(h1), "%.1ffps %lluf %.1fms g%.1f ge%.1f gl%.1f p%.1f", df / dt, (unsigned long long)now.flips, frame_ms,
-             guest < 0 ? 0.0 : guest, gewalk < 0 ? 0.0 : gewalk, ms[phase::GlSubmit], ms[phase::Present]);
-    plat::MemInfo m;
-    plat::mem_info(&m);
-    snprintf(h2, sizeof(h2), "d%u/%u sw%.0f user%dM cdram%dM heap%uM", draws_pf, gl_pf, (now.switches - g_last.switches) / dt,
-             (int)(m.user_free >> 20), (int)(m.cdram_free >> 20), (unsigned)(m.malloc_arena >> 20));
-    ui::hud_set(h1, h2);
+    const bool hud_on = cfg_bool("hud", false);
+    ui::hud_enable(hud_on);
+    if (hud_on) {
+        char h1[160], h2[160];
+        snprintf(h1, sizeof(h1), "%.1ffps %lluf %.1fms g%.1f ge%.1f gl%.1f p%.1f", df / dt, (unsigned long long)now.flips, frame_ms,
+                 guest < 0 ? 0.0 : guest, gewalk < 0 ? 0.0 : gewalk, ms[phase::GlSubmit], ms[phase::Present]);
+        plat::MemInfo m;
+        plat::mem_info(&m);
+        snprintf(h2, sizeof(h2), "d%u/%u sw%.0f user%dM cdram%dM heap%uM", draws_pf, gl_pf, (now.switches - g_last.switches) / dt,
+                 (int)(m.user_free >> 20), (int)(m.cdram_free >> 20), (unsigned)(m.malloc_arena >> 20));
+        ui::hud_set(h1, h2);
+    }
 
-    app::memory_sample();
     if (now.t_us - g_minute_mark >= 60ull * 1000000ull) {
         g_minute_mark = now.t_us;
         plat::logf("[stat] %s", app::memory_line().c_str());
@@ -658,11 +665,14 @@ void watchdog_main(void*) {
             uint64_t& v;
             ~SleptFrom() { v = plat::now_us(); }
         } slept_from_guard{slept_from};
-        // Last resort out of a game that no longer reads the pad: START+SELECT+L+R held for 3 s ends the process.
+        // Last resort out of a game that no longer reads the pad: START+SELECT+L+R (or L2+R2) held for 3 s ends the process.
         {
             plat::PadState pad;
-            const uint32_t combo = plat::PAD_START | plat::PAD_SELECT | plat::PAD_LTRIGGER | plat::PAD_RTRIGGER;
-            if (plat::pad_poll(&pad) && (pad.buttons & combo) == combo) {
+            const uint32_t face = plat::PAD_START | plat::PAD_SELECT;
+            const uint32_t lr1 = plat::PAD_LTRIGGER | plat::PAD_RTRIGGER;
+            const uint32_t lr2 = plat::PAD_L2 | plat::PAD_R2;
+            if (plat::pad_poll(&pad) && (pad.buttons & face) == face &&
+                (((pad.buttons & lr1) == lr1) || (pad.has_ext_triggers && (pad.buttons & lr2) == lr2))) {
                 if (combo_since == 0) combo_since = now;
                 if (now - combo_since >= 3000000ull) {
                     plat::logf("quit: START+SELECT+L+R held for 3 s while the game does not respond; exiting now");

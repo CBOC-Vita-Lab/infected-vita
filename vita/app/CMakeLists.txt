@@ -45,7 +45,7 @@ set(VITA_APP_NAME "Infected" CACHE STRING "bubble name")
 set(VITA_VERSION "01.00" CACHE STRING "version ##.##")
 set(LIVEAREA_DIR "${CMAKE_BINARY_DIR}/livearea" CACHE PATH "generated LiveArea tree (contains sce_sys/)")
 set(RETROFLOW_DIR "${CMAKE_BINARY_DIR}/retroflow" CACHE PATH "RetroFlow pictures (COVERS/Homebrew/<id>.png, BACKGROUNDS/Homebrew/<id>.png); the app copies them to ux0:data/RetroFlow/ on its first start when RetroFlow is installed")
-set(NEWLIB_HEAP_MIB "176" CACHE STRING "_newlib_heap_size_user in MiB (see src/app_memory.cpp for the budget)")
+set(NEWLIB_HEAP_MIB "128" CACHE STRING "_newlib_heap_size_user in MiB (see src/app_memory.cpp for the budget)")
 set(INFECTED_TEXT_PAD 0 CACHE STRING "bytes of padding in .text (build.sh sets it so vita-elf-create finds room after the code segment)")
 set(INFECTED_SHADER_CACHE_DIR "" CACHE PATH "a vitaGL shader cache (the shader_cache folder of a run: v3/v/XX/*.gxp, v3/f/XX/*.gxp; a 1.0 cache with v2/ goes through vita/scripts/shader-cache-to-v3.sh first) to ship in the VPK; packed into shaders.vgxpack when INFECTED_PACK_SHADERS=ON")
 option(INFECTED_PACK_SHADERS "Pack shipped shader cache into single-file VGXPACK1 (shaders.vgxpack) for <0.2s RAM warm-up" ON)
@@ -83,7 +83,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 # -fshort-enums is the vitasdk default and the whole runtime is built with it; FFmpeg headers are only seen by the two decoder TUs
 # (atrac_decoder.cpp, avc_decoder.cpp), which are compiled with -fno-short-enums (see below).
-set(ARCH_FLAGS "-mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb -fomit-frame-pointer -munaligned-access -ffunction-sections -fdata-sections")
+set(ARCH_FLAGS "-mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb -fomit-frame-pointer -munaligned-access -ffunction-sections -fdata-sections -fno-semantic-interposition")
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${ARCH_FLAGS} -O2 -g -fno-math-errno")
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${ARCH_FLAGS} -O2 -g -fno-math-errno -fno-rtti")
 set(CMAKE_ASM_FLAGS "${CMAKE_ASM_FLAGS} -mfpu=neon -mfloat-abi=hard")
@@ -110,7 +110,6 @@ add_subdirectory("${PORTABLEKIT_DIR}" portablekit_fw EXCLUDE_FROM_ALL)
 set(PK "${PORTABLEKIT_DIR}")
 if(INFECTED_AOT_ONLY)
   target_include_directories(psprecomp_core PRIVATE "${VITA_TREE}/scripts")
-  target_compile_options(psprecomp_core PRIVATE -O3)
 endif()
 
 # pk_runtime holds hle_media.cpp / the decoders, which choose their backend by macro: the GLES2 renderer and FFmpeg.
@@ -149,6 +148,19 @@ set_property(SOURCE
   "${PK}/host/kernel/iso_read_cache.cpp"
   "${PK}/host/kernel/iso_image.cpp"
   TARGET_DIRECTORY pk_runtime APPEND PROPERTY COMPILE_OPTIONS "-O3")
+set_property(SOURCE
+  "${PK}/host/gpu/ge_worker.cpp"
+  "${PK}/host/gpu/ge_state.cpp"
+  "${PK}/host/gpu/texture_decode.cpp"
+  "${PK}/host/gpu/split_renderer.cpp"
+  "${PK}/host/audio/sas_core.cpp"
+  "${PK}/host/audio/audio_sink.cpp"
+  "${PK}/host/audio/atrac_decoder.cpp"
+  "${PK}/host/hle/hle_threadman.cpp"
+  "${PK}/host/hle/hle_atrac.cpp"
+  "${PK}/host/hle/hle_io.cpp"
+  "${PK}/host/kernel/iso_read_cache.cpp"
+  TARGET_DIRECTORY pk_runtime APPEND PROPERTY COMPILE_OPTIONS "-fno-exceptions;-fno-unwind-tables;-fno-asynchronous-unwind-tables")
 set(_pk_pgo_sources ${_pk_hot_general} ${_pk_hot_single_owner})
 if(INFECTED_PGO STREQUAL "GEN")
   set(_pk_pgo_flags "-fprofile-generate;-fno-profile-values;-fprofile-update=atomic;-fprofile-info-section=gcov_info")
@@ -165,7 +177,7 @@ endif()
 set_source_files_properties("${PK}/host/gpu/ge_dump.cpp" TARGET_DIRECTORY pk_runtime PROPERTIES
                             COMPILE_DEFINITIONS "PORTABLEKIT_HAS_ZLIB=1" INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/src/zlib_shim")
 # psprecomp_core is a different target; its own warnings are not ours to fix.
-target_compile_options(psprecomp_core PRIVATE -Wno-conversion -Wno-shadow -Wno-pedantic)
+target_compile_options(psprecomp_core PRIVATE -O3 -Wno-conversion -Wno-shadow -Wno-pedantic)
 
 # ---------------------------------------------------------------------------------------------------- embedded NID table
 set(NIDS_INC "${CMAKE_BINARY_DIR}/generated_nids/nid_table.inc")
@@ -175,8 +187,9 @@ if(EXISTS "${PROJ_ROOT}/port/config/nids.csv")
 endif()
 string(REPLACE ";" "|" NIDS_INPUT "${NIDS_CSV}")
 add_custom_command(OUTPUT "${NIDS_INC}"
-  COMMAND ${CMAKE_COMMAND} "-DINPUT=${NIDS_INPUT}" "-DOUTPUT=${NIDS_INC}" -P "${PK}/tools/embed_nids.cmake"
-  DEPENDS ${NIDS_CSV} "${PK}/tools/embed_nids.cmake" COMMENT "Embedding the NID table")
+  COMMAND "${CMAKE_COMMAND}" "-DINPUT=${NIDS_INPUT}" "-DOUTPUT=${NIDS_INC}" -P "${PK}/tools/embed_nids.cmake"
+  DEPENDS ${NIDS_CSV} "${PK}/tools/embed_nids.cmake" COMMENT "Embedding the NID table"
+  VERBATIM)
 
 # ---------------------------------------------------------------------------------------------------- the application
 set(APP_SOURCES
@@ -220,7 +233,7 @@ set_source_files_properties(
   PROPERTIES COMPILE_OPTIONS "-mthumb;-mcpu=cortex-a9")
 set_source_files_properties(
   src/vita_fasttls.c
-  PROPERTIES COMPILE_OPTIONS "-fno-unwind-tables;-fno-asynchronous-unwind-tables")
+  PROPERTIES COMPILE_OPTIONS "-O3;-fno-unwind-tables;-fno-asynchronous-unwind-tables")
 set_source_files_properties(
   src/vita_rend_arena.cpp
   src/vita_runtime_fixes.cpp
@@ -230,6 +243,9 @@ set_source_files_properties(
 set_source_files_properties(
   src/vita_neon_memops.cpp
   PROPERTIES COMPILE_OPTIONS "-O3;-fno-exceptions;-fno-unwind-tables;-fno-asynchronous-unwind-tables")
+set_source_files_properties(
+  src/fast_gettimeofday_vita.cpp
+  PROPERTIES COMPILE_OPTIONS "-O3")
 
 # The PortableKit loading screen (host/loading): the bar, the plate from the disc's art, the one-way state machine.
 list(APPEND APP_SOURCES "${PK}/host/loading/loading_screen.cpp" "${PK}/host/loading/loading_art.cpp")
@@ -278,8 +294,8 @@ if(NOT INFECTED_NO_GL)
     "${PK}/host/gpu/renderer.cpp"
     src/gl_platform_vita.cpp
     PROPERTIES COMPILE_OPTIONS "${_gl_hot_opts}")
-  set_source_files_properties("${PK}/host/gpu/hd_upscale.cpp" TARGET_DIRECTORY pk_runtime PROPERTIES COMPILE_OPTIONS "${_gl_hot_opts}")
-  set_property(SOURCE ${GL_SOURCES} APPEND PROPERTY COMPILE_OPTIONS "-fno-unwind-tables;-fno-asynchronous-unwind-tables")
+  set_source_files_properties("${PK}/host/gpu/hd_upscale.cpp" TARGET_DIRECTORY pk_runtime PROPERTIES COMPILE_OPTIONS "${_gl_hot_opts};-fno-exceptions;-fno-unwind-tables;-fno-asynchronous-unwind-tables")
+  set_property(SOURCE ${GL_SOURCES} APPEND PROPERTY COMPILE_OPTIONS "-fno-exceptions;-fno-unwind-tables;-fno-asynchronous-unwind-tables")
 endif()
 
 # renderer.cpp's default_window_title() reads this generated header (portablekit_add_game makes it for the desktop port)
@@ -300,6 +316,14 @@ add_executable(infected
   "${PK}/host/generated_stub.cpp"
   "${PK}/host/crypto_keys_builtin.cpp"
   "${NIDS_INC}")
+set_source_files_properties(
+  "${PROJ_ROOT}/port/host/infected_profile.cpp"
+  "${PROJ_ROOT}/port/host/infected_bot.cpp"
+  PROPERTIES COMPILE_OPTIONS "-fno-exceptions;-fno-unwind-tables;-fno-asynchronous-unwind-tables")
+set_source_files_properties(
+  "${PROJ_ROOT}/port/host/infected_tuning.cpp"
+  "${PROJ_ROOT}/port/host/infected_controls.cpp"
+  PROPERTIES COMPILE_OPTIONS "-O3;-fno-exceptions;-fno-unwind-tables;-fno-asynchronous-unwind-tables")
 target_compile_options(infected PRIVATE -Wall -Wextra -Wno-unused-parameter)
 target_compile_definitions(infected PRIVATE ${PK_DEFS}
   NEWLIB_HEAP_MIB=${NEWLIB_HEAP_MIB} INFECTED_VITA_TITLEID="${VITA_TITLEID}"
@@ -422,7 +446,7 @@ target_link_options(infected PRIVATE
   "LINKER:--wrap,__sfp" "LINKER:--wrap,__sfp_lock_acquire" "LINKER:--wrap,__sfp_lock_release"
   "LINKER:--wrap,remove" "LINKER:--wrap,_lseek_r" "LINKER:--wrap,pthread_create" "LINKER:--wrap,shark_compile_shader_extended")
 add_custom_command(TARGET infected POST_BUILD
-  COMMAND sh -c "if ${CMAKE_NM} \"$1\" | grep -E '^ +w (pthread_|sched_)'; then echo 'error: pthread functions above are weak and undefined: add them to the -u list (vita/app/CMakeLists.txt)'; exit 1; fi" sh "$<TARGET_FILE:infected>"
+  COMMAND sh -c "if \"$1\" \"$2\" | grep -E '^ +w (pthread_|sched_)'; then echo 'error: pthread functions above are weak and undefined: add them to the -u list (vita/app/CMakeLists.txt)'; exit 1; fi" sh "${CMAKE_NM}" "$<TARGET_FILE:infected>"
   VERBATIM)
 set(_lean_link_libs "${LEAN_LIB}" pk_runtime)
 set(_kubridge_link_libs "")
@@ -550,7 +574,8 @@ if(INFECTED_SHADER_CACHE_DIR AND IS_DIRECTORY "${INFECTED_SHADER_CACHE_DIR}")
     add_custom_command(OUTPUT "${SHADER_PACK_FILE}"
       COMMAND python3 "${VITA_TREE}/scripts/pack_shaders.py" "${INFECTED_SHADER_CACHE_DIR}" "${SHADER_PACK_FILE}"
       DEPENDS "${VITA_TREE}/scripts/pack_shaders.py"
-      COMMENT "Packing ${_gxp_count} shaders into VGXPACK1 (${SHADER_PACK_FILE})")
+      COMMENT "Packing ${_gxp_count} shaders into VGXPACK1 (${SHADER_PACK_FILE})"
+      VERBATIM)
     add_custom_target(shader_pack DEPENDS "${SHADER_PACK_FILE}")
     set(_shader_pack_target shader_pack)
     list(APPEND SHADER_CACHE_FILES FILE "${SHADER_PACK_FILE}" "shader_cache/shaders.vgxpack")
@@ -567,13 +592,15 @@ endif()
 # first draw that needs it, which was a 40-90 ms stall each, a dozen of them in the first seconds of a mission.
 set(INFECTED_SHADER_VARIANTS "${CMAKE_CURRENT_SOURCE_DIR}/shader_variants.txt" CACHE FILEPATH "the shader program list to ship (empty: none)")
 if(INFECTED_SHADER_VARIANTS AND EXISTS "${INFECTED_SHADER_VARIANTS}")
-  list(APPEND SHADER_CACHE_FILES FILE "${INFECTED_SHADER_VARIANTS}" "shader_cache/variants.txt")
+  configure_file("${INFECTED_SHADER_VARIANTS}" "${CMAKE_CURRENT_BINARY_DIR}/shader_variants.txt" COPYONLY)
+  list(APPEND SHADER_CACHE_FILES FILE "${CMAKE_CURRENT_BINARY_DIR}/shader_variants.txt" "shader_cache/variants.txt")
   message(STATUS "shader variants: ${INFECTED_SHADER_VARIANTS} goes into the VPK as shader_cache/variants.txt")
 endif()
 set(AOT_PROFILE_FILES "")
 set(INFECTED_AOT_PROFILE "${CMAKE_CURRENT_SOURCE_DIR}/aot_profile.txt" CACHE FILEPATH "hot-function ordering profile (guest_pc heat; no game code) for INFECTED_AOT_ONLY")
 if(INFECTED_AOT_ONLY AND INFECTED_AOT_PROFILE AND EXISTS "${INFECTED_AOT_PROFILE}")
-  list(APPEND AOT_PROFILE_FILES FILE "${INFECTED_AOT_PROFILE}" "aot_profile.txt")
+  configure_file("${INFECTED_AOT_PROFILE}" "${CMAKE_CURRENT_BINARY_DIR}/aot_profile.txt" COPYONLY)
+  list(APPEND AOT_PROFILE_FILES FILE "${CMAKE_CURRENT_BINARY_DIR}/aot_profile.txt" "aot_profile.txt")
   message(STATUS "aot profile: ${INFECTED_AOT_PROFILE} goes into the VPK as aot_profile.txt")
 endif()
 set(RETROFLOW_FILES "")
@@ -587,20 +614,21 @@ vita_create_self(infected.self infected UNSAFE)
 # The package's own kernel module that lets helper threads use the fourth CPU core (vita/core3; loaded by the application itself).
 set(CORE3_MODULE "${CMAKE_CURRENT_BINARY_DIR}/module/infected_core3.skprx")
 add_custom_command(OUTPUT "${CORE3_MODULE}"
-  COMMAND ${CMAKE_COMMAND} -E env "VITASDK=$ENV{VITASDK}" "VITA_SYSROOT=${VITA_SYSROOT}" "${VITA_TREE}/core3/build.sh" "${CMAKE_CURRENT_BINARY_DIR}/module"
+  COMMAND "${CMAKE_COMMAND}" -E env "VITASDK=$ENV{VITASDK}" "VITA_SYSROOT=${VITA_SYSROOT}" "${VITA_TREE}/core3/build.sh" "${CMAKE_CURRENT_BINARY_DIR}/module"
   DEPENDS "${VITA_TREE}/core3/core3.c" "${VITA_TREE}/core3/exports.yml" "${VITA_TREE}/core3/build.sh"
-  COMMENT "infected_core3.skprx")
+  COMMENT "infected_core3.skprx"
+  VERBATIM)
 add_custom_target(core3_module DEPENDS "${CORE3_MODULE}")
-vita_create_vpk(infected.vpk ${VITA_TITLEID} infected.self
-  FILE ${CORE3_MODULE} module/infected_core3.skprx
-  VERSION ${VITA_VERSION}
-  NAME ${VITA_APP_NAME}
-  FILE ${LIVEAREA_DIR}/sce_sys/icon0.png sce_sys/icon0.png
-  FILE ${LIVEAREA_DIR}/sce_sys/pic0.png sce_sys/pic0.png
-  FILE ${LIVEAREA_DIR}/sce_sys/livearea/contents/bg.png sce_sys/livearea/contents/bg.png
-  FILE ${LIVEAREA_DIR}/sce_sys/livearea/contents/logo0.png sce_sys/livearea/contents/logo0.png
-  FILE ${LIVEAREA_DIR}/sce_sys/livearea/contents/startup.png sce_sys/livearea/contents/startup.png
-  FILE ${LIVEAREA_DIR}/sce_sys/livearea/contents/template.xml sce_sys/livearea/contents/template.xml
+vita_create_vpk(infected.vpk "${VITA_TITLEID}" infected.self
+  FILE "${CORE3_MODULE}" module/infected_core3.skprx
+  VERSION "${VITA_VERSION}"
+  NAME "${VITA_APP_NAME}"
+  FILE "${LIVEAREA_DIR}/sce_sys/icon0.png" sce_sys/icon0.png
+  FILE "${LIVEAREA_DIR}/sce_sys/pic0.png" sce_sys/pic0.png
+  FILE "${LIVEAREA_DIR}/sce_sys/livearea/contents/bg.png" sce_sys/livearea/contents/bg.png
+  FILE "${LIVEAREA_DIR}/sce_sys/livearea/contents/logo0.png" sce_sys/livearea/contents/logo0.png
+  FILE "${LIVEAREA_DIR}/sce_sys/livearea/contents/startup.png" sce_sys/livearea/contents/startup.png
+  FILE "${LIVEAREA_DIR}/sce_sys/livearea/contents/template.xml" sce_sys/livearea/contents/template.xml
   ${RETROFLOW_FILES}
   ${SHADER_CACHE_FILES}
   ${AOT_PROFILE_FILES})

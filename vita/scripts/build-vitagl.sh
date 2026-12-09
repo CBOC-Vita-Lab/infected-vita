@@ -42,11 +42,11 @@ fi
 if [ -n "${VGL_EXTRA_CFLAGS:-}" ]; then
   OPT_CFLAGS="$OPT_CFLAGS ${VGL_EXTRA_CFLAGS}"
 fi
-CCX="arm-vita-eabi-gcc -std=gnu17 -I$VITA_SYSROOT/include $OPT_CFLAGS"
-CXXX="arm-vita-eabi-g++ -I$VITA_SYSROOT/include $OPT_CFLAGS"
+CCX="arm-vita-eabi-gcc -std=gnu17 -I\"$VITA_SYSROOT/include\" $OPT_CFLAGS"
+CXXX="arm-vita-eabi-g++ -I\"$VITA_SYSROOT/include\" $OPT_CFLAGS"
 if [ "$variant" = debug ] || [ "$variant" = profile ]; then CCX="$CCX -DsceClibPrintf=vgl_hook_printf"; CXXX="$CXXX -DsceClibPrintf=vgl_hook_printf"; fi
 
-dir=$VITA_WS/build/vitagl-$variant
+dir="$VITA_WS/build/vitagl-$variant"
 rm -rf "$dir"; cp -r "$VITA_WS/third_party/vitaGL" "$dir"
 cd "$dir"
 nice -n 10 make -j${VGL_JOBS:-2} CC="$CCX" CXX="$CXXX" $FLAGS 2>&1 | tail -25

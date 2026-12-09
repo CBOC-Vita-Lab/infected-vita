@@ -120,12 +120,12 @@ set(sfo_flags "-d PARENTAL_LEVEL=1 -d ATTRIBUTE2=${VITA_ATTRIBUTE2}")
 set(VITA_MKSFOEX_FLAGS "${sfo_flags}" CACHE STRING "vita-mksfoex flags" FORCE)
 
 vita_create_self(infected_selftest.self infected_selftest UNSAFE)
-vita_create_vpk(infected_selftest.vpk ${VITA_TITLEID} infected_selftest.self
-  VERSION ${VITA_VERSION}
-  NAME ${VITA_APP_NAME}
-  FILE ${LIVEAREA_DIR}/sce_sys/icon0.png sce_sys/icon0.png
-  FILE ${LIVEAREA_DIR}/sce_sys/pic0.png sce_sys/pic0.png
-  FILE ${LIVEAREA_DIR}/sce_sys/livearea/contents/bg.png sce_sys/livearea/contents/bg.png
-  FILE ${LIVEAREA_DIR}/sce_sys/livearea/contents/logo0.png sce_sys/livearea/contents/logo0.png
-  FILE ${LIVEAREA_DIR}/sce_sys/livearea/contents/startup.png sce_sys/livearea/contents/startup.png
-  FILE ${LIVEAREA_DIR}/sce_sys/livearea/contents/template.xml sce_sys/livearea/contents/template.xml)
+vita_create_vpk(infected_selftest.vpk "${VITA_TITLEID}" infected_selftest.self
+  VERSION "${VITA_VERSION}"
+  NAME "${VITA_APP_NAME}"
+  FILE "${LIVEAREA_DIR}/sce_sys/icon0.png" sce_sys/icon0.png
+  FILE "${LIVEAREA_DIR}/sce_sys/pic0.png" sce_sys/pic0.png
+  FILE "${LIVEAREA_DIR}/sce_sys/livearea/contents/bg.png" sce_sys/livearea/contents/bg.png
+  FILE "${LIVEAREA_DIR}/sce_sys/livearea/contents/logo0.png" sce_sys/livearea/contents/logo0.png
+  FILE "${LIVEAREA_DIR}/sce_sys/livearea/contents/startup.png" sce_sys/livearea/contents/startup.png
+  FILE "${LIVEAREA_DIR}/sce_sys/livearea/contents/template.xml" sce_sys/livearea/contents/template.xml)

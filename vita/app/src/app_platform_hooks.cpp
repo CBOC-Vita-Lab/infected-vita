@@ -186,6 +186,8 @@ void on_resume() {
     portablekit::gpu::HdPackFile::notify_resumed();
     portablekit::movie::Mp4Reader::notify_resumed();
 }
+void on_suspend_early() { portablekit::Kernel::note_host_suspended(); }
+void on_resume_early() { portablekit::Kernel::note_host_resumed(); }
 void audio_close_dev() { plat::audio_close(); }
 void audio_gain(float g) { plat::audio_set_volume(g); }
 void audio_pause_dev(bool p) { plat::audio_set_paused(p); }
@@ -261,6 +263,8 @@ void install_platform_hooks() {
     out.set_paused = &audio_pause_dev;
     portablekit::audio::set_audio_output(out);
     plat::resume_handler_add(&on_resume);   // after a suspend the disc image is opened again before its next read
+    plat::suspend_handler_add(&on_suspend_early);
+    plat::resume_early_handler_add(&on_resume_early);   // guest clock re-based, power callbacks told, before the 300 ms settle of the others
     app::movie_hwdec_install();   // SceAvcdec for the game's own movies (config movie_hwdec, default off); FFmpeg stays the fallback
     app::hd_movie_install();   // the hardware source of the HD replacement movies (nothing is loaded until one is opened)
     plat::logf("hooks: kernel clock/idle, pad provider and audio output (%s) bound to the platform layer", out.pulls ? "pulled by the device" : "pushed");

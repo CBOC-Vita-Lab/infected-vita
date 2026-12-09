@@ -1,0 +1,2424 @@
+From 9ba82cb26a1628ee6889f52f4118ea1ac8aa1c59 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 00:23:27 -0500
+Subject: [PATCH] perf+fixes: Wave 3 stutter, AOT warm-load/hooks, resume,
+ PKTR, GL & UX
+
+---
+ CMakeLists.txt                         |   2 +-
+ host/audio/audio_sink.cpp              |  11 ++
+ host/audio/sas_core.cpp                |   5 +-
+ host/gpu/ge_worker.cpp                 |   3 +-
+ host/gpu/gl/gl_post.inc                |  34 ++--
+ host/gpu/gl/gl_renderer.cpp            | 119 +++++++++++--
+ host/gpu/gl/gl_renderer.hpp            |   8 +
+ host/gpu/gl/gl_shaders.cpp             |  12 +-
+ host/gpu/hd_live_cache.cpp             |  10 +-
+ host/gpu/split_renderer.cpp            |  13 +-
+ host/hle/hle_io.cpp                    |   8 +-
+ host/hle/hle_media.cpp                 |   2 +-
+ host/hle/hle_mpeg.cpp                  |   2 +
+ host/hle/hle_system.cpp                |  12 +-
+ host/kernel/iso_read_cache.cpp         |  95 +++++++---
+ host/kernel/iso_read_cache.hpp         |   9 +-
+ host/kernel/kernel.cpp                 |  57 +++++-
+ host/kernel/kernel.hpp                 |  61 ++++++-
+ host/overlay/overlay_host.cpp          |   9 +-
+ host/overlay/overlay_menu.cpp          |   8 +-
+ host/settings/port_settings.cpp        |   6 +-
+ include/psprecomp/allegrex_context.hpp |  26 ++-
+ src/arm_aot.cpp                        |   5 +
+ src/arm_aot_hooks.cpp                  | 119 +++++++++++--
+ src/arm_aot_mem.cpp                    | 231 ++++++++++++++++---------
+ src/arm_aot_vfpu.cpp                   | 132 ++++++++++----
+ src/coroutine.cpp                      |  66 ++++++-
+ src/exec.cpp                           | 126 +++++++-------
+ tests/kernel_tests.cpp                 | 130 ++++++++++++++
+ 29 files changed, 1031 insertions(+), 290 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index e821a08..ca9b94a 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -829,7 +829,7 @@ if(PSPRECOMP_BUILD_TESTS)
+     target_link_libraries(portablekit_kernel_tests PRIVATE pk_runtime psprecomp_core ${CMAKE_DL_LIBS})
+     _portablekit_link_hle_extensions(portablekit_kernel_tests)
+     set_target_properties(portablekit_kernel_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+-    foreach(_scenario RANGE 0 15)
++    foreach(_scenario RANGE 0 20)
+         add_test(NAME portablekit_kernel_tests_${_scenario} COMMAND portablekit_kernel_tests ${_scenario})
+     endforeach()
+ endif()
+diff --git a/host/audio/audio_sink.cpp b/host/audio/audio_sink.cpp
+index f2fe97c..144e645 100644
+--- a/host/audio/audio_sink.cpp
++++ b/host/audio/audio_sink.cpp
+@@ -550,6 +550,17 @@ void AudioSink::mix(std::uint64_t &cursor, const std::int16_t *frames, std::size
+                 const int16x8_t d = vld1q_s16(dst + i * 2u);
+                 vst1q_s16(dst + i * 2u, vqaddq_s16(d, vcombine_s16(lo, hi)));
+             }
++        } else {
++            // One channel is at 0x8000 (unity) and the other is < 0x8000: widen to int32x4_t so 0x8000 does not overflow int16_t.
++            const std::int32_t gains[4] = {left_gain, right_gain, left_gain, right_gain};
++            const int32x4_t vg = vld1q_s32(gains);
++            for (; i + 4u <= n; i += 4u) {
++                const int16x8_t s = vld1q_s16(src + i * 2u);
++                const int16x4_t lo = vshrn_n_s32(vmulq_s32(vmovl_s16(vget_low_s16(s)), vg), 15);
++                const int16x4_t hi = vshrn_n_s32(vmulq_s32(vmovl_s16(vget_high_s16(s)), vg), 15);
++                const int16x8_t d = vld1q_s16(dst + i * 2u);
++                vst1q_s16(dst + i * 2u, vqaddq_s16(d, vcombine_s16(lo, hi)));
++            }
+         }
+ #endif
+         for (; i < n; ++i) {
+diff --git a/host/audio/sas_core.cpp b/host/audio/sas_core.cpp
+index 20a0519..d858179 100644
+--- a/host/audio/sas_core.cpp
++++ b/host/audio/sas_core.cpp
+@@ -697,8 +697,9 @@ void SasCore::render(const psprecomp::GuestMemory &memory, std::int16_t *output,
+         const bool env_idle = no_env || voice.stage == EnvelopeStage::Off ||
+                               (!voice.explicit_envelope && !voice.have_adsr) ||
+                               (voice.explicit_envelope && voice.stage == EnvelopeStage::Sustain && voice.rates[2] == 0 &&
+-                               voice.curves[2] != static_cast<std::uint8_t>(SasCurve::Direct) && voice.height > 0 &&
+-                               voice.height <= kEnvelopeHeightMax);
++                               voice.curves[2] != static_cast<std::uint8_t>(SasCurve::Direct) &&
++                               voice.curves[2] != static_cast<std::uint8_t>(SasCurve::ExponentIncrease) &&
++                               voice.height > 0 && voice.height <= kEnvelopeHeightMax);
+         const bool env_countdown_only = !env_idle && !voice.explicit_envelope && voice.have_adsr &&
+                                         voice.envelope_counter > static_cast<std::int32_t>(frames);
+         if (!voice.pcm && !do_clamp && (env_idle || env_countdown_only)) {
+diff --git a/host/gpu/ge_worker.cpp b/host/gpu/ge_worker.cpp
+index d20e693..71d556e 100644
+--- a/host/gpu/ge_worker.cpp
++++ b/host/gpu/ge_worker.cpp
+@@ -311,7 +311,8 @@ void GeWorker::run_loop() {
+         const std::uint32_t next_head = head + 1u;
+         head_p_->store(next_head, std::memory_order_release);
+         const bool notify_space =
+-            ((next_head & 15u) == 0u) || (next_head == tail_p_->load(std::memory_order_acquire));
++            ((next_head & 15u) == 0u) || (next_head == tail_p_->load(std::memory_order_acquire)) ||
++            space_waiters_.load(std::memory_order_relaxed) != 0u;
+         if (forwarder_ != nullptr) {
+             // Someone else finishes this job's work: they publish its completion (mark_completed). The producer may be
+             // waiting for ring space, which the head just made; batch the seq_cst fence to drain boundaries or every 16 pops.
+diff --git a/host/gpu/gl/gl_post.inc b/host/gpu/gl/gl_post.inc
+index b81e510..51fb95f 100644
+--- a/host/gpu/gl/gl_post.inc
++++ b/host/gpu/gl/gl_post.inc
+@@ -24,7 +24,7 @@
+         bool image_edge{};    // gfx.image_filter=edge: large 2D pictures (image_draw() in gl_renderer.cpp) get the edge-adaptive shader
+         bool show_fps{};
+         std::uint32_t sharpen{};   // gfx.sharpen, 0 (off) .. 10: the strength of the sharpen in the 3D picture's scan-out pass
+-        std::uint32_t deband{};    // gfx.deband, 0 (off) .. 10: noise amplitude inside the sharpen pass (needs sharpen)
++        std::uint32_t deband{};    // gfx.deband, 0 (off) .. 10: noise amplitude inside the sharpen/deband pass
+         std::uint64_t frame_cap_us{};
+     } opt;
+     std::uint32_t options_generation{};
+@@ -131,7 +131,7 @@
+         opt = next;
+         offscreen_scale = std::max(settings.offscreen_scale, port::effects_scale());
+         reattach_target_msaa_all();
+-        if (opt.sharpen != 0u && sharpen_program.id == 0u && !sharpen_failed) sharpen_program_for_pass();   // built between frames, never in the middle of one
++        if ((opt.sharpen != 0u || opt.deband != 0u) && sharpen_program.id == 0u && !sharpen_failed) sharpen_program_for_pass();   // built between frames, never in the middle of one
+         if (opt.fxaa || (opt.aa_auto && !use_msaa)) precreate_post_all();   // the player just chose FXAA or FXAA-Auto: its texture is made between frames
+     }
+ 
+@@ -148,6 +148,7 @@
+     bool aa_load_primed{};   // aa_last_load holds a reading (the probe is installed after the renderer is made)
+     bool fxaa_warm_done{};
+     bool sharpen_warm_done{};
++    bool overlay_warm_done{};
+     std::atomic<std::uint32_t> aa_offs{0u}, aa_ons{0u};
+     std::atomic<int> aa_on_now{-1};   // -1 Auto is not adaptive now, 0 off, 1 on
+     std::atomic<int> ss_scaled_now{-1};
+@@ -307,7 +308,7 @@
+     // for the frame (FXAA is a blur of the same picture, a second pass would be needed) and when the program does not build (no shader
+     // compiler and no cached copy): the plain blit is used and one line is logged by ensure_post_program().
+     Program *sharpen_program_for_pass() {
+-        if (opt.sharpen == 0u) return nullptr;
++        if (opt.sharpen == 0u && opt.deband == 0u) return nullptr;
+         const bool fp16 = settings.shader_fp16;
+         if (ensure_post_program(sharpen_program, sharpen_failed, [fp16] { return glsl::sharpen_fragment_source(fp16); }, "sharpen",
+                                 [fp16] { return glsl::sharpen_vertex_source(fp16); }))
+@@ -318,20 +319,22 @@
+     void sharpen_inv_size(const Target &target, float (&inv)[4]) const {
+         inv[0] = 1.0f / static_cast<float>(target.width);
+         inv[1] = 1.0f / static_cast<float>(target.height);
+-        inv[2] = glsl::sharpen_peak(opt.sharpen);
++        inv[2] = opt.sharpen > 0u ? glsl::sharpen_peak(opt.sharpen) : 0.0f;
+         inv[3] = static_cast<float>(opt.deband > 10u ? 10u : opt.deband) * 0.1f;   // gfx.deband: 0 .. 1 step of 8 bits
+     }
+-    // Draws `target`'s picture over the whole window through the sharpen program. False (nothing drawn) when sharpen is off, FXAA has
+-    // the frame, or the program is not there; the caller then blits.
++    // Draws `target`'s picture over the whole window through the sharpen/deband program. False (nothing drawn) when both
++    // sharpen and deband are off, FXAA has the frame, or the program is not there; the caller then blits.
+     bool sharpen_blit(const Target &target, bool flip_y, bool write_depth_zero) {
+-        if (opt.sharpen == 0u || opt.fxaa) return false;
++        if ((opt.sharpen == 0u && opt.deband == 0u) || opt.fxaa) return false;
+         if (scene_draws < kFxaaMinDraws || target.stride < 512u) return false;   // a menu, a movie or a loading picture is not sharpened
+         Program *program = sharpen_program_for_pass();
+         if (program == nullptr) return false;
+         float inv[4];
+         sharpen_inv_size(target, inv);
+-        fullscreen_pass(*program, target.color, GL_NEAREST, static_cast<std::int32_t>(glp::caps().window_width),
+-                        static_cast<std::int32_t>(glp::caps().window_height), inv, flip_y, write_depth_zero);
++        const auto window_w = static_cast<std::int32_t>(glp::caps().window_width);
++        const auto window_h = static_cast<std::int32_t>(glp::caps().window_height);
++        const bool one_to_one = static_cast<std::int32_t>(target.width) == window_w && static_cast<std::int32_t>(target.height) == window_h;
++        fullscreen_pass(*program, target.color, one_to_one ? GL_NEAREST : GL_LINEAR, window_w, window_h, inv, flip_y, write_depth_zero);
+         return true;
+     }
+ 
+@@ -397,11 +400,11 @@
+         return target.width == glp::caps().window_width && target.height == glp::caps().window_height;
+     }
+ 
+-    // Direct FBO 0 rendering from Draw #1: safe when glow is off (nothing samples Target A), FXAA is off, sharpen is off,
++    // Direct FBO 0 rendering from Draw #1: safe when glow is off (nothing samples Target A), FXAA is off, sharpen/deband are off,
+     // Display FBO 0 has the requested MSAA level, and no picture resolve / overlay / scene-scale twin is active.
+     [[nodiscard]] bool can_direct_fbo0(const Target &target) const {
+-        if (!settings.direct_fbo0 || settings.glow_mode != 2u || opt.fxaa || opt.sharpen != 0u) return false;
+-        if (desired_target_msaa() > 0 && port::msaa_samples() == 0u && settings.msaa_override < 0) return false;
++        if (!settings.direct_fbo0 || settings.glow_mode != 2u || opt.fxaa || opt.sharpen != 0u || opt.deband != 0u) return false;
++        if (desired_target_msaa() != static_cast<int>(port::msaa_samples()) && settings.msaa_override < 0) return false;
+         if (pending_picture == &target) return false;
+         return can_direct_display(target);
+     }
+@@ -426,8 +429,7 @@
+             const float inv[4] = {1.0f / static_cast<float>(target.width), 1.0f / static_cast<float>(target.height),
+                                   static_cast<float>(target.width), static_cast<float>(target.height)};
+             fullscreen_pass(*fxaa_prog, target.color, GL_LINEAR, window_w, window_h, inv, glp::caps().window_flip_y, true);
+-        } else if (!(window_w == static_cast<std::int32_t>(target.width) && window_h == static_cast<std::int32_t>(target.height) &&
+-                     sharpen_blit(target, glp::caps().window_flip_y, true))) {
++        } else if (!sharpen_blit(target, glp::caps().window_flip_y, true)) {
+             blit(target.color, 0, 0, window_w, window_h, glp::caps().window_flip_y, true, true);
+         }
+         direct_display_active = true;
+@@ -914,7 +916,7 @@
+                 glBindFramebuffer(GL_FRAMEBUFFER, 0u);
+                 cache.fbo = 0u;
+                 sc_switch("post", nullptr);
+-                if (!(one_to_one && sharpen_blit(target, glp::caps().window_flip_y, false)))
++                if (!sharpen_blit(target, glp::caps().window_flip_y, false))
+                     blit(target.color, 0, 0, window_w, window_h, glp::caps().window_flip_y, false, one_to_one);
+                 timed_swap();
+                 // The platform may have drawn on top (other program and bindings): forget the cached state. Scissor is never cached (always on).
+@@ -928,7 +930,7 @@
+             glBindFramebuffer(GL_FRAMEBUFFER, 0u);
+             cache.fbo = 0u;
+             sc_switch("post", nullptr);
+-            if (!(one_to_one && sharpen_blit(target, glp::caps().window_flip_y, false)))
++            if (!sharpen_blit(target, glp::caps().window_flip_y, false))
+                 blit(target.color, 0, 0, window_w, window_h, glp::caps().window_flip_y, false, one_to_one);
+             draw_overlays(window_w, window_h, glp::caps().window_flip_y, counter, menu);
+             timed_swap();
+diff --git a/host/gpu/gl/gl_renderer.cpp b/host/gpu/gl/gl_renderer.cpp
+index 530d2c0..4b7e019 100644
+--- a/host/gpu/gl/gl_renderer.cpp
++++ b/host/gpu/gl/gl_renderer.cpp
+@@ -519,6 +519,12 @@ struct GlRenderer::Impl {
+     bool scratch_needs_dirty_mark_{};
+     std::string description;
+     std::uint64_t frames{};
++    // static_upload_budget: uploads done / asked for in the present being built, and a window (120 presents) of the totals for the log line.
++    std::uint32_t ub_used_{}, ub_wanted_{}, ub_peak_wanted_{}, ub_capped_frames_{};
++    std::uint64_t ub_win_deferred_{}, ub_win_uploaded_{}, ub_deferred_total_{};
++    std::vector<TextureKey> hd_release_queue_;   // hd_release_batch: the stale replacements still to free, oldest first
++    std::size_t hd_release_queue_pos_{};
++    std::uint64_t hd_released_total_{};
+     std::uint64_t hd_release_next{};   // the frame before which release_stale_hd does not look at the HD budget again
+     std::uint64_t next_stats_frame{};
+     std::uint64_t writeback_frames{};
+@@ -2552,21 +2558,24 @@ struct GlRenderer::Impl {
+     // Cached textures decoded from memory the game now renders into are stale.
+     void purge_textures_in(std::uint32_t address, std::uint32_t bytes) {
+         clear_hot_tex_memo();
++        bool any = false;
+         for (auto it = textures.begin(); it != textures.end();) {
+             const std::uint32_t begin = it->first.address;
+             if (begin < address + bytes && begin + it->second->guest_bytes > address) {
+                 flush();
+-                destroy_texture(*it->second);
++                destroy_texture(*it->second, false);
+                 it = textures.erase(it);
++                any = true;
+             } else {
+                 ++it;
+             }
+         }
++        if (any) texture_front.fill(TextureFront{});
+     }
+ 
+-    void destroy_texture(TextureEntry &entry) {
++    void destroy_texture(TextureEntry &entry, bool clear_front = true) {
+         clear_hot_tex_memo();
+-        texture_front.fill(TextureFront{});
++        if (clear_front) texture_front.fill(TextureFront{});
+         if (cache.texture == entry.id) cache.texture = ~0u;
+         forget_sampler(entry.id);
+         glDeleteTextures(1, &entry.id);
+@@ -2584,13 +2593,16 @@ struct GlRenderer::Impl {
+         std::sort(order.begin(), order.end(),
+                   [](const auto &a, const auto &b) { return a.first < b.first; });
+         const std::uint64_t goal = settings.texture_budget / 10u * 8u;
++        bool any = false;
+         for (const auto &[used, key] : order) {
+             if (texture_bytes <= goal) break;
+             if (used == frames) break;
+             const auto found = textures.find(key);
+-            destroy_texture(*found->second);
++            destroy_texture(*found->second, false);
+             textures.erase(found);
++            any = true;
+         }
++        if (any) texture_front.fill(TextureFront{});
+     }
+ 
+     // The replacement budget of the HD pack is smaller than the texture budget, so the least-recently-used rule above never touches it:
+@@ -2601,24 +2613,41 @@ struct GlRenderer::Impl {
+         const std::uint64_t budget = hd.budget_bytes();
+         if (budget == 0u || hd.resident_bytes() <= budget / 100u * 85u || frames < hd_release_next) return;
+         hd_release_next = frames + kHdReleaseInterval;
+-        std::vector<std::pair<std::uint64_t, TextureKey>> order;
+-        for (const auto &entry : textures)
+-            if (entry.second->hd.replaced && entry.second->last_used + hd.stale_frames() < frames) order.emplace_back(entry.second->last_used, entry.first);
+-        std::sort(order.begin(), order.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+         const std::uint64_t goal = budget / 100u * 70u;
++        const std::uint64_t batch = settings.hd_release_batch;   // 0 = all at once, as before
++        if (batch == 0u || hd_release_queue_pos_ >= hd_release_queue_.size()) {
++            hd_release_queue_.clear();
++            hd_release_queue_pos_ = 0u;
++            std::vector<std::pair<std::uint64_t, TextureKey>> order;
++            for (const auto &entry : textures)
++                if (entry.second->hd.replaced && entry.second->last_used + hd.stale_frames() < frames) order.emplace_back(entry.second->last_used, entry.first);
++            std::sort(order.begin(), order.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
++            hd_release_queue_.reserve(order.size());
++            for (const auto &o : order) hd_release_queue_.push_back(o.second);
++        }
+         std::uint64_t released = 0u;
+-        for (const auto &[used, key] : order) {
++        bool more = false;
++        while (hd_release_queue_pos_ < hd_release_queue_.size()) {
+             if (hd.resident_bytes() <= goal) break;
++            if (batch != 0u && released >= batch) { more = true; break; }
++            const TextureKey key = hd_release_queue_[hd_release_queue_pos_++];
+             const auto found = textures.find(key);
+             if (found == textures.end()) continue;
+-            destroy_texture(*found->second);
++            // a later present may have drawn it again, or the pack may have replaced it: only what is still stale goes
++            if (!found->second->hd.replaced || found->second->last_used + hd.stale_frames() >= frames) continue;
++            destroy_texture(*found->second, false);
+             textures.erase(found);
+             ++released;
+         }
++        if (released != 0u) texture_front.fill(TextureFront{});
++        if (more) hd_release_next = frames + 1u;   // carry on with the rest at the next present
++        else { hd_release_queue_.clear(); hd_release_queue_pos_ = 0u; }
++        hd_released_total_ += released;
+         if (released != 0u && hd.logging())
+-            std::fprintf(stderr, "[hdtex] released %llu replacement textures nobody has drawn for %llu frames (resident now %llu KiB of %llu KiB)\n",
++            std::fprintf(stderr, "[hdtex] released %llu replacement textures nobody has drawn for %llu frames (resident now %llu KiB of %llu KiB)%s\n",
+                          static_cast<unsigned long long>(released), static_cast<unsigned long long>(hd.stale_frames()),
+-                         static_cast<unsigned long long>(hd.resident_bytes() >> 10u), static_cast<unsigned long long>(budget >> 10u));
++                         static_cast<unsigned long long>(hd.resident_bytes() >> 10u), static_cast<unsigned long long>(budget >> 10u),
++                         more ? " [hd_release_batch: more at the next present]" : "");
+     }
+ 
+     // gfx.hd_movies: what a finished movie leaves behind (the pictures in the store, the texture, and on a platform with a decoder
+@@ -3887,6 +3916,16 @@ struct GlRenderer::Impl {
+             }
+         }
+         if (!call.static_mesh_upload || slot_idx == StaticVboDirectory::kSlots) return nullptr;
++        if (settings.static_upload_budget != 0u) {   // smooth a burst of first draws over several frames
++            ++ub_wanted_;
++            if (ub_used_ >= settings.static_upload_budget) {
++                ++st().static_vbo_deferred;
++                ++ub_win_deferred_;
++                return nullptr;   // the caller draws it from its vertices, as it does when the slot is full
++            }
++            ++ub_used_;
++            ++ub_win_uploaded_;
++        }
+         StaticVboEntry &slot = static_vbo_slots_[slot_idx];
+         if (slot.key != 0u) {
+             static_vbo_dir_.resident_key[slot_idx].store(0u, std::memory_order_release);
+@@ -6451,6 +6490,24 @@ struct GlRenderer::Impl {
+         report_prep();
+         sc_present();
+         ++frames;
++        if (settings.static_upload_budget != 0u) {   // one line per 120 presents (about 4 s at 30 fps), only if a cap was hit
++            if (ub_wanted_ > ub_peak_wanted_) ub_peak_wanted_ = ub_wanted_;
++            if (ub_wanted_ > settings.static_upload_budget) ++ub_capped_frames_;
++            ub_used_ = 0u;
++            ub_wanted_ = 0u;
++            if ((frames % 120u) == 0u) {
++                if (ub_win_deferred_ != 0u) {
++                    ub_deferred_total_ += ub_win_deferred_;
++                    std::cout << "[gl] upload-budget " << settings.static_upload_budget << "/present: last 120 presents uploaded " << ub_win_uploaded_
++                              << " deferred " << ub_win_deferred_ << " (drawn from vertices) in " << ub_capped_frames_ << " capped presents, most asked for in one present "
++                              << ub_peak_wanted_ << ", deferred since start " << ub_deferred_total_ << std::endl;
++                }
++                ub_win_deferred_ = 0u;
++                ub_win_uploaded_ = 0u;
++                ub_capped_frames_ = 0u;
++                ub_peak_wanted_ = 0u;
++            }
++        }
+         drain_deferred_static_frees(false);
+         evict_textures();
+         release_stale_hd();
+@@ -6643,6 +6700,8 @@ bool apply_gl_setting(GlSettings &settings, const std::string &name, const std::
+     else if (name == "gpu_skin") settings.gpu_skin = flag;
+     else if (name == "static_vbo") settings.static_vbo = flag;
+     else if (name == "static_vbo_budget_mb") settings.static_vbo_budget_mb = u32;
++    else if (name == "hd_release_batch") settings.hd_release_batch = std::min(u32, 4096u);
++    else if (name == "static_upload_budget") settings.static_upload_budget = std::min(u32, 4096u);
+     else if (name == "ui_upscale_budget_us") settings.ui_upscale_budget_us = u32;
+     else if (name == "ui_upscale_max_us") settings.ui_upscale_max_us = u32;
+     else if (name == "vgl_skip_redundant") settings.vgl_skip_redundant = flag;
+@@ -6686,7 +6745,7 @@ bool apply_gl_setting(GlSettings &settings, const std::string &name, const std::
+ const std::vector<std::string> &gl_setting_names() {
+     static const std::vector<std::string> names = {
+         "display_scale", "display_scale_percent", "offscreen_scale", "no_blend_color", "through_depth", "texture_check_interval",
+-        "writeback", "texture_budget_mb", "stats_every", "timing", "gpu_timing", "prof", "precomp", "fast_state", "prep_offload", "prep_verify", "prep_stream_chunks", "prep_stream_depth", "prep_stream_on_walker", "prep_stream_idx_align", "scratch_buffers", "texture_always_validate", "merge", "null_draw", "fill_test", "specialize", "alpha_elide", "alpha_elide_range", "blend_elide", "alpha_census", "target_precreate", "geometry_target_extent", "warm_check", "vgl_gc_pause_ms", "scene_depth_trim", "scene_mask_skip", "scene_opt", "fxaa_quality", "aa_auto", "scene_scale", "scene_scale_percent", "scene_scale_retry_s", "scene_scale_need_idle_us", "aa_auto_retry_s", "aa_auto_need_idle_us", "aa_auto_budget_ms", "aa_auto_min_frames", "test_slow_ms", "test_slow_from", "test_slow_frames", "skip_invisible", "ui_upscale", "ui_upscale_budget_us", "ui_upscale_max_us", "prewarm", "variant_dir", "compact_vertices", "gpu_skin", "static_vbo", "static_vbo_budget_mb", "vgl_skip_redundant", "depth_bits", "target_textures",
++        "writeback", "texture_budget_mb", "stats_every", "timing", "gpu_timing", "prof", "precomp", "fast_state", "prep_offload", "prep_verify", "prep_stream_chunks", "prep_stream_depth", "prep_stream_on_walker", "prep_stream_idx_align", "scratch_buffers", "texture_always_validate", "merge", "null_draw", "fill_test", "specialize", "alpha_elide", "alpha_elide_range", "blend_elide", "alpha_census", "target_precreate", "geometry_target_extent", "warm_check", "vgl_gc_pause_ms", "scene_depth_trim", "scene_mask_skip", "scene_opt", "fxaa_quality", "aa_auto", "scene_scale", "scene_scale_percent", "scene_scale_retry_s", "scene_scale_need_idle_us", "aa_auto_retry_s", "aa_auto_need_idle_us", "aa_auto_budget_ms", "aa_auto_min_frames", "test_slow_ms", "test_slow_from", "test_slow_frames", "skip_invisible", "ui_upscale", "ui_upscale_budget_us", "ui_upscale_max_us", "prewarm", "variant_dir", "compact_vertices", "gpu_skin", "static_vbo", "static_vbo_budget_mb", "static_upload_budget", "hd_release_batch", "vgl_skip_redundant", "depth_bits", "target_textures",
+         "use_glclear", "clear_sprites", "quad_clear", "rect_clamp", "cull", "lighting", "fog", "alpha_test", "blend", "depth_test", "flip_winding",
+         "trace", "trace_targets", "draw_first", "draw_last", "direct_display", "direct_fbo0", "auto_prefer_msaa", "trilinear", "shader_fp16",
+         "lod_bias", "msaa_override", "glow_mode", "easu_branch", "auto_msaa_samples", "target_budget_mb"};
+@@ -6870,6 +6929,7 @@ void GlRenderer::begin_display_list() {
+             if (sh != 0u || su != 0u || gs != 0u) {
+                 std::cout << "[gl] geometry: submits=" << sub << " gpu_skin=" << gs
+                           << " static_vbo hits=" << sh << " uploads=" << su << " evict=" << se
++                          << " deferred=" << (ts.static_vbo_deferred + fs.static_vbo_deferred) << " (static_upload_budget=" << impl.settings.static_upload_budget << ")"
+                           << " resident=" << (impl.static_vbo_bytes_ >> 10u) << " KiB/"
+                           << impl.settings.static_vbo_budget_mb << " MB" << std::endl;
+             }
+@@ -7042,7 +7102,7 @@ bool GlRenderer::warm_up_step(std::uint64_t quiet_us) {
+         }
+     }
+     if (!impl.sharpen_warm_done && impl.settings.use_port_options) {
+-        const bool wanted = port::sharpen_strength() != 0u;
++        const bool wanted = port::sharpen_strength() != 0u || port::deband_strength() != 0u;
+         if (!wanted) {
+             impl.sharpen_warm_done = true;
+         } else if (cached_only &&
+@@ -7067,6 +7127,32 @@ bool GlRenderer::warm_up_step(std::uint64_t quiet_us) {
+             return false;
+         }
+     }
++    if (!impl.overlay_warm_done) {
++        if (impl.canvas.ready()) {
++            impl.overlay_warm_done = true;
++        } else if (cached_only &&
++                   !Impl::program_cached_on_disk(glsl::ui_vertex_source(), glsl::ui_fragment_source())) {
++            impl.overlay_warm_done = true;
++            std::cerr << "[gl] warm-up: skipping uncached overlay program (cached-only)\n";
++        } else if (impl.frames == 0u || quiet_us >= 20000u) {
++            impl.overlay_warm_done = true;
++            const auto start = portablekit::fast_clock::now();
++            const std::uint32_t compiled_before = impl.compiled_on_device;
++            std::string error;
++            const bool ok = impl.canvas.create(error);
++            if (ok) {
++                ++impl.aux_programs;
++                impl.variant_names.push_back("overlay:ui");
++            }
++            if (impl.settings.warm_check && impl.compiled_on_device != compiled_before)
++                std::cerr << "[gl] warm-up check: the overlay program was NOT in the shader cache and was compiled on the device\n";
++            std::cerr << "[gl] warm-up: the overlay program " << (ok ? "is ready" : ("FAILED (" + error + ")")) << ", "
++                      << std::chrono::duration_cast<std::chrono::milliseconds>(portablekit::fast_clock::now() - start).count() << " ms\n";
++            return true;
++        } else {
++            return false;
++        }
++    }
+     if (impl.warm_done) return false;
+     if (!impl.warm_started) {
+         impl.warm_started = true;
+@@ -7081,7 +7167,10 @@ bool GlRenderer::warm_up_step(std::uint64_t quiet_us) {
+             ++impl.warm_next;
+             continue;
+         }
+-        if (cached_only &&
++        const bool skip_inactive_pl = impl.settings.use_port_options &&
++                                      (flags & glsl::kPixelLight) != 0u &&
++                                      !port::pixel_lighting();
++        if ((cached_only || skip_inactive_pl) &&
+             !Impl::program_cached_on_disk(glsl::vertex_source(flags, impl.settings.shader_fp16),
+                                           glsl::fragment_source(flags, impl.settings.shader_fp16))) {
+             ++impl.warm_skipped_uncached;
+diff --git a/host/gpu/gl/gl_renderer.hpp b/host/gpu/gl/gl_renderer.hpp
+index ffd6c53..c768399 100644
+--- a/host/gpu/gl/gl_renderer.hpp
++++ b/host/gpu/gl/gl_renderer.hpp
+@@ -204,6 +204,13 @@ struct GlSettings {
+     bool static_vbo{false};
+     std::uint32_t static_vbo_budget_mb{16u};
+ #endif
++    // Maximum static-VBO uploads (a mesh's first draw after entering view or eviction) the GL thread performs per presented
++    // frame. Draws over the cap render directly from vertices on this frame and upload on a later frame, smoothing scene-change
++    // upload bursts. 0 (default) = no cap.
++    std::uint32_t static_upload_budget{0u};
++    // Maximum replacement textures (gfx.hd_textures) freed per present by the stale-release pass, smoothing eviction hitches
++    // across multiple presents. 0 (default) = free all stale textures at once.
++    std::uint32_t hd_release_batch{0u};
+     // Of ui_upscale: the most time (microseconds) the passes of one frame may take once the first has run; a texture
+     // over it is drawn as the original and done at a later frame. 0 = no limit.
+     std::uint32_t ui_upscale_budget_us{1500};
+@@ -382,6 +389,7 @@ struct GlStats {
+     std::uint64_t static_vbo_hits{};
+     std::uint64_t static_vbo_uploads{};
+     std::uint64_t static_vbo_evictions{};
++    std::uint64_t static_vbo_deferred{};   // uploads held back by static_upload_budget (drawn from vertices instead)
+     std::uint64_t gpu_skin_draws{};
+     // Why a draw could not join the batch in flight: the state group that differed first
+     // (a draw can differ in several; it is counted once, under the first of these in order).
+diff --git a/host/gpu/gl/gl_shaders.cpp b/host/gpu/gl/gl_shaders.cpp
+index f686e27..b92b2a8 100644
+--- a/host/gpu/gl/gl_shaders.cpp
++++ b/host/gpu/gl/gl_shaders.cpp
+@@ -662,13 +662,13 @@ const char *const kLightTermPixel = R"GLSL(
+         }
+         HFLOAT n_dot_l = dot(normal, to_light);
+         HFLOAT diffuse = max(n_dot_l, HFLOAT(0.0));
+-        if (kind > HFLOAT(1.5)) diffuse = pow(diffuse, power);
++        if (kind > HFLOAT(1.5)) diffuse = pow(diffuse, max(power, HFLOAT(1e-4)));
+         sum += (u_light_ambient[@I@].rgb * ambient_material.rgb +
+                 u_light_diffuse[@I@].rgb * diffuse_material * diffuse) * scale;
+         if (kind > HFLOAT(0.5) && kind < HFLOAT(1.5) && n_dot_l >= HFLOAT(0.0)) {
+             HVEC3 half_vector = normalize(to_light + HVEC3(0.0, 0.0, 1.0));
+             specular += u_light_specular[@I@].rgb * specular_material *
+-                        pow(max(dot(normal, half_vector), HFLOAT(0.0)), power) * scale;
++                        pow(max(dot(normal, half_vector), HFLOAT(0.0)), max(power, HFLOAT(1e-4))) * scale;
+         }
+     }
+ )GLSL";
+@@ -692,7 +692,7 @@ const char *const kLightTermSpecularPixel = R"GLSL(
+         if (kind > HFLOAT(0.5) && kind < HFLOAT(1.5) && n_dot_l >= HFLOAT(0.0)) {
+             HVEC3 half_vector = normalize(to_light + HVEC3(0.0, 0.0, 1.0));
+             specular += u_light_specular[@I@].rgb * specular_material *
+-                        pow(max(dot(normal, half_vector), HFLOAT(0.0)), power) * scale;
++                        pow(max(dot(normal, half_vector), HFLOAT(0.0)), max(power, HFLOAT(1e-4))) * scale;
+         }
+ )GLSL";
+ 
+@@ -700,7 +700,7 @@ const char *const kLightTermSpecularDirPixel = R"GLSL(
+         if (kind > HFLOAT(0.5) && kind < HFLOAT(1.5) && n_dot_l >= HFLOAT(0.0)) {
+             HVEC3 half_vector = normalize(to_light + HVEC3(0.0, 0.0, 1.0));
+             specular += u_light_specular[@I@].rgb * specular_material *
+-                        pow(max(dot(normal, half_vector), HFLOAT(0.0)), power);
++                        pow(max(dot(normal, half_vector), HFLOAT(0.0)), max(power, HFLOAT(1e-4)));
+         }
+ )GLSL";
+ 
+@@ -976,7 +976,7 @@ void main() {
+     HVEC4 pixel_color;
+     HVEC3 pixel_specular = HVEC3(0.0, 0.0, 0.0);
+     HFLOAT pixel_length = dot(v_normal, v_normal);
+-    HVEC3 pixel_normal = pixel_length > HFLOAT(0.0) ? v_normal * inversesqrt(pixel_length) : HVEC3(0.0, 0.0, 1.0);
++    HVEC3 pixel_normal = pixel_length > HFLOAT(1e-4) ? v_normal * inversesqrt(pixel_length) : HVEC3(0.0, 0.0, 1.0);
+     light_eval(
+ #ifdef LIGHT_PIXEL_WORLD
+         v_world,
+@@ -1322,7 +1322,7 @@ std::string specialized_light_term_pixel(int light, std::uint32_t code) {
+         if (type == 2u) term += kLightTermSpotPixel;
+     }
+     term += "        HFLOAT n_dot_l = dot(normal, to_light);\n        HFLOAT diffuse = max(n_dot_l, HFLOAT(0.0));\n";
+-    if (!plain_diffuse) term += "        if (kind > HFLOAT(1.5)) diffuse = pow(diffuse, power);\n";
++    if (!plain_diffuse) term += "        if (kind > HFLOAT(1.5)) diffuse = pow(diffuse, max(power, HFLOAT(1e-4)));\n";
+     if (type == 0u) {
+         term += "        sum += u_light_ambient[@I@].rgb * ambient_material.rgb +\n"
+                 "               u_light_diffuse[@I@].rgb * diffuse_material * diffuse;\n";
+diff --git a/host/gpu/hd_live_cache.cpp b/host/gpu/hd_live_cache.cpp
+index 07fdd30..9620a5d 100644
+--- a/host/gpu/hd_live_cache.cpp
++++ b/host/gpu/hd_live_cache.cpp
+@@ -267,6 +267,7 @@ bool HdLiveCache::write_index() {
+     }
+     std::filesystem::path temp = index_path_;
+     temp += ".tmp";
++    if (writer_ != nullptr && std::fflush(writer_) != 0) return false;
+     std::FILE *f = open_file(temp, "wb");
+     if (f == nullptr) return false;
+     const bool ok = std::fwrite(out.data(), 1, out.size(), f) == out.size() && std::fflush(f) == 0;
+@@ -406,10 +407,11 @@ bool HdLiveCache::append(const HdRecord &record, const std::uint8_t *blob, std::
+     if (writer_ == nullptr) return false;
+     HdRecord stored = record;
+     stored.size = static_cast<std::uint32_t>(size);
+-    std::array<std::uint8_t, kRecordHeaderBytes> header{};
+-    make_record_header(stored, blob_hash(blob, size), header.data());
+-    if (std::fseek(writer_, static_cast<long>(start), SEEK_SET) != 0 || std::fwrite(header.data(), 1, header.size(), writer_) != header.size() ||
+-        std::fwrite(blob, 1, size, writer_) != size || std::fflush(writer_) != 0) {
++    std::vector<std::uint8_t> packet(kRecordHeaderBytes + size);
++    make_record_header(stored, blob_hash(blob, size), packet.data());
++    std::memcpy(packet.data() + kRecordHeaderBytes, blob, size);
++    if (std::fseek(writer_, static_cast<long>(start), SEEK_SET) != 0 ||
++        std::fwrite(packet.data(), 1, packet.size(), writer_) != packet.size()) {
+         std::fclose(writer_);   // reopened by the next append
+         writer_ = nullptr;
+         return false;
+diff --git a/host/gpu/split_renderer.cpp b/host/gpu/split_renderer.cpp
+index c9363df..bfa3013 100644
+--- a/host/gpu/split_renderer.cpp
++++ b/host/gpu/split_renderer.cpp
+@@ -1333,16 +1333,15 @@ std::uint32_t texture_sample(const DrawCall &call, const GuestMemory &memory) no
+ void SplitRenderer::post_draw() {
+     walkprof::mark(walkprof::Copy);
+     const std::uint64_t sequence = draws_posted_++;
++    DrawSlot &slot = slots_[walker_ring_.of(sequence, static_cast<std::uint32_t>(slots_.size()))];
+     if (prep_state_ && !decode_pipe_active()) {
+         // The slot is final here (merged draws included); the release store of the queue's post hands the block to the GL thread.
+-        DrawSlot &prepared = slots_[sequence % slots_.size()];
+-        inner_->prepare_state(prepared.call, !prepared.prepare_on_gl, PrepClock{presents_posted_, presents_done_.load(std::memory_order_relaxed)});
++        inner_->prepare_state(slot.call, !slot.prepare_on_gl, PrepClock{presents_posted_, presents_done_.load(std::memory_order_relaxed)});
+     }
+     {
+-        DrawSlot &stamped = slots_[sequence % slots_.size()];
+         GeCapture *const gc = GeCapture::instance();
+-        stamped.tex_stamped = gc != nullptr && gc->texcheck() && stamped.call.texture.enabled && stamped.memory != nullptr && !stamped.call.clear_mode;
+-        if (stamped.tex_stamped) stamped.tex_stamp = texture_sample(stamped.call, *stamped.memory);
++        slot.tex_stamped = gc != nullptr && gc->texcheck() && slot.call.texture.enabled && slot.memory != nullptr && !slot.call.clear_mode;
++        if (slot.tex_stamped) slot.tex_stamp = texture_sample(slot.call, *slot.memory);
+     }
+     if (decode_pipe_active()) {
+         decode_queue_.post_fast_deferred_wake(&SplitRenderer::run_decode_thunk, this, sequence);
+@@ -1428,13 +1427,13 @@ void SplitRenderer::run_draw(std::uint64_t sequence) {
+         if (phase::g_ge.prep_conv.load(std::memory_order_relaxed) != before) phase::ge_count(phase::g_ge.prep_gl);
+         slot.prepare_on_gl = false;
+     }
+-    draws_started_.store(static_cast<std::uint32_t>(sequence) + 1u, std::memory_order_seq_cst);
++    draws_started_.store(static_cast<std::uint32_t>(sequence) + 1u, std::memory_order_release);
+     if (slot.tex_stamped) [[unlikely]] {
+         if (texture_sample(slot.call, *slot.memory) != slot.tex_stamp) {
+             if (GeCapture *gc = GeCapture::instance()) gc->note_tex_drift();
+         }
+     }
+-    const psprecomp::MemoryOverlay *const overlay = std::atomic_ref<const psprecomp::MemoryOverlay *>(slot.overlay).load(std::memory_order_seq_cst);
++    const psprecomp::MemoryOverlay *const overlay = std::atomic_ref<const psprecomp::MemoryOverlay *>(slot.overlay).load(std::memory_order_acquire);
+     GlOverlaySlot &mine = g_gl_overlay;
+     if (overlay != nullptr) {
+         if (mine.cell != nullptr) [[likely]] {
+diff --git a/host/hle/hle_io.cpp b/host/hle/hle_io.cpp
+index 710ab50..e82d8ec 100644
+--- a/host/hle/hle_io.cpp
++++ b/host/hle/hle_io.cpp
+@@ -829,6 +829,12 @@ void register_io(HleRegistrar &hle, const std::filesystem::path &disc_image, con
+             config.ahead_blocks = static_cast<unsigned>(std::clamp(number("IO_CACHE_AHEAD", 4), 0l, 32l));
+             config.worker = number("IO_CACHE_WORKER", 1) != 0;
+             config.ahead_blocks_max = static_cast<unsigned>(std::clamp(number("IO_CACHE_AHEAD_MAX", 16), 0l, 64l));
++            const char *trace_env = portablekit::env("IO_CACHE_TRACE");
++            if (trace_env != nullptr && *trace_env != '\0') {
++                if (trace_env[0] != '0' || trace_env[1] != '\0') config.trace_path = trace_env;
++            } else if (!memory_stick.empty()) {
++                config.trace_path = (memory_stick.parent_path() / "iso_trace.pktr").string();
++            }
+             io().disc->enable_cache(config);
+         } else {
+             std::cout << "Disc: read cache off (io_cache=0)\n";
+@@ -841,7 +847,7 @@ void register_io(HleRegistrar &hle, const std::filesystem::path &disc_image, con
+     hle.add("IoFileMgrForUser", "sceIoOpen", [](Runtime &rt, AllegrexContext &ctx) {
+         const std::string path = read_cstring(rt.memory(), arg(ctx, 0), 256u);
+         const std::int64_t fd = open_file(path, arg(ctx, 1));
+-        if (trace_io() || fd < 0)
++        if (trace_io())
+             std::cerr << "[io] open " << path << " flags=" << psprecomp::hex32(arg(ctx, 1)) << " -> "
+                       << psprecomp::hex32(static_cast<std::uint32_t>(fd)) << "\n";
+         kernel().finish(ctx, static_cast<std::uint32_t>(fd));
+diff --git a/host/hle/hle_media.cpp b/host/hle/hle_media.cpp
+index 4ee0453..8fdd250 100644
+--- a/host/hle/hle_media.cpp
++++ b/host/hle/hle_media.cpp
+@@ -499,7 +499,7 @@ static bool xfer_prefetch_copy(std::uint8_t *dst, const std::uint8_t *src, std::
+ gpu::GeCapture &ge_capture();
+ bool ge_capture_on() noexcept;
+ void block_transfer(Runtime &rt, const gpu::BlockTransfer &transfer) {
+-    static const bool fast = [] { const char *v = portablekit::env("WALK_XFER"); return v != nullptr && *v != ' ' && *v != '0'; }();
++    static const bool fast = [] { const char *v = portablekit::env("WALK_XFER"); return v != nullptr && *v != '\0' && *v != '0'; }();
+     const std::uint32_t wp_t0 = ::portablekit::walkprof::wall_us();
+     struct Done { std::uint32_t t0; ~Done() { ::portablekit::walkprof::xfer_done(t0); } } wp_done{wp_t0};
+     bringup::on_transfer(transfer);
+diff --git a/host/hle/hle_mpeg.cpp b/host/hle/hle_mpeg.cpp
+index 00e7409..d9f6bb0 100644
+--- a/host/hle/hle_mpeg.cpp
++++ b/host/hle/hle_mpeg.cpp
+@@ -454,6 +454,7 @@ void register_library(HleRegistrar &hle) {
+             }
+         }
+         module().instances.erase(arg(ctx, 0));
++        module().ycbcr.clear();
+         movie::AvcDecoder::prewarm();   // the next movie of the intro opens its decoder from this one, off the game thread
+         finish_traced(ctx, "sceMpegDelete", 0u, {}, 1u);
+     });
+@@ -831,6 +832,7 @@ void register_decoding(HleRegistrar &hle) {
+         }
+         state->video_unit.reset();
+         state->video.reset();
++        module().ycbcr.clear();
+         finish_traced(ctx, "sceMpegAvcDecodeFlush", 0u, {}, 1u);
+     });
+     // sceMpegAvcCsc(mpeg, ycbcr, range, frameWidth, dest): a picture from
+diff --git a/host/hle/hle_system.cpp b/host/hle/hle_system.cpp
+index 52f8469..9f473f3 100644
+--- a/host/hle/hle_system.cpp
++++ b/host/hle/hle_system.cpp
+@@ -183,12 +183,18 @@ void register_platform(HleRegistrar &hle) {
+         constexpr std::uint32_t kAcPower = 0x00001000u;
+         constexpr std::uint32_t kBatteryExists = 0x00000080u;
+         constexpr std::uint32_t kBatteryPower = 0x00000004u;
++        static_assert((kAcPower | kBatteryExists | kBatteryPower) == Kernel::kPowerCbStatus, "the status bits of a resume are the registration's");
++        // The slot is remembered: when the console comes back from a sleep the callback is told (Kernel::note_host_resumed).
++        (void)kernel().register_power_callback(static_cast<int>(arg(ctx, 0)), static_cast<SceUID>(arg(ctx, 1)));
+         kernel().notify_callback(static_cast<SceUID>(arg(ctx, 1)), kAcPower | kBatteryExists | kBatteryPower);
+         kernel().finish(ctx, 0u);
+     });
+-    // Nothing here ever changes the power state, so there is nothing to stop
+-    // reporting; the slot is simply forgotten.
+-    hle.add("scePower", "scePowerUnregisterCallback", success);
++    // The power state only changes when the host sleeps (a resume is reported to the callbacks that are registered, see above),
++    // so the slot is simply forgotten.
++    hle.add("scePower", "scePowerUnregisterCallback", [](Runtime &, AllegrexContext &ctx) {
++        (void)kernel().unregister_power_callback(static_cast<int>(arg(ctx, 0)));
++        kernel().finish(ctx, 0u);
++    });
+     // The clocks the game asked for, reported back when it asks: a PSP
+     // starts at 222/111 MHz. Setting them changes nothing here.
+     struct Clocks {
+diff --git a/host/kernel/iso_read_cache.cpp b/host/kernel/iso_read_cache.cpp
+index 271d2ce..0edd96a 100644
+--- a/host/kernel/iso_read_cache.cpp
++++ b/host/kernel/iso_read_cache.cpp
+@@ -76,7 +76,6 @@ IsoReadCache::IsoReadCache(std::unique_ptr<BlockSource> source, std::uint64_t si
+ }
+ 
+ IsoReadCache::~IsoReadCache() {
+-    trace_save();
+     {
+         std::lock_guard<std::mutex> lock(mutex_);
+         stop_ = true;
+@@ -84,6 +83,7 @@ IsoReadCache::~IsoReadCache() {
+     signal_work();
+     signal_changed();
+     if (thread_ != nullptr) platform_.thread_join(thread_);
++    trace_save(true);
+     if (work_event_ != nullptr) platform_.event_destroy(work_event_);
+     if (changed_event_ != nullptr) platform_.event_destroy(changed_event_);
+ }
+@@ -176,7 +176,7 @@ void IsoReadCache::set_trace_path(const std::string &path) {
+         std::lock_guard<std::mutex> lock(trace_mutex_);
+         if (path == trace_path_) return;
+     }
+-    trace_save();
++    trace_save(true);
+     std::lock_guard<std::mutex> lock(trace_mutex_);
+     trace_path_ = path;
+     trace_.clear();
+@@ -186,24 +186,51 @@ void IsoReadCache::set_trace_path(const std::string &path) {
+     trace_rec_.clear();
+     trace_recording_ = false;
+     trace_saved_ = false;
++    trace_early_saved_ = false;
++    trace_checkpoint_pending_ = false;
++    trace_final_pending_ = false;
++    trace_save_requested_.store(false, std::memory_order_release);
+     trace_enabled_.store(false, std::memory_order_release);
+     if (!trace_path_.empty()) {
+         trace_init_locked();
+     }
+ }
+ 
+-void IsoReadCache::trace_save() {
++void IsoReadCache::trace_save(bool force_final) {
++    std::lock_guard<std::mutex> io_lock(trace_write_mutex_);
+     std::vector<TraceEntry> rec;
+     std::string path;
+     {
+         std::lock_guard<std::mutex> lock(trace_mutex_);
+-        if (!trace_recording_ || trace_saved_ || trace_rec_.empty() || trace_path_.empty()) return;
+-        trace_saved_ = true;
+-        trace_enabled_.store(false, std::memory_order_release);
+-        rec = std::move(trace_rec_);
+-        trace_rec_.clear();
+-        path = trace_path_;
++        if (!trace_recording_ || trace_path_.empty()) return;
++        if (force_final) {
++            if (trace_saved_ && !trace_final_pending_) return;
++            trace_saved_ = true;
++            trace_enabled_.store(false, std::memory_order_release);
++            if (!trace_rec_.empty()) {
++                rec = std::move(trace_rec_);
++                trace_rec_.clear();
++            }
++            trace_final_pending_ = false;
++            trace_checkpoint_pending_ = false;
++            path = trace_path_;
++        } else if (trace_final_pending_) {
++            if (!trace_rec_.empty()) {
++                rec = std::move(trace_rec_);
++                trace_rec_.clear();
++            }
++            trace_final_pending_ = false;
++            trace_checkpoint_pending_ = false;
++            path = trace_path_;
++        } else if (trace_checkpoint_pending_) {
++            trace_checkpoint_pending_ = false;
++            if (!trace_saved_ && !trace_rec_.empty()) {
++                rec = trace_rec_;
++                path = trace_path_;
++            }
++        }
+     }
++    if (rec.empty() || path.empty()) return;
+     std::vector<std::uint8_t> raw(8u + rec.size() * 12u);
+     std::memcpy(raw.data(), "PKTR", 4);
+     const std::uint32_t count = static_cast<std::uint32_t>(rec.size());
+@@ -229,14 +256,25 @@ void IsoReadCache::trace_save() {
+ void IsoReadCache::trace_note(std::uint64_t offset, std::uint64_t length) {
+     if (length == 0u || length > 0xFFFFFFFFu) return;
+     std::vector<TraceEntry> to_hint;
+-    bool full = false;
++    bool request_save = false;
+     bool synced = false;
+     {
+         std::lock_guard<std::mutex> lock(trace_mutex_);
+         if (trace_recording_) {
+             if (trace_saved_) return;
+             trace_rec_.push_back({offset, static_cast<std::uint32_t>(length)});
+-            full = trace_rec_.size() >= config_.trace_max_entries;
++            const std::size_t n = trace_rec_.size();
++            if (n >= config_.trace_max_entries) {
++                trace_saved_ = true;
++                trace_enabled_.store(false, std::memory_order_release);
++                trace_final_pending_ = true;
++                trace_checkpoint_pending_ = false;
++                request_save = true;
++            } else if (!trace_early_saved_ && n >= 2048u) {
++                trace_early_saved_ = true;
++                trace_checkpoint_pending_ = true;
++                request_save = true;
++            }
+         } else if (!trace_.empty()) {
+             const auto same = [&](std::size_t i) {
+                 return trace_[i].offset == offset && trace_[i].length == length;
+@@ -280,8 +318,14 @@ void IsoReadCache::trace_note(std::uint64_t offset, std::uint64_t length) {
+             }
+         }
+     }
+-    if (full) {
+-        trace_save();
++    if (request_save) {
++        if (thread_ != nullptr) {
++            std::lock_guard<std::mutex> lock(mutex_);
++            trace_save_requested_.store(true, std::memory_order_release);
++            signal_work();
++        } else {
++            trace_save(false);
++        }
+         return;
+     }
+     if (synced) {
+@@ -493,11 +537,18 @@ void IsoReadCache::queue_range_locked(std::uint64_t first, std::uint64_t last) {
+     if (added) signal_work();
+ }
+ 
+-void IsoReadCache::note_stream(std::uint64_t offset, std::uint64_t length) {
+-    if (thread_ == nullptr || length == 0u) return;
++void IsoReadCache::note_stream(std::uint64_t offset, std::uint64_t length, std::size_t bytes_written) {
++    if (thread_ == nullptr || length == 0u) {
++        if (bytes_written != 0u) {
++            std::lock_guard<std::mutex> lock(mutex_);
++            stats_.bytes += bytes_written;
++        }
++        return;
++    }
+     const std::uint64_t block = config_.block_bytes;
+     const std::uint64_t end = offset + length;
+     std::lock_guard<std::mutex> lock(mutex_);
++    stats_.bytes += bytes_written;
+     Stream *match = nullptr;
+     Stream *oldest = &streams_[0];
+     for (Stream &s : streams_) {
+@@ -575,11 +626,7 @@ std::size_t IsoReadCache::read(std::uint64_t offset, std::span<std::uint8_t> out
+         position += have;
+         if (have < want) break;  // the source holds less than the image said: a short read, as the file would give
+     }
+-    {
+-        std::lock_guard<std::mutex> lock(mutex_);
+-        stats_.bytes += written;
+-    }
+-    note_stream(offset, count);
++    note_stream(offset, count, written);
+     return written;
+ }
+ 
+@@ -627,7 +674,7 @@ void IsoReadCache::drain() {
+ void IsoReadCache::worker_loop() {
+     std::unique_lock<std::mutex> lock(mutex_);
+     for (;;) {
+-        while (!stop_ && queue_.empty()) {
++        while (!stop_ && queue_.empty() && !trace_save_requested_.load(std::memory_order_acquire)) {
+             if (work_event_ != nullptr) {
+                 lock.unlock();
+                 platform_.event_wait(work_event_, 100000u);
+@@ -637,6 +684,12 @@ void IsoReadCache::worker_loop() {
+             }
+         }
+         if (stop_) return;
++        if (trace_save_requested_.exchange(false, std::memory_order_acq_rel)) {
++            lock.unlock();
++            trace_save(false);
++            lock.lock();
++            continue;
++        }
+         const std::uint64_t index = queue_.front();
+         queue_.pop_front();
+         auto it = table_.find(index);
+diff --git a/host/kernel/iso_read_cache.hpp b/host/kernel/iso_read_cache.hpp
+index cc60c0e..7e4f363 100644
+--- a/host/kernel/iso_read_cache.hpp
++++ b/host/kernel/iso_read_cache.hpp
+@@ -134,10 +134,10 @@ private:
+     void preload_run(std::uint64_t first_block, std::uint64_t last_block);
+     void trace_init_locked();
+     void trace_note(std::uint64_t offset, std::uint64_t length);
+-    void trace_save();
++    void trace_save(bool force_final = true);
+     std::shared_ptr<const Block> acquire(std::uint64_t block_index);
+     std::size_t read_direct(std::uint64_t offset, std::span<std::uint8_t> output);
+-    void note_stream(std::uint64_t offset, std::uint64_t length);
++    void note_stream(std::uint64_t offset, std::uint64_t length, std::size_t bytes_written = 0u);
+     void queue_range_locked(std::uint64_t first_block, std::uint64_t last_block);
+     void evict_locked();
+     void publish_locked(std::uint64_t block_index, Entry &entry, std::shared_ptr<const Block> block);
+@@ -160,8 +160,10 @@ private:
+     std::condition_variable work_;            // the worker has something to do
+ 
+     std::mutex trace_mutex_;
++    std::mutex trace_write_mutex_;
+     std::string trace_path_;
+     std::atomic<bool> trace_enabled_{false};
++    std::atomic<bool> trace_save_requested_{false};
+     std::vector<TraceEntry> trace_;           // loaded from trace_path_: what the earlier run read
+     std::map<std::pair<std::uint64_t, std::uint32_t>, std::size_t> trace_index_;
+     std::size_t trace_cursor_{0};
+@@ -169,6 +171,9 @@ private:
+     std::vector<TraceEntry> trace_rec_;       // this run's reads, when recording
+     bool trace_recording_{false};
+     bool trace_saved_{false};
++    bool trace_early_saved_{false};
++    bool trace_checkpoint_pending_{false};
++    bool trace_final_pending_{false};
+ 
+     std::map<std::uint64_t, Entry> table_;
+     std::list<std::uint64_t> lru_;            // Ready blocks, most recently used first
+diff --git a/host/kernel/kernel.cpp b/host/kernel/kernel.cpp
+index 7089ad7..37b796f 100644
+--- a/host/kernel/kernel.cpp
++++ b/host/kernel/kernel.cpp
+@@ -667,7 +667,7 @@ void Kernel::finish(AllegrexContext &ctx, std::uint32_t result) {
+ void Kernel::finish_light(AllegrexContext &ctx, std::uint32_t result, bool clock_fresh) {
+     Thread *const thread = current_thread_;
+     if (!light_finish_ || clock_mode_ != ClockMode::Realtime || interrupt_active_ || thread == nullptr || ready_dirty_ || wait_dirty_ ||
+-        !pending_interrupts_.empty() || !vtimers.empty() || pause_requested_.load(std::memory_order_relaxed) ||
++        !pending_interrupts_.empty() || !vtimers.empty() || pause_requested_.load(std::memory_order_relaxed) || host_power_pending() || host_resumes_unannounced_ != 0u ||
+         host_interrupt_head_.load(std::memory_order_relaxed) != host_interrupt_tail_.load(std::memory_order_acquire) || in_timers_) {
+         ++finish_stats_.full;
+         finish(ctx, result);
+@@ -750,8 +750,62 @@ void Kernel::wait_host(AllegrexContext &ctx, std::optional<std::uint64_t> timeou
+     block(ctx, wait, 0u);
+ }
+ 
++// A resume was noted by the platform: the realtime clock carries on from where the guest last saw it (see note_host_resumed).
++void Kernel::service_host_clock() const noexcept {
++    seen_host_suspends_ = host_suspends().load(std::memory_order_acquire);
++    const std::uint32_t resumes = host_resumes().load(std::memory_order_acquire);
++    if (resumes == seen_host_resumes_) return;
++    host_resumes_unannounced_ += resumes - seen_host_resumes_;
++    seen_host_resumes_ = resumes;
++    if (clock_mode_ == ClockMode::Realtime && kernel_platform().monotonic_us != nullptr) {
++        const std::uint64_t mono = kernel_platform().monotonic_us();
++        if (mono >= now_us_) {
++            realtime_base_us_ = mono - now_us_;
++            fast_load_offset_us_ = 0u;
++        } else {
++            realtime_base_us_ = 0u;
++            fast_load_offset_us_ = now_us_ - mono;
++        }
++        pacing_started_ = false;
++        busy_thread_ = 0;
++        busy_since_ = portablekit::fast_clock::now();
++    }
++}
++
++void Kernel::service_host_power() {
++    service_host_clock();
++    if (host_resumes_unannounced_ == 0u) return;
++    host_resumes_unannounced_ = 0u;
++    for (const auto &entry : power_callbacks_) {
++        const auto found = callbacks.find(entry.second);
++        if (found == callbacks.end()) continue;
++        if (found->second.pending) {
++            found->second.notify_argument |= kPowerCbResumeEvent;
++            ++found->second.notify_count;
++        } else {
++            notify_callback(entry.second, kPowerCbResumeEvent);
++        }
++    }
++    if (trace_enabled()) std::cerr << "[kernel] host resume: " << power_callbacks_.size() << " power callback(s) notified\n";
++}
++
++int Kernel::register_power_callback(int slot, SceUID callback) {
++    constexpr int kSlots = 16;
++    if (slot < -1 || slot >= kSlots) return -1;
++    if (slot == -1) {
++        for (int i = 0; i < kSlots && slot == -1; ++i)
++            if (power_callbacks_.find(i) == power_callbacks_.end()) slot = i;
++        if (slot == -1) return -1;
++    }
++    power_callbacks_[slot] = callback;
++    return slot;
++}
++
++bool Kernel::unregister_power_callback(int slot) { return power_callbacks_.erase(slot) != 0u; }
++
+ void Kernel::refresh_realtime() const noexcept {
+     if (pause_depth_ != 0) return;  // emulated time stands still while the guest is paused
++    if (host_power_pending()) service_host_clock();
+     const std::uint64_t reading = (kernel_platform().monotonic_us() - realtime_base_us_) + fast_load_offset_us_;
+     if (reading > now_us_) now_us_ = reading;
+ }
+@@ -1023,6 +1077,7 @@ std::optional<std::uint64_t> Kernel::next_event_us() const {
+ void Kernel::process_timers() {
+     if (in_timers_) return;
+     in_timers_ = true;
++    if (host_power_pending() || host_resumes_unannounced_ != 0u) service_host_power();
+     if (clock_mode_ == ClockMode::Realtime) {
+         refresh_realtime();
+         // A host that was away (a pause, a slow frame) does not get the vblanks it missed
+diff --git a/host/kernel/kernel.hpp b/host/kernel/kernel.hpp
+index ac90053..37e8f10 100644
+--- a/host/kernel/kernel.hpp
++++ b/host/kernel/kernel.hpp
+@@ -354,6 +354,7 @@ struct InterruptCall {
+ class Kernel {
+ public:
+     void install(Runtime &runtime, std::uint32_t gp, std::uint32_t image_end);
++    [[nodiscard]] bool has_runtime() const noexcept { return runtime_ != nullptr; }
+     [[nodiscard]] Runtime &runtime() noexcept { return *runtime_; }
+     // Runs the guest: the scheduler, on the calling stack, until the runtime stops
+     // or no thread is left. The loader thread (start_loader_thread) runs first.
+@@ -430,6 +431,38 @@ public:
+             }
+         }
+     }
++    // Host suspend / resume (the Vita's sleep and the PS button) -----------
++    // The platform layer calls these from any thread, the power-callback thread on the Vita. The scheduler's thread picks them up.
++    //  * A resume re-bases the realtime clock on the host clock, as the end of a pause does: the guest's own clock (the system time, the
++    //    timers, the vblank grid) carries on from where it stopped, whether the host clock ran during the sleep or not, and the hold to
++    //    real time starts over. The guest therefore sees neither a jump of the length of the sleep nor a stall. A game's wall clock
++    //    (sceRtcGetCurrentTick, time()) is the host's date and does move on: that is what a real PSP shows after a sleep as well.
++    //  * It then tells every power callback the game registered (scePowerRegisterCallback) that the console came back: RESUMING plus
++    //    RESUME_COMPLETE plus the AC / battery bits, as one notification (a callback that is already pending gets the bits added to
++    //    its argument). A game gets it the way it gets any callback, in its next callback-aware wait.
++    //  * A suspend only counts: the Vita may stop the process before any guest thread could act on a notification, and a made-up
++    //    SUSPENDING that arrives together with the resume would send games with an if / else chain down the wrong branch.
++    // One note per real sleep (the platform merges the several resume notifications the system sends).
++    static void note_host_suspended() noexcept {
++        host_suspends().fetch_add(1u, std::memory_order_release);
++    }
++    static void note_host_resumed() noexcept {
++        host_resumes().fetch_add(1u, std::memory_order_release);
++        kernel_signal_event();
++    }
++    // Counters, for the log and the tests.
++    [[nodiscard]] std::uint32_t host_suspends_seen() const noexcept { return seen_host_suspends_; }
++    [[nodiscard]] std::uint32_t host_resumes_seen() const noexcept { return seen_host_resumes_; }
++    // scePowerRegisterCallback(slot, cbid) / scePowerUnregisterCallback(slot). slot -1 takes the first free one (0..15).
++    // Returns the slot used, or -1 when the slot is out of range or all are taken (the HLE keeps its old answer then).
++    int register_power_callback(int slot, SceUID callback);
++    bool unregister_power_callback(int slot);
++    [[nodiscard]] std::size_t power_callback_count() const noexcept { return power_callbacks_.size(); }
++    // The bits the PSP's power callbacks carry (pspsdk psppower.h) and what a resume sends.
++    static constexpr std::uint32_t kPowerCbResuming = 0x00020000u;
++    static constexpr std::uint32_t kPowerCbResumeComplete = 0x00040000u;
++    static constexpr std::uint32_t kPowerCbStatus = 0x00001000u | 0x00000080u | 0x00000004u;   // AC power, battery exists, battery power
++    static constexpr std::uint32_t kPowerCbResumeEvent = kPowerCbResuming | kPowerCbResumeComplete | kPowerCbStatus;
+     // Pause ---------------------------------------------------------------
+     // Suspends the guest for a host-side modal state, such as the port's settings overlay. While it
+     // lasts no guest thread, interrupt, timer or vblank runs and emulated time stands still, in both
+@@ -720,6 +753,24 @@ private:
+     void run_interrupt(InterruptCall call);
+     void advance_clock(std::uint64_t target_us);
+     void refresh_realtime() const noexcept;
++    // Host suspend / resume: the counters the platform bumps, and what this kernel has seen of them.
++    static std::atomic<std::uint32_t> &host_suspends() noexcept {
++        static std::atomic<std::uint32_t> value{0u};
++        return value;
++    }
++    static std::atomic<std::uint32_t> &host_resumes() noexcept {
++        static std::atomic<std::uint32_t> value{0u};
++        return value;
++    }
++    [[nodiscard]] bool host_power_pending() const noexcept {
++        return host_resumes().load(std::memory_order_relaxed) != seen_host_resumes_;
++    }
++    void service_host_clock() const noexcept;   // scheduler thread: re-bases the clock after a resume (const: called from refresh_realtime)
++    void service_host_power();                  // scheduler thread: the callbacks of a resume
++    mutable std::uint32_t seen_host_suspends_{host_suspends().load(std::memory_order_relaxed)};
++    mutable std::uint32_t seen_host_resumes_{host_resumes().load(std::memory_order_relaxed)};
++    mutable std::uint32_t host_resumes_unannounced_{0u};   // re-based by the clock, callbacks not yet told
++    std::map<int, SceUID> power_callbacks_;
+     void enter_pause() noexcept;
+     void leave_pause() noexcept;
+     // A safe point: parks here while a pause is requested (scheduler thread only).
+@@ -763,20 +814,20 @@ private:
+     std::uint64_t earliest_deadline_us_{UINT64_MAX};
+     mutable std::uint64_t now_us_{};
+     ClockMode clock_mode_{ClockMode::Virtual};
+-    std::uint64_t realtime_base_us_{};   // the platform clock's reading at time zero
+-    std::uint64_t fast_load_offset_us_{0u}; // monotonic fast-loading time advance in ClockMode::Realtime
++    mutable std::uint64_t realtime_base_us_{};   // the platform clock's reading at time zero
++    mutable std::uint64_t fast_load_offset_us_{0u}; // monotonic fast-loading time advance in ClockMode::Realtime
+     std::uint64_t last_present_real_us_{};
+     std::uint64_t waits_begun_{};  // waits begun, so a busy thread can tell it has not waited
+     std::uint64_t charged_instructions_{};
+     std::uint64_t charged_remainder_ns_{};
+-    SceUID busy_thread_{};
++    mutable SceUID busy_thread_{};
+     std::uint64_t busy_waits_{};
+-    std::chrono::steady_clock::time_point busy_since_{};
++    mutable std::chrono::steady_clock::time_point busy_since_{};
+     std::atomic<bool> pause_requested_{false};
+     std::atomic<bool> paused_{false};
+     int pause_depth_{0};  // scheduler thread only
+     std::vector<PauseListener> pause_listeners_;
+-    bool pacing_started_{};
++    mutable bool pacing_started_{};
+     bool pacing_fast_{};  // the hold lets emulated time run ahead: a load runs fast
+     std::chrono::steady_clock::time_point pacing_real_base_{};
+     std::uint64_t pacing_virtual_base_{};
+diff --git a/host/overlay/overlay_host.cpp b/host/overlay/overlay_host.cpp
+index 109a4cc..20a33a0 100644
+--- a/host/overlay/overlay_host.cpp
++++ b/host/overlay/overlay_host.cpp
+@@ -1,5 +1,6 @@
+ #include "overlay/overlay_host.hpp"
+ 
++#include "kernel/kernel.hpp"
+ #include "kernel/kernel_platform.hpp"
+ #include "profile.hpp"
+ 
+@@ -74,6 +75,7 @@ void attach(gpu::Renderer &renderer) {
+ std::uint32_t pad_for_game(std::uint32_t buttons, std::uint64_t now_us) {
+     // <prefix>_TRACE_MENU: what the chord watcher sees, for a run whose menu does not open when it should.
+     static const bool trace = portablekit::env("TRACE_MENU") != nullptr;
++    if (kernel().has_runtime() && kernel().runtime().stopped()) return buttons;
+     if (!g_attached) {
+         if (trace) {
+             static bool said = false;
+@@ -139,6 +141,11 @@ bool run_modal(gpu::Renderer &renderer, const ModalHost &host) {
+     std::uint64_t frame = 0;
+     auto next = portablekit::fast_clock::now();
+     while (m.is_open()) {
++        if (kernel().has_runtime() && kernel().runtime().stopped()) {
++            window_open = false;
++            m.close(0u);
++            break;
++        }
+         const std::uint32_t buttons = scripted ? script.buttons_at(frame) : device();
+         m.update(buttons);
+         // The menu is painted by the renderer's thread while this one waits: the state it reads does not change meanwhile.
+@@ -156,7 +163,7 @@ bool run_modal(gpu::Renderer &renderer, const ModalHost &host) {
+             }
+             alive = renderer.pump_events();
+         });
+-        if (!alive) {
++        if (!alive || (kernel().has_runtime() && kernel().runtime().stopped())) {
+             window_open = false;
+             m.close(0u);
+             break;
+diff --git a/host/overlay/overlay_menu.cpp b/host/overlay/overlay_menu.cpp
+index 0603baf..de38f81 100644
+--- a/host/overlay/overlay_menu.cpp
++++ b/host/overlay/overlay_menu.cpp
+@@ -31,9 +31,11 @@ std::uint32_t by_name(std::string_view name) noexcept {
+ 
+ bool Menu::poll_chord(std::uint32_t held, std::uint64_t now_us) {
+     const std::uint32_t kChord = chord_setting().buttons;
+-    // The chord with anything else of SELECT, START, L and R held is not the chord: START+SELECT+L+R is the Vita application's
+-    // way out of the game, and a menu must not open in front of it.
+-    constexpr std::uint32_t kGuard = button::kSelect | button::kStart | button::kL | button::kR;
++    // The chord with anything else of SELECT, START, L, R, L2 and R2 held is not the chord: START+SELECT+L+R (or L2+R2)
++    // is the Vita application's way out of the game, and a menu must not open in front of it.
++    constexpr std::uint32_t kL2 = 0x00020000u;
++    constexpr std::uint32_t kR2 = 0x00040000u;
++    constexpr std::uint32_t kGuard = button::kSelect | button::kStart | button::kL | button::kR | kL2 | kR2;
+     if ((held & (kChord | kGuard)) != kChord) {
+         chord_down_ = false;
+         chord_fired_ = false;
+diff --git a/host/settings/port_settings.cpp b/host/settings/port_settings.cpp
+index bbef0ac..f058bb8 100644
+--- a/host/settings/port_settings.cpp
++++ b/host/settings/port_settings.cpp
+@@ -52,9 +52,9 @@ const KeyInfo kTable[kKeyCount] = {
+      "Crisper 3D picture, 0 off. Costs little GPU.", 11, 0,
+      {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10"}, {"Off", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10"},
+      {N, L, L, L, L, L, L, L, L, L, L}, 0, false},
+-    // Deband: ordered noise of up to one 8-bit step added inside the sharpen pass (4 ALU ops, no extra read or pass). Default off.
++    // Deband: ordered noise of up to one 8-bit step added inside the sharpen/deband pass (4 ALU ops, no extra read or pass). Default off.
+     {Key::GfxDeband, "gfx.deband", Page::Graphics, "Deband",
+-     "Hides sky/fog color bands. Needs Sharpen.", 11, 0,
++     "Hides sky/fog color bands.", 11, 0,
+      {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10"}, {"Off", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10"},
+      {N, L, L, L, L, L, L, L, L, L, L}, 0, false},
+     {Key::GfxPixelLighting, "gfx.pixel_lighting", Page::Graphics, "Pixel lighting",
+@@ -152,7 +152,7 @@ const KeyInfo kTable[kKeyCount] = {
+     // General page: features of the port that apply to every game. Intro movies: Skip ends the movies that play before the game's first
+     // controller input (boot logos, publisher intros, the attract intro) the way a natural end does; story movies are never skipped.
+     {Key::GeneralIntroMovies, "general.intro_movies", Page::General, "Intro movies",
+-     "Skip logos and intro movies at start-up.", 2, 0,
++     "Skip logos and intro movies on next start.", 2, 0,
+      {"play", "skip"}, {"Play", "Skip"}, {N, N}, 0, false},
+ };
+ 
+diff --git a/include/psprecomp/allegrex_context.hpp b/include/psprecomp/allegrex_context.hpp
+index 5307271..acd1f2e 100644
+--- a/include/psprecomp/allegrex_context.hpp
++++ b/include/psprecomp/allegrex_context.hpp
+@@ -75,6 +75,16 @@ struct alignas(16) AllegrexContext {
+     }
+ 
+     [[nodiscard]] std::uint32_t fpu_float_to_word(float value, std::uint32_t mode) const noexcept {
++        const std::uint32_t bits = std::bit_cast<std::uint32_t>(value);
++        const std::uint32_t abs_bits = bits & 0x7FFFFFFFu;
++        if (abs_bits > 0u && abs_bits < 0x00800000u) {
++            // Handle non-zero subnormals via raw bits so FPSCR.FZ=1 cannot flush them before rounding.
++            const std::uint32_t eff_mode = mode <= 3u ? mode : (fcr31 & 3u);
++            const bool neg = (bits >> 31u) != 0u;
++            if (eff_mode == 2u && !neg) return 1u;
++            if (eff_mode == 3u && neg) return 0xFFFFFFFFu;
++            return 0u;
++        }
+         if (!std::isfinite(value)) {
+             const std::int32_t result = std::isinf(value) && std::signbit(value)
+                 ? std::numeric_limits<std::int32_t>::min()
+@@ -84,7 +94,7 @@ struct alignas(16) AllegrexContext {
+ 
+         double converted{};
+         switch (mode) {
+-        case 0u: converted = std::floor(static_cast<double>(value) + 0.5); break; // ROUND.W.S
++        case 0u: converted = round_ties_to_even(static_cast<double>(value)); break; // ROUND.W.S
+         case 1u: converted = std::trunc(static_cast<double>(value)); break;       // TRUNC.W.S
+         case 2u: converted = std::ceil(static_cast<double>(value)); break;        // CEIL.W.S
+         case 3u: converted = std::floor(static_cast<double>(value)); break;       // FLOOR.W.S
+@@ -107,6 +117,18 @@ struct alignas(16) AllegrexContext {
+     template <std::uint32_t Mode>
+     [[nodiscard]] PSPRECOMP_CONTEXT_FORCEINLINE std::uint32_t fpu_float_to_word_ct(float value) const noexcept {
+         static_assert(Mode <= 3u);
++        const std::uint32_t bits = std::bit_cast<std::uint32_t>(value);
++        const std::uint32_t abs_bits = bits & 0x7FFFFFFFu;
++        if (abs_bits > 0u && abs_bits < 0x00800000u) {
++            const bool neg = (bits >> 31u) != 0u;
++            if constexpr (Mode == 2u) {
++                return neg ? 0u : 1u;
++            } else if constexpr (Mode == 3u) {
++                return neg ? 0xFFFFFFFFu : 0u;
++            } else {
++                return 0u;
++            }
++        }
+         if (!std::isfinite(value)) {
+             const std::int32_t result = std::isinf(value) && std::signbit(value)
+                 ? std::numeric_limits<std::int32_t>::min()
+@@ -121,7 +143,7 @@ struct alignas(16) AllegrexContext {
+             if (input >= max_value) return static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max());
+             return static_cast<std::uint32_t>(static_cast<std::int32_t>(input));
+         } else if constexpr (Mode == 0u) {
+-            return static_cast<std::uint32_t>(clamp_fpu_word(std::floor(input + 0.5)));
++            return static_cast<std::uint32_t>(clamp_fpu_word(round_ties_to_even(input)));
+         } else if constexpr (Mode == 2u) {
+             return static_cast<std::uint32_t>(clamp_fpu_word(std::ceil(input)));
+         } else {
+diff --git a/src/arm_aot.cpp b/src/arm_aot.cpp
+index 1da8702..ff9dab9 100644
+--- a/src/arm_aot.cpp
++++ b/src/arm_aot.cpp
+@@ -3861,6 +3861,11 @@ private:
+                 ctx_.e.vcvt_s32_f32(sd, sm, /*round_zero=*/false);
+                 ctx_.e.b(done);
+             } else {
++                ctx_.e.cmp(kRegScratch, 0u);
++                ctx_.e.vmov_s_r(sd, kRegScratch, Cond::EQ);
++                ctx_.e.b(done, Cond::EQ);
++                ctx_.e.cmp(kRegScratch, 0x00800000u); // non-zero subnormal
++                ctx_.e.b(fallback, Cond::CC);
+                 ctx_.e.cmp(kRegScratch, 0x4B000000u); // |x| >= 2^23 or Inf/NaN
+                 ctx_.e.b(fallback, Cond::CS);
+ 
+diff --git a/src/arm_aot_hooks.cpp b/src/arm_aot_hooks.cpp
+index e316a43..79f5bc4 100644
+--- a/src/arm_aot_hooks.cpp
++++ b/src/arm_aot_hooks.cpp
+@@ -1202,6 +1202,24 @@ float aot_vfpu_asin(float x) {
+ 
+ // --- Guest libc / memzero hooks ---
+ 
++#if defined(__vita__)
++} // extern "C"
++extern "C" {
++void __aeabi_memcpy(void *dst, const void *src, std::size_t n);
++void __aeabi_memmove(void *dst, const void *src, std::size_t n);
++void __aeabi_memset(void *dst, std::size_t n, int c);
++}
++extern "C" {
++#if defined(__GNUC__) && !defined(__clang__)
++#define PK_PURE_INT_HOOK __attribute__((optimize("no-tree-vectorize,no-tree-loop-distribute-patterns")))
++#else
++#define PK_PURE_INT_HOOK
++#endif
++#else
++#define PK_PURE_INT_HOOK
++#endif
++
++PK_PURE_INT_HOOK
+ std::uint32_t aot_hook_memcpy(std::uint32_t dst, std::uint32_t src, std::uint32_t n) {
+     if (n == 0u) return dst;
+     if (range_ok(dst, n) && range_ok(src, n)) {
+@@ -1210,9 +1228,17 @@ std::uint32_t aot_hook_memcpy(std::uint32_t dst, std::uint32_t src, std::uint32_
+         if (d > s && static_cast<std::uintptr_t>(d - s) < n) {
+             for (std::uint32_t i = 0u; i < n; ++i) d[i] = s[i];
+         } else if (d + n <= s || s + n <= d) {
++#if defined(__vita__)
++            __aeabi_memcpy(d, s, n);
++#else
+             std::memcpy(d, s, n);
++#endif
+         } else {
++#if defined(__vita__)
++            __aeabi_memmove(d, s, n);
++#else
+             std::memmove(d, s, n);
++#endif
+         }
+         return dst;
+     }
+@@ -1220,10 +1246,15 @@ std::uint32_t aot_hook_memcpy(std::uint32_t dst, std::uint32_t src, std::uint32_
+     return dst;
+ }
+ 
++PK_PURE_INT_HOOK
+ std::uint32_t aot_hook_memset(std::uint32_t dst, std::uint32_t val, std::uint32_t n) {
+     if (n == 0u) return dst;
+     if (range_ok(dst, n)) {
++#if defined(__vita__)
++        __aeabi_memset(host_ptr(dst), n, static_cast<int>(val & 0xFFu));
++#else
+         std::memset(host_ptr(dst), static_cast<int>(val & 0xFFu), n);
++#endif
+         return dst;
+     }
+     for (std::uint32_t i = 0u; i < n; ++i) host_sb(dst + i, static_cast<std::uint8_t>(val));
+@@ -1272,7 +1303,29 @@ std::uint32_t aot_hook_strlen(std::uint32_t s) {
+     return n;
+ }
+ 
++PK_PURE_INT_HOOK
+ std::uint32_t aot_hook_strcpy(std::uint32_t dst, std::uint32_t src) {
++#if defined(__vita__)
++    // Pure-integer byte copy on Vita (zero VFP/NEON instructions so skip_vfp_save is safe).
++    const std::uint32_t safe_s = 0x01000000u - (src & 0x00FFFFFFu);
++    const std::uint32_t safe_d = 0x01000000u - (dst & 0x00FFFFFFu);
++    const std::uint32_t safe = safe_s < safe_d ? safe_s : safe_d;
++    const std::uint8_t *s = host_ptr(src);
++    std::uint8_t *d = host_ptr(dst);
++    std::uint32_t i = 0u;
++    for (; i < safe; ++i) {
++        const std::uint8_t b = s[i];
++        d[i] = b;
++        if (b == 0u) return dst;
++    }
++    for (;;) {
++        const std::uint8_t b = host_lbu(src + i);
++        host_sb(dst + i, b);
++        if (b == 0u) break;
++        ++i;
++    }
++    return dst;
++#else
+     const std::uint32_t safe_s = 0x01000000u - (src & 0x00FFFFFFu);
+     const std::uint8_t *s = host_ptr(src);
+     const void *nul = std::memchr(s, 0, safe_s);
+@@ -1298,8 +1351,11 @@ std::uint32_t aot_hook_strcpy(std::uint32_t dst, std::uint32_t src) {
+         ++i;
+     }
+     return dst;
++#endif
+ }
+ 
++#undef PK_PURE_INT_HOOK
++
+ std::uint32_t aot_hook_memzero_check(std::uint32_t ptr, std::uint32_t n) {
+     if (n == 0u) return 1u;
+     if (n <= 0x01010101u && range_ok(ptr, n)) {
+@@ -1374,7 +1430,14 @@ float aot_hook_logf(float x) { return std::log(x); }
+ float aot_hook_powf(float x, float y) { return std::pow(x, y); }
+ float aot_hook_acosf(float x) { return std::acos(x); }
+ float aot_hook_asinf(float x) { return std::asin(x); }
+-float aot_hook_floorf(float x) { return std::floor(x); }
++float aot_hook_floorf(float x) {
++    const std::uint32_t bits = std::bit_cast<std::uint32_t>(x);
++    const std::uint32_t abs_bits = bits & 0x7FFFFFFFu;
++    if (abs_bits > 0u && abs_bits < 0x00800000u) {
++        return (bits & 0x80000000u) != 0u ? -1.0f : 0.0f;
++    }
++    return std::floor(x);
++}
+ 
+ // --- Soft-double math & comparison hooks (MIPS O32 GPR r0..r3 -> r0:r1 or r0) ---
+ 
+@@ -1490,7 +1553,7 @@ struct ZlibStreamEndEntry {
+     std::uint32_t total_out{};
+     bool valid{};
+ };
+-std::array<ZlibStreamEndEntry, 4> g_zlib_end_ring{};
++std::array<ZlibStreamEndEntry, 16> g_zlib_end_ring{};
+ std::uint32_t g_zlib_end_next = 0u;
+ std::mutex g_zlib_end_mu;
+ 
+@@ -1517,9 +1580,8 @@ std::uint64_t aot_hook_zlib_inflate(std::uint32_t strm_addr, std::uint32_t flush
+         std::lock_guard<std::mutex> lock(g_zlib_end_mu);
+         for (auto &entry : g_zlib_end_ring) {
+             if (!entry.valid || entry.strm_addr != zoff) continue;
+-            if (avail_in == 0u && state != 0u &&
+-                entry.total_in == total_in && entry.total_out == total_out) {
+-                return inflate_handled(1u);  // Repeated call after Z_STREAM_END
++            if (state != 0u && entry.total_in == total_in && entry.total_out == total_out) {
++                return inflate_handled(1u);  // Repeated call after Z_STREAM_END (including trailing bytes)
+             }
+             entry.valid = false;
+         }
+@@ -1575,7 +1637,7 @@ std::uint64_t aot_hook_zlib_inflate(std::uint32_t strm_addr, std::uint32_t flush
+         }
+         g_zlib_end_ring[slot] = {zoff, total_used, produced, true};
+         if (slot == g_zlib_end_next) {
+-            g_zlib_end_next = (g_zlib_end_next + 1u) & 3u;
++            g_zlib_end_next = (g_zlib_end_next + 1u) & 15u;
+         }
+     }
+ 
+@@ -2001,11 +2063,13 @@ bool emit_native_hook(ArmEmitter &e, HookKind kind, bool inline_at_callsite,
+         return true;
+ 
+     case HookKind::Floorf: {
+-        Label passthrough, done;
++        Label passthrough, subnormal, done;
+         e.vmov_r_s(kRegScratch, SReg::S12);
+         e.bic(kRegScratch, kRegScratch, 0x80000000u);
+         e.cmp(kRegScratch, 0u);
+         e.b(passthrough, Cond::EQ);
++        e.cmp(kRegScratch, 0x00800000u); // non-zero subnormal (|x| < 2^-126)
++        e.b(subnormal, Cond::CC);
+         e.cmp(kRegScratch, 0x4B000000u); // |x| >= 2^23 or Inf/NaN
+         e.b(passthrough, Cond::CS);
+         // Save D7 (s14, s15) in D16 (zero stack traffic; VFPv3 S-regs only span s0..s31).
+@@ -2020,6 +2084,14 @@ bool emit_native_hook(ArmEmitter &e, HookKind kind, bool inline_at_callsite,
+         e.vmov_s(SReg::S0, SReg::S15);
+         e.vmov_d(DReg::D7, DReg::D16);
+         e.b(done);
++        e.bind(subnormal);
++        // Raw-bit subnormal floorf: +0.0f for positive, -1.0f for negative (immune to FPSCR.FZ=1).
++        e.vmov_r_s(kRegScratch, SReg::S12);
++        e.tst(kRegScratch, 0x80000000u);
++        e.mov(kRegScratch, 0u, Cond::EQ);
++        e.mov_imm32(kRegScratch, 0xBF800000u, Cond::NE);
++        e.vmov_s_r(SReg::S0, kRegScratch);
++        e.b(done);
+         e.bind(passthrough);
+         e.vmov_s(SReg::S0, SReg::S12);
+         e.bind(done);
+@@ -2040,12 +2112,26 @@ bool emit_native_hook(ArmEmitter &e, HookKind kind, bool inline_at_callsite,
+         emit_trampoline_hook(e, HelperId::HookDivdi3, TrampolineKind::IntOrDoubleGpr, inline_at_callsite, relocs,
+                              /*skip_vfp_save=*/true);
+         return true;
+-    case HookKind::Memcpy:
+-        emit_trampoline_hook(e, HelperId::HookMemcpy, TrampolineKind::IntOrDoubleGpr, inline_at_callsite, relocs);
++    case HookKind::Memcpy: {
++#if defined(__vita__)
++        constexpr bool kSkipVfpMemcpy = true;
++#else
++        constexpr bool kSkipVfpMemcpy = false;
++#endif
++        emit_trampoline_hook(e, HelperId::HookMemcpy, TrampolineKind::IntOrDoubleGpr, inline_at_callsite, relocs,
++                             kSkipVfpMemcpy);
+         return true;
+-    case HookKind::Memset:
+-        emit_trampoline_hook(e, HelperId::HookMemset, TrampolineKind::IntOrDoubleGpr, inline_at_callsite, relocs);
++    }
++    case HookKind::Memset: {
++#if defined(__vita__)
++        constexpr bool kSkipVfpMemset = true;
++#else
++        constexpr bool kSkipVfpMemset = false;
++#endif
++        emit_trampoline_hook(e, HelperId::HookMemset, TrampolineKind::IntOrDoubleGpr, inline_at_callsite, relocs,
++                             kSkipVfpMemset);
+         return true;
++    }
+     case HookKind::Strcmp:
+         emit_trampoline_hook(e, HelperId::HookStrcmp, TrampolineKind::IntOrDoubleGpr, inline_at_callsite, relocs,
+                              /*skip_vfp_save=*/true);
+@@ -2054,9 +2140,16 @@ bool emit_native_hook(ArmEmitter &e, HookKind kind, bool inline_at_callsite,
+         emit_trampoline_hook(e, HelperId::HookStrlen, TrampolineKind::IntOrDoubleGpr, inline_at_callsite, relocs,
+                              /*skip_vfp_save=*/true);
+         return true;
+-    case HookKind::Strcpy:
+-        emit_trampoline_hook(e, HelperId::HookStrcpy, TrampolineKind::IntOrDoubleGpr, inline_at_callsite, relocs);
++    case HookKind::Strcpy: {
++#if defined(__vita__)
++        constexpr bool kSkipVfpStrcpy = true;
++#else
++        constexpr bool kSkipVfpStrcpy = false;
++#endif
++        emit_trampoline_hook(e, HelperId::HookStrcpy, TrampolineKind::IntOrDoubleGpr, inline_at_callsite, relocs,
++                             kSkipVfpStrcpy);
+         return true;
++    }
+     case HookKind::MemzeroCheck:
+         emit_trampoline_hook(e, HelperId::HookMemzeroCheck, TrampolineKind::IntOrDoubleGpr, inline_at_callsite, relocs);
+         return true;
+diff --git a/src/arm_aot_mem.cpp b/src/arm_aot_mem.cpp
+index d02c836..7e8257e 100644
+--- a/src/arm_aot_mem.cpp
++++ b/src/arm_aot_mem.cpp
+@@ -2,10 +2,12 @@
+ #include "psprecomp/arm_aot.hpp"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cerrno>
+ #include <cstdio>
+ #include <cstring>
+ #include <limits>
++#include <memory>
+ #include <optional>
+ #include <utility>
+ 
+@@ -48,6 +50,47 @@ void set_err(std::string *err, const std::string &msg) {
+     }
+ }
+ 
++#if defined(__vita__) && defined(PORTABLEKIT_VITA_KUBRIDGE)
++// Process-wide cached capability probe for kuKernelMemProtect (-1 = unknown, 0 = unsupported, 1 = supported).
++std::atomic<int> g_ku_mprotect_cap{-1};
++#endif
++
++[[nodiscard]] bool resolve_and_patch_reloc(const AotRelocRecord &r,
++                                           std::uint32_t *code_words,
++                                           std::size_t word_count,
++                                           const AotRelocBindings &bindings,
++                                           std::string *err) {
++    std::uint32_t target = 0u;
++    switch (r.kind) {
++    case RelocKind::CpuPtr:
++        target = bindings.cpu_ptr;
++        break;
++    case RelocKind::RamPtr:
++        target = bindings.ram_ptr;
++        break;
++    case RelocKind::FastTablePtr:
++        target = bindings.fast_table_ptr;
++        break;
++    case RelocKind::CodeSelfBase:
++        target = bindings.code_base_ptr + r.target_id;
++        break;
++    case RelocKind::HelperFn:
++        if (!bindings.helper_fns || r.target_id >= bindings.helper_fn_count) {
++            char buf[96];
++            std::snprintf(buf, sizeof(buf), "AotDiskCache: helper target_id %u out of range",
++                          static_cast<unsigned>(r.target_id));
++            set_err(err, buf);
++            return false;
++        }
++        target = bindings.helper_fns[r.target_id];
++        break;
++    default:
++        set_err(err, "AotDiskCache: unknown relocation kind");
++        return false;
++    }
++    return patch_arm_mov32(code_words, word_count, r.code_word_index, target, err);
++}
++
+ #if !defined(__vita__) || defined(PORTABLEKIT_VITA_KUBRIDGE)
+ [[nodiscard]] std::size_t align_up(std::size_t value, std::size_t align) noexcept {
+     if (align <= 1u) {
+@@ -375,21 +418,30 @@ bool ExecCodeBuffer::allocate(std::size_t bytes, std::string *err) {
+     // Fast W^X path (kubridge v0.3+): allocate standard USER_RW, memcpy at full speed in write_and_flush,
+     // and flip page permissions to RX via kuKernelMemProtect. Falls back to kuKernelAllocMemBlock(USER_MAIN_RX)
+     // + kuKernelCpuUnrestrictedMemcpy on older kubridge versions without kuKernelMemProtect.
+-    SceUID uid = sceKernelAllocMemBlock("pk_aot_rx", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, static_cast<SceSize>(aligned), nullptr);
++    SceUID uid = -1;
+     void *ptr = nullptr;
+     bool uses_mprotect = false;
+-    if (uid >= 0 && sceKernelGetMemBlockBase(uid, &ptr) >= 0 && ptr != nullptr) {
+-        if (kuKernelMemProtect(ptr, static_cast<SceSize>(aligned), KU_KERNEL_PROT_READ | KU_KERNEL_PROT_EXEC) >= 0) {
+-            uses_mprotect = true;
+-        } else {
++    int cap = g_ku_mprotect_cap.load(std::memory_order_acquire);
++    if (cap != 0) {
++        uid = sceKernelAllocMemBlock("pk_aot_rx", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, static_cast<SceSize>(aligned), nullptr);
++        if (uid >= 0 && sceKernelGetMemBlockBase(uid, &ptr) >= 0 && ptr != nullptr) {
++            const bool mprotect_ok =
++                kuKernelMemProtect(ptr, static_cast<SceSize>(aligned), KU_KERNEL_PROT_READ | KU_KERNEL_PROT_EXEC) >= 0;
++            if (cap < 0) {
++                g_ku_mprotect_cap.store(mprotect_ok ? 1 : 0, std::memory_order_release);
++            }
++            if (mprotect_ok) {
++                uses_mprotect = true;
++            } else {
++                sceKernelFreeMemBlock(uid);
++                uid = -1;
++                ptr = nullptr;
++            }
++        } else if (uid >= 0) {
+             sceKernelFreeMemBlock(uid);
+             uid = -1;
+             ptr = nullptr;
+         }
+-    } else if (uid >= 0) {
+-        sceKernelFreeMemBlock(uid);
+-        uid = -1;
+-        ptr = nullptr;
+     }
+ 
+     if (!uses_mprotect) {
+@@ -468,22 +520,31 @@ bool ExecCodeBuffer::allocate_rw(std::size_t bytes, std::string *err) {
+         return false;
+     }
+ 
+-    SceUID uid = sceKernelAllocMemBlock("pk_aot_rx", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, static_cast<SceSize>(aligned), nullptr);
++    SceUID uid = -1;
+     void *ptr = nullptr;
+     bool uses_mprotect = false;
+-    if (uid >= 0 && sceKernelGetMemBlockBase(uid, &ptr) >= 0 && ptr != nullptr) {
+-        // Verify kuKernelMemProtect support without a needless RX->RW roundtrip.
+-        if (kuKernelMemProtect(ptr, static_cast<SceSize>(aligned), KU_KERNEL_PROT_READ | KU_KERNEL_PROT_WRITE) >= 0) {
+-            uses_mprotect = true;
+-        } else {
++    int cap = g_ku_mprotect_cap.load(std::memory_order_acquire);
++    if (cap != 0) {
++        uid = sceKernelAllocMemBlock("pk_aot_rx", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, static_cast<SceSize>(aligned), nullptr);
++        if (uid >= 0 && sceKernelGetMemBlockBase(uid, &ptr) >= 0 && ptr != nullptr) {
++            if (cap < 0) {
++                // Probe kuKernelMemProtect capability once per process instead of repeating on every warm load.
++                cap = (kuKernelMemProtect(ptr, static_cast<SceSize>(4096u),
++                                          KU_KERNEL_PROT_READ | KU_KERNEL_PROT_WRITE) >= 0) ? 1 : 0;
++                g_ku_mprotect_cap.store(cap, std::memory_order_release);
++            }
++            if (cap == 1) {
++                uses_mprotect = true;
++            } else {
++                sceKernelFreeMemBlock(uid);
++                uid = -1;
++                ptr = nullptr;
++            }
++        } else if (uid >= 0) {
+             sceKernelFreeMemBlock(uid);
+             uid = -1;
+             ptr = nullptr;
+         }
+-    } else if (uid >= 0) {
+-        sceKernelFreeMemBlock(uid);
+-        uid = -1;
+-        ptr = nullptr;
+     }
+ 
+     if (!uses_mprotect) {
+@@ -925,35 +986,7 @@ bool AotDiskCache::apply_relocations(std::uint32_t *code_words, std::size_t word
+                                      const AotRelocBindings &bindings,
+                                      std::string *err) const {
+     for (const AotRelocRecord &r : relocs) {
+-        std::uint32_t target = 0u;
+-        switch (r.kind) {
+-        case RelocKind::CpuPtr:
+-            target = bindings.cpu_ptr;
+-            break;
+-        case RelocKind::RamPtr:
+-            target = bindings.ram_ptr;
+-            break;
+-        case RelocKind::FastTablePtr:
+-            target = bindings.fast_table_ptr;
+-            break;
+-        case RelocKind::CodeSelfBase:
+-            target = bindings.code_base_ptr + r.target_id;
+-            break;
+-        case RelocKind::HelperFn:
+-            if (!bindings.helper_fns || r.target_id >= bindings.helper_fn_count) {
+-                char buf[96];
+-                std::snprintf(buf, sizeof(buf), "AotDiskCache: helper target_id %u out of range",
+-                              static_cast<unsigned>(r.target_id));
+-                set_err(err, buf);
+-                return false;
+-            }
+-            target = bindings.helper_fns[r.target_id];
+-            break;
+-        default:
+-            set_err(err, "AotDiskCache: unknown relocation kind");
+-            return false;
+-        }
+-        if (!patch_arm_mov32(code_words, word_count, r.code_word_index, target, err)) {
++        if (!resolve_and_patch_reloc(r, code_words, word_count, bindings, err)) {
+             return false;
+         }
+     }
+@@ -1172,9 +1205,7 @@ bool load_cache_direct(const std::filesystem::path &path,
+     }
+ 
+     const std::size_t entries_bytes = static_cast<std::size_t>(entries_bytes64);
+-    const std::size_t relocs_bytes = static_cast<std::size_t>(relocs_bytes64);
+     meta_out.entries.resize(hdr.entry_count);
+-    meta_out.relocs.resize(hdr.reloc_count);
+ 
+     const bool direct_rw = exec_buf.is_writable();
+     std::uint8_t *code_dst = nullptr;
+@@ -1185,36 +1216,43 @@ bool load_cache_direct(const std::filesystem::path &path,
+         code_dst = meta_out.code.data();
+     }
+ 
+-    const bool read_ok =
+-        read_exact(code_dst, hdr.code_byte_size) &&
+-        (entries_bytes == 0u || read_exact(meta_out.entries.data(), entries_bytes)) &&
+-        (relocs_bytes == 0u || read_exact(meta_out.relocs.data(), relocs_bytes));
+-    close_file();
+-    if (!read_ok) {
++    auto fail_load = [&](const std::string &msg) noexcept {
++        close_file();
+         exec_buf.release();
+         meta_out.code.clear();
+         meta_out.entries.clear();
+         meta_out.relocs.clear();
+-        set_err(err, "AotDiskCache::load_cache_direct: read failed for " + path_str);
++        set_err(err, msg);
+         return false;
+-    }
++    };
+ 
+-    const std::uint64_t actual_xxh3 = compute_payload_xxh3(
+-        code_dst, hdr.code_byte_size,
+-        meta_out.entries.data(), entries_bytes,
+-        meta_out.relocs.data(), relocs_bytes);
+-    if (actual_xxh3 != hdr.payload_xxh3) {
+-        exec_buf.release();
+-        meta_out.code.clear();
+-        meta_out.entries.clear();
+-        meta_out.relocs.clear();
+-        set_err(err, "AotDiskCache::load_cache_direct: payload XXH3 mismatch");
+-        return false;
++    // Stream XXH3 inline over L2-sized chunks so we never re-scan multi-MiB payloads from cold DRAM.
++    XXH3_state_t xxh_state;
++    XXH3_64bits_reset(&xxh_state);
++
++    constexpr std::size_t kIoHashChunkBytes = 256u * 1024u;
++    std::size_t code_off = 0u;
++    while (code_off < hdr.code_byte_size) {
++        const std::size_t chunk = std::min<std::size_t>(hdr.code_byte_size - code_off, kIoHashChunkBytes);
++        if (!read_exact(code_dst + code_off, chunk)) {
++            return fail_load("AotDiskCache::load_cache_direct: read failed for " + path_str);
++        }
++        XXH3_64bits_update(&xxh_state, code_dst + code_off, chunk);
++        code_off += chunk;
+     }
+ 
+-    meta_out.version = hdr.version;
+-    std::memcpy(meta_out.elf_sha256.data(), hdr.elf_sha256, meta_out.elf_sha256.size());
+-    meta_out.compiler_flags_hash = hdr.compiler_flags_hash;
++    if (entries_bytes > 0u) {
++        auto *const entries_raw = reinterpret_cast<std::uint8_t *>(meta_out.entries.data());
++        std::size_t ent_off = 0u;
++        while (ent_off < entries_bytes) {
++            const std::size_t chunk = std::min<std::size_t>(entries_bytes - ent_off, kIoHashChunkBytes);
++            if (!read_exact(entries_raw + ent_off, chunk)) {
++                return fail_load("AotDiskCache::load_cache_direct: read failed for " + path_str);
++            }
++            XXH3_64bits_update(&xxh_state, entries_raw + ent_off, chunk);
++            ent_off += chunk;
++        }
++    }
+ 
+     AotRelocBindings resolved = bindings;
+     if (resolved.code_base_ptr == 0u) {
+@@ -1225,16 +1263,49 @@ bool load_cache_direct(const std::filesystem::path &path,
+         resolved.fast_table_ptr = resolve_fast_table(resolve_user, meta_out.entries, exec_buf.base());
+     }
+ 
+-    const std::size_t word_count = static_cast<std::size_t>(hdr.code_byte_size) / sizeof(std::uint32_t);
+-    if (!meta_out.relocs.empty()) {
+-        if (!meta_out.apply_relocations(reinterpret_cast<std::uint32_t *>(code_dst), word_count, resolved, err)) {
+-            exec_buf.release();
+-            meta_out.code.clear();
+-            meta_out.entries.clear();
+-            meta_out.relocs.clear();
+-            return false;
++    if (hdr.reloc_count > 0u) {
++        constexpr std::size_t kRelocChunkRecords = (64u * 1024u) / sizeof(AotRelocRecord);
++        const std::size_t buf_records = std::min<std::size_t>(hdr.reloc_count, kRelocChunkRecords);
++        std::unique_ptr<AotRelocRecord[]> reloc_buf(new AotRelocRecord[buf_records]);
++        auto *const code_words = reinterpret_cast<std::uint32_t *>(code_dst);
++        const std::size_t word_count = static_cast<std::size_t>(hdr.code_byte_size) / sizeof(std::uint32_t);
++
++        std::size_t relocs_left = hdr.reloc_count;
++        while (relocs_left > 0u) {
++            const std::size_t batch = std::min<std::size_t>(relocs_left, buf_records);
++            const std::size_t batch_bytes = batch * sizeof(AotRelocRecord);
++            if (!read_exact(reloc_buf.get(), batch_bytes)) {
++                return fail_load("AotDiskCache::load_cache_direct: read failed for " + path_str);
++            }
++            XXH3_64bits_update(&xxh_state, reloc_buf.get(), batch_bytes);
++            for (std::size_t i = 0u; i < batch; ++i) {
++                if (!resolve_and_patch_reloc(reloc_buf[i], code_words, word_count, resolved, err)) {
++                    close_file();
++                    exec_buf.release();
++                    meta_out.code.clear();
++                    meta_out.entries.clear();
++                    meta_out.relocs.clear();
++                    return false;
++                }
++            }
++            relocs_left -= batch;
+         }
+     }
++    close_file();
++
++    const std::uint64_t actual_xxh3 = static_cast<std::uint64_t>(XXH3_64bits_digest(&xxh_state));
++    if (actual_xxh3 != hdr.payload_xxh3) {
++        exec_buf.release();
++        meta_out.code.clear();
++        meta_out.entries.clear();
++        meta_out.relocs.clear();
++        set_err(err, "AotDiskCache::load_cache_direct: payload XXH3 mismatch");
++        return false;
++    }
++
++    meta_out.version = hdr.version;
++    std::memcpy(meta_out.elf_sha256.data(), hdr.elf_sha256, meta_out.elf_sha256.size());
++    meta_out.compiler_flags_hash = hdr.compiler_flags_hash;
+ 
+     if (direct_rw) {
+         if (!exec_buf.protect_rx_and_flush(err)) {
+diff --git a/src/arm_aot_vfpu.cpp b/src/arm_aot_vfpu.cpp
+index bcbca96..2509d14 100644
+--- a/src/arm_aot_vfpu.cpp
++++ b/src/arm_aot_vfpu.cpp
+@@ -1008,14 +1008,21 @@ bool emit_vocp(ArmEmitter &e, std::uint32_t word, bool enable_neon, const VfpuPr
+ }
+ 
+ void emit_neon_sin_pi2(ArmEmitter &e, bool is_cos, bool negate) {
+-    // Evaluates sin(pi/2 * Q8) (or cos if `is_cos`) across all 4 lanes of Q8 -> Q8, using Q8..Q13 and r12.
++    // Evaluates sin(pi/2 * Q8) (or cos if `is_cos`) across all 4 lanes of Q8 -> Q8, using Q8..Q15 and r12.
+     // Zero S0..S31 clobber, zero r0..r3 clobber, max error ~7.0e-7 on [-100, 100].
+     if (is_cos) {
+         e.mov_imm32(kRegScratch, kFloatOneBits);
+         e.vdup_32_q(QReg::Q9, kRegScratch);
+         e.vadd_f32_q(QReg::Q8, QReg::Q8, QReg::Q9);
+     }
+-    e.vsub_f32_q(QReg::Q13, QReg::Q8, QReg::Q8); // 0 for finite, 0x7FC00000 for Inf/NaN
++    e.vsub_f32_q(QReg::Q13, QReg::Q8, QReg::Q8); // 0 for finite, +NaN (0x7FC00000) for Inf/NaN
++    // Guard |v| >= 2^24 (every float32 >= 2^24 is an even integer, so sin(pi/2 * v) == 0) and non-finite lanes
++    // so vcvt.s32.f32 saturation never produces unbounded t and Inf/NaN always yield +NaN (never -NaN).
++    e.vshl_i32_q(QReg::Q14, QReg::Q8, 1u);       // |v| << 1 (clears sign bit even for Inf/NaN)
++    e.vmov_i32_q_imm_byte3(QReg::Q15, 0x97u);    // 0x4B800000 << 1 (|v| >= 2^24 or Inf/NaN)
++    e.vcge_u32_q(QReg::Q14, QReg::Q14, QReg::Q15);
++    e.vmvn_q(QReg::Q14, QReg::Q14);              // 0xFFFFFFFF iff finite && |v| < 2^24
++    e.vand_q(QReg::Q8, QReg::Q8, QReg::Q14);     // force out-of-range / non-finite lanes to +0.0f
+     e.mov_imm32(kRegScratch, 0x3F000000u);        // 0.5f
+     e.vdup_32_q(QReg::Q9, kRegScratch);
+     e.vmul_f32_q(QReg::Q10, QReg::Q8, QReg::Q9);
+@@ -1030,6 +1037,7 @@ void emit_neon_sin_pi2(ArmEmitter &e, bool is_cos, bool negate) {
+         e.vmov_i32_q_imm_byte3(QReg::Q10, 0x80u);
+         e.veor_q(QReg::Q11, QReg::Q11, QReg::Q10);
+     }
++    e.vand_q(QReg::Q11, QReg::Q11, QReg::Q14);   // keep sign flip only on in-range finite lanes
+     e.vadd_f32_q(QReg::Q12, QReg::Q12, QReg::Q12); // 2.0f * float(n)
+     e.vsub_f32_q(QReg::Q8, QReg::Q8, QReg::Q12);   // t in [-1, 1]
+     e.vmul_f32_q(QReg::Q9, QReg::Q8, QReg::Q8);    // t^2
+@@ -2352,45 +2360,101 @@ bool emit_vrot(ArmEmitter &e, std::uint32_t word, bool enable_neon, const VfpuPr
+     const bool call = need_sine || need_cos;
+ 
+     if (enable_neon && hl_enabled(HlItem::Trig)) {
+-        if (call) {
+-            e.add(kRegScratch, kRegCpu, static_cast<std::uint32_t>(vfpu_lane_off(vs, 1u, 0u)));
+-            e.vld1_32_dup_q(QReg::Q8, kRegScratch);
+-            if (need_cos && cos_arg == 0u) {
+-                // Q8 = {v, v + 1.0f, v, v} -> single-pass sin(v) in D16[0] and cos(v) in D16[1].
+-                e.mov_imm32(kRegScratch, kFloatOneBits);
+-                e.vdup_32_q(QReg::Q9, kRegScratch);
+-                e.vmov_i32_d_zero(DReg::D19);
+-                e.vext_32_d(DReg::D18, DReg::D19, DReg::D18, 1u);
+-                e.vadd_f32_q(QReg::Q8, QReg::Q8, QReg::Q9);
+-            }
+-            // Lane 1 already received +1.0f above when (need_cos && cos_arg == 0u), so pass is_cos=false.
++        if (!call) {
++            if (is_vec_contig(vd, len) && len >= 2u && !cos_placed) {
++                e.vmov_i32_q_zero(QReg::Q8);
++                store_q_to_vec(e, QReg::Q8, vd, len);
++                return true;
++            }
++            for (std::uint32_t lane = 0u; lane < len; ++lane) {
++                if (cos_placed && lane == cos_lane) {
++                    e.mov_imm32(kRegScratch, kFloatOneBits);
++                } else {
++                    e.mov(kRegScratch, 0u);
++                }
++                e.str_imm(kRegScratch, kRegCpu, vfpu_lane_off(vd, len, lane));
++            }
++            return true;
++        }
++
++        e.add(kRegScratch, kRegCpu, static_cast<std::uint32_t>(vfpu_lane_off(vs, 1u, 0u)));
++        e.vld1_32_dup_q(QReg::Q8, kRegScratch);
++        DReg d_sin = DReg::D16;
++        DReg d_cos = DReg::D16;
++        if (need_cos && cos_arg == 0u) {
++            // D16 = {v + 1.0f, v + 1.0f}, D17 = {v, v} -> single-pass cos(v) in D16 and sin(v) in D17.
++            e.mov_imm32(kRegScratch, kFloatOneBits);
++            e.vdup_32_q(QReg::Q9, kRegScratch);
++            e.vadd_f32_d(DReg::D16, DReg::D16, DReg::D18);
+             emit_neon_sin_pi2(e, /*is_cos=*/false, /*negate=*/false);
+-            e.vmov_rr_d(Reg::R0, Reg::R1, DReg::D16);
+             if (need_sine && negate) {
+-                e.eor(Reg::R0, Reg::R0, 0x80000000u);
+-            }
+-            if (need_cos && cos_arg == 2u) {
+-                e.mov(Reg::R2, Reg::R0);
+-                e.vdup_32_q(QReg::Q8, Reg::R0);
+-                emit_neon_sin_pi2(e, /*is_cos=*/true, /*negate=*/false);
+-                e.vmov_r_dlane(Reg::R1, DReg::D16, 0u);
+-                e.mov(Reg::R0, Reg::R2);
+-            }
++                e.vneg_f32_q(QReg::Q9, QReg::Q8);
++                d_sin = DReg::D19;
++            } else {
++                d_sin = DReg::D17;
++            }
++            d_cos = DReg::D16;
++        } else if (need_cos && cos_arg == 2u) {
++            emit_neon_sin_pi2(e, /*is_cos=*/false, /*negate=*/negate);
++            e.vpush_d(DReg::D16, 1u);
++            emit_neon_sin_pi2(e, /*is_cos=*/true, /*negate=*/false);
++            e.vpop_d(DReg::D18, 1u);
++            d_sin = DReg::D18;
++            d_cos = DReg::D16;
++        } else {
++            emit_neon_sin_pi2(e, /*is_cos=*/false, /*negate=*/negate);
++            d_sin = DReg::D16;
+         }
++
++        bool any_zero = false;
++        bool any_one = false;
+         for (std::uint32_t lane = 0u; lane < len; ++lane) {
+             if (cos_placed && lane == cos_lane) {
+-                if (cos_arg == 1u) {
+-                    e.mov_imm32(kRegScratch, kFloatOneBits);
+-                    e.str_imm(kRegScratch, kRegCpu, vfpu_lane_off(vd, len, lane));
+-                } else {
+-                    e.str_imm(Reg::R1, kRegCpu, vfpu_lane_off(vd, len, lane));
+-                }
+-            } else if (holds_sine(lane)) {
+-                e.str_imm(Reg::R0, kRegCpu, vfpu_lane_off(vd, len, lane));
++                if (cos_arg == 1u) any_one = true;
++            } else if (!holds_sine(lane)) {
++                any_zero = true;
++            }
++        }
++        if (any_zero) {
++            e.vmov_i32_d_zero(DReg::D22);
++        }
++        if (any_one) {
++            e.mov_imm32(kRegScratch, kFloatOneBits);
++            e.vdup_32_q(QReg::Q12, kRegScratch); // D24 = {1.0f, 1.0f}
++        }
++
++        const auto lane_dreg = [&](std::uint32_t lane) noexcept -> DReg {
++            if (cos_placed && lane == cos_lane) {
++                return (cos_arg == 1u) ? DReg::D24 : d_cos;
++            }
++            return holds_sine(lane) ? d_sin : DReg::D22;
++        };
++
++        if (len == 1u) {
++            e.add(kRegScratch, kRegCpu, static_cast<std::uint32_t>(vfpu_lane_off(vd, 1u, 0u)));
++            e.vst1_32_lane(lane_dreg(0u), 0u, kRegScratch);
++        } else if (len == 2u && is_vec_contig(vd, 2u)) {
++            const DReg d0 = lane_dreg(0u);
++            const DReg d1 = lane_dreg(1u);
++            if (d0 == d1) {
++                e.vstr_d(d0, kRegCpu, vfpu_lane_off(vd, 2u, 0u));
+             } else {
+-                e.mov(kRegScratch, 0u);
+-                e.str_imm(kRegScratch, kRegCpu, vfpu_lane_off(vd, len, lane));
++                e.vext_32_d(DReg::D20, d0, d1, 1u);
++                e.vstr_d(DReg::D20, kRegCpu, vfpu_lane_off(vd, 2u, 0u));
+             }
++        } else if (!is_vec_contig(vd, len)) {
++            for (std::uint32_t lane = 0u; lane < len; ++lane) {
++                e.add(kRegScratch, kRegCpu, static_cast<std::uint32_t>(vfpu_lane_off(vd, len, lane)));
++                e.vst1_32_lane(lane_dreg(lane), 0u, kRegScratch);
++            }
++        } else {
++            const DReg d0 = lane_dreg(0u);
++            const DReg d1 = lane_dreg(1u);
++            const DReg d2 = lane_dreg(2u);
++            const DReg d3 = (len == 4u) ? lane_dreg(3u) : d2;
++            e.vext_32_d(DReg::D20, d0, d1, d0 == d1 ? 0u : 1u);
++            e.vext_32_d(DReg::D21, d2, d3, d2 == d3 ? 0u : 1u);
++            store_q_to_vec(e, QReg::Q10, vd, len);
+         }
+         return true;
+     }
+diff --git a/src/coroutine.cpp b/src/coroutine.cpp
+index 40bc17b..323ab62 100644
+--- a/src/coroutine.cpp
++++ b/src/coroutine.cpp
+@@ -167,10 +167,68 @@ void *prepare_stack(std::uint8_t *top, CoroutineEntry entry, void *argument) {
+ } // namespace psprecomp
+ 
+ #elif defined(__aarch64__)
+-// ge_walk_bench on Apple silicon only: no coroutines are ever run, so a stub keeps psprecomp_core linking.
+-extern "C" void pk_co_switch(void **, void *) {}
+-extern "C" void pk_co_start() {}
+-namespace psprecomp { namespace { void *prepare_stack(std::uint8_t *, CoroutineEntry, void *) { return nullptr; } } }
++// ARM64 (Apple Silicon / AArch64 ELF) callee-saved frame (160 bytes, 16-byte aligned):
++//   [0..95]   x19..x28, x29(fp), x30(lr)   (x18 is platform-reserved on Apple Silicon: untouched)
++//   [96..159] d8..d15
++#if defined(__APPLE__)
++#define PK_CO_SYM(name) "_" #name
++#else
++#define PK_CO_SYM(name) #name
++#endif
++asm(
++    ".text\n"
++    ".p2align 4\n"
++    ".globl " PK_CO_SYM(pk_co_switch) "\n"
++    PK_CO_SYM(pk_co_switch) ":\n"
++    "    sub sp, sp, #160\n"
++    "    stp x19, x20, [sp, #0]\n"
++    "    stp x21, x22, [sp, #16]\n"
++    "    stp x23, x24, [sp, #32]\n"
++    "    stp x25, x26, [sp, #48]\n"
++    "    stp x27, x28, [sp, #64]\n"
++    "    stp x29, x30, [sp, #80]\n"
++    "    stp d8,  d9,  [sp, #96]\n"
++    "    stp d10, d11, [sp, #112]\n"
++    "    stp d12, d13, [sp, #128]\n"
++    "    stp d14, d15, [sp, #144]\n"
++    "    mov x9, sp\n"
++    "    str x9, [x0]\n"
++    "    mov sp, x1\n"
++    "    ldp x19, x20, [sp, #0]\n"
++    "    ldp x21, x22, [sp, #16]\n"
++    "    ldp x23, x24, [sp, #32]\n"
++    "    ldp x25, x26, [sp, #48]\n"
++    "    ldp x27, x28, [sp, #64]\n"
++    "    ldp x29, x30, [sp, #80]\n"
++    "    ldp d8,  d9,  [sp, #96]\n"
++    "    ldp d10, d11, [sp, #112]\n"
++    "    ldp d12, d13, [sp, #128]\n"
++    "    ldp d14, d15, [sp, #144]\n"
++    "    add sp, sp, #160\n"
++    "    ret\n"
++    ".p2align 4\n"
++    ".globl " PK_CO_SYM(pk_co_start) "\n"
++    PK_CO_SYM(pk_co_start) ":\n"
++    "    mov x0, x20\n"
++    "    blr x19\n"
++    "    brk #0\n"
++);
++#undef PK_CO_SYM
++
++namespace psprecomp {
++namespace {
++constexpr std::size_t kFrameBytes = 20u * 8u;
++void *prepare_stack(std::uint8_t *top, CoroutineEntry entry, void *argument) {
++    const std::uintptr_t aligned_top = reinterpret_cast<std::uintptr_t>(top) & ~std::uintptr_t{15u};
++    auto *frame = reinterpret_cast<std::uint64_t *>(aligned_top - kFrameBytes);
++    std::memset(frame, 0, kFrameBytes);
++    frame[0] = reinterpret_cast<std::uint64_t>(entry);         // x19
++    frame[1] = reinterpret_cast<std::uint64_t>(argument);      // x20
++    frame[11] = reinterpret_cast<std::uint64_t>(&pk_co_start); // x30 (lr)
++    return frame;
++}
++} // namespace
++} // namespace psprecomp
+ #else
+ #error "psprecomp::Coroutine has no context switch for this architecture (x86-64 ELF and ARMv7 ELF are written)"
+ #endif
+diff --git a/src/exec.cpp b/src/exec.cpp
+index 1e3fa45..7cabb15 100644
+--- a/src/exec.cpp
++++ b/src/exec.cpp
+@@ -23,8 +23,13 @@ std::uint32_t g_aot_fast_ok = 0u;
+ 
+ // A corpus links its table in under these names (ARCHITECTURE.md 3). Weak, so the runtime
+ // links with or without one; a corpus loaded at run time uses exec_set_lean_table().
++#if defined(__APPLE__)
++extern void (*const g_lean_entry[])() __attribute__((weak_import));
++extern const std::uint32_t g_lean_entry_count __attribute__((weak_import));
++#else
+ extern void (*const g_lean_entry[])() __attribute__((weak));
+ extern const std::uint32_t g_lean_entry_count __attribute__((weak));
++#endif
+ }
+ 
+ namespace psprecomp {
+@@ -32,9 +37,6 @@ namespace {
+ 
+ constexpr std::uint32_t kWindowBase = 0x08000000u;
+ constexpr std::uint32_t kWindowBytes = 32u * 1024u * 1024u;
+-constexpr std::uint32_t kWindowWords = kWindowBytes / 4u;
+-constexpr std::uint8_t kNativeBit = 1u;
+-constexpr std::uint8_t kLeanBit = 2u;
+ 
+ struct State {
+     Runtime *runtime{};
+@@ -45,7 +47,7 @@ struct State {
+     bool all_interpreted{};
+     bool lean_only{};
+     std::vector<std::pair<std::uint32_t, std::uint32_t>> forced;
+-    std::uint8_t *kinds{};
++    std::vector<std::uint32_t> native_pcs;
+     void (*abort_hook)(){};
+     ExecSpinHook spin_hook{};
+     std::uint64_t spin_interval{};
+@@ -68,15 +70,23 @@ inline void sync_lean_fast_flag(const State &s) noexcept {
+ #pragma GCC diagnostic pop
+ }
+ 
+-long kind_index(std::uint32_t pc) noexcept {
+-    const std::uint32_t c = pc & 0x1FFFFFFFu;
+-    if (c < kWindowBase || c >= kWindowBase + kWindowBytes || (c & 3u) != 0u) return -1;
+-    return static_cast<long>((c - kWindowBase) >> 2u);
++[[nodiscard]] inline bool in_exec_window(std::uint32_t c) noexcept {
++    return c >= kWindowBase && c < kWindowBase + kWindowBytes && (c & 3u) == 0u;
++}
++
++[[nodiscard]] inline LeanEntry lean_entry_for_canonical(const State &s, std::uint32_t c) noexcept {
++    if (s.lean == nullptr) return nullptr;
++    const std::uint32_t delta = c - s.lean_base;
++    const std::uint32_t idx = delta >> 2u;
++    return ((delta & 3u) == 0u && idx < s.lean_count) ? s.lean[idx] : nullptr;
+ }
+ 
+-std::uint8_t *kinds_table(State &s) {
+-    if (s.kinds == nullptr) s.kinds = static_cast<std::uint8_t *>(std::calloc(kWindowWords, 1u));
+-    return s.kinds;
++[[nodiscard]] inline bool has_native_lean_collision(const State &s) noexcept {
++    if (s.lean == nullptr || s.lean_count == 0u || s.native_pcs.empty()) return false;
++    for (const std::uint32_t np : s.native_pcs) {
++        if (lean_entry_for_canonical(s, np) != nullptr) return true;
++    }
++    return false;
+ }
+ 
+ [[noreturn]] void give_up() {
+@@ -110,8 +120,8 @@ void exec_attach(Runtime &runtime) noexcept {
+     State &s = state();
+     s.runtime = &runtime;
+     s.lean_fast_ok = false;
+-    // Clear the kind table for the new runtime and pick up a linked corpus.
+-    if (s.kinds != nullptr) std::memset(s.kinds, 0, kWindowWords);
++    // Clear native overrides for the new runtime and pick up a linked corpus.
++    s.native_pcs.clear();
+ #pragma GCC diagnostic push
+ #pragma GCC diagnostic ignored "-Waddress"
+     if (g_lean_entry != nullptr && &g_lean_entry_count != nullptr) {
+@@ -163,38 +173,32 @@ void exec_configure(const ExecOptions &options) {
+ 
+ void exec_rebuild_kinds() {
+     State &s = state();
+-    std::uint8_t *table = kinds_table(s);
+-    if (table == nullptr) {
+-        s.lean_fast_ok = false;
+-        sync_lean_fast_flag(s);
+-        return;
+-    }
+-    bool fast_ok = s.lean != nullptr && s.lean_count != 0u && !s.all_interpreted && s.forced.empty();
+-    // The lean bit is rebuilt from the table; native bits stay as registered.
+-    for (std::uint32_t i = 0; i < s.lean_count; ++i) {
+-        const long index = kind_index(s.lean_base + i * 4u);
+-        if (index < 0) continue;
+-        table[index] = static_cast<std::uint8_t>(table[index] & ~kLeanBit);
+-        if (s.lean == nullptr || s.lean[i] == nullptr || s.all_interpreted) continue;
+-        if ((table[index] & kNativeBit) != 0u) fast_ok = false;
+-        const std::uint32_t address = (s.lean_base + i * 4u) & 0x1FFFFFFFu;
+-        bool forced = false;
+-        for (const auto &[low, high] : s.forced)
+-            if (address >= low && address <= high) { forced = true; break; }
+-        if (!forced) table[index] = static_cast<std::uint8_t>(table[index] | kLeanBit);
+-    }
+-    s.lean_fast_ok = fast_ok;
++    // Avoid allocating/scanning an 8 MiB dense array; native_pcs + s.lean classify sparsely in O(native_pcs).
++    s.lean_fast_ok = s.lean != nullptr && s.lean_count != 0u &&
++                     !s.all_interpreted && s.forced.empty() &&
++                     !has_native_lean_collision(s);
+     sync_lean_fast_flag(s);
+ }
+ 
+ TargetKind exec_classify(std::uint32_t pc) noexcept {
+     const State &s = state();
+-    if (s.kinds == nullptr) return TargetKind::Interpret;
+-    const long index = kind_index(pc);
+-    if (index < 0) return TargetKind::Interpret;
+-    const std::uint8_t kind = s.kinds[index];
+-    if ((kind & kNativeBit) != 0u) return TargetKind::Native;
+-    if ((kind & kLeanBit) != 0u) return TargetKind::Lean;
++    const std::uint32_t c = pc & 0x1FFFFFFFu;
++    if (!in_exec_window(c)) return TargetKind::Interpret;
++    if (!s.native_pcs.empty()) {
++        if (s.native_pcs.size() <= 8u) {
++            for (const std::uint32_t np : s.native_pcs) {
++                if (np == c) return TargetKind::Native;
++            }
++        } else if (std::binary_search(s.native_pcs.begin(), s.native_pcs.end(), c)) {
++            return TargetKind::Native;
++        }
++    }
++    if (!s.all_interpreted && lean_entry_for_canonical(s, c) != nullptr) {
++        for (const auto &[low, high] : s.forced) {
++            if (c >= low && c <= high) return TargetKind::Interpret;
++        }
++        return TargetKind::Lean;
++    }
+     return TargetKind::Interpret;
+ }
+ 
+@@ -206,35 +210,29 @@ LeanEntry exec_lean_entry(std::uint32_t pc) noexcept {
+ 
+ void exec_mark_native(std::uint32_t pc) noexcept {
+     State &s = state();
+-    std::uint8_t *table = kinds_table(s);
+-    const long index = kind_index(pc);
+-    if (table != nullptr && index >= 0) table[index] = static_cast<std::uint8_t>(table[index] | kNativeBit);
+-    if (s.lean_fast_ok && s.lean != nullptr) {
+-        const std::uint32_t c = pc & 0x1FFFFFFFu;
+-        const std::uint32_t delta = c - s.lean_base;
+-        const std::uint32_t idx = delta >> 2u;
+-        if ((delta & 3u) == 0u && idx < s.lean_count && s.lean[idx] != nullptr) {
+-            s.lean_fast_ok = false;
+-            sync_lean_fast_flag(s);
+-        }
++    const std::uint32_t c = pc & 0x1FFFFFFFu;
++    if (!in_exec_window(c)) return;
++    const auto it = std::lower_bound(s.native_pcs.begin(), s.native_pcs.end(), c);
++    if (it == s.native_pcs.end() || *it != c) {
++        s.native_pcs.insert(it, c);
++    }
++    if (s.lean_fast_ok && lean_entry_for_canonical(s, c) != nullptr) {
++        s.lean_fast_ok = false;
++        sync_lean_fast_flag(s);
+     }
+ }
+ 
+ void exec_clear_native(std::uint32_t pc) noexcept {
+     State &s = state();
+-    const long index = kind_index(pc);
+-    if (s.kinds != nullptr && index >= 0) s.kinds[index] = static_cast<std::uint8_t>(s.kinds[index] & ~kNativeBit);
+-    if (!s.lean_fast_ok && s.lean != nullptr && s.lean_count != 0u && !s.all_interpreted && s.forced.empty() && s.kinds != nullptr) {
+-        bool fast_ok = true;
+-        for (std::uint32_t i = 0; i < s.lean_count; ++i) {
+-            if (s.lean[i] == nullptr) continue;
+-            const long ki = kind_index(s.lean_base + i * 4u);
+-            if (ki >= 0 && (s.kinds[ki] & kNativeBit) != 0u) {
+-                fast_ok = false;
+-                break;
+-            }
+-        }
+-        s.lean_fast_ok = fast_ok;
++    const std::uint32_t c = pc & 0x1FFFFFFFu;
++    if (!in_exec_window(c)) return;
++    const auto it = std::lower_bound(s.native_pcs.begin(), s.native_pcs.end(), c);
++    if (it != s.native_pcs.end() && *it == c) {
++        s.native_pcs.erase(it);
++    }
++    if (!s.lean_fast_ok && s.lean != nullptr && s.lean_count != 0u &&
++        !s.all_interpreted && s.forced.empty() && !has_native_lean_collision(s)) {
++        s.lean_fast_ok = true;
+         sync_lean_fast_flag(s);
+     }
+ }
+diff --git a/tests/kernel_tests.cpp b/tests/kernel_tests.cpp
+index 208f618..e1d7256 100644
+--- a/tests/kernel_tests.cpp
++++ b/tests/kernel_tests.cpp
+@@ -169,6 +169,51 @@ void stub_start_pauser(CorpusRuntime &, AllegrexContext &ctx) {
+     ret(ctx);
+ }
+ 
++// Host sleep (the Vita's suspend and resume): a guest system call that stands for the console going to sleep. The host clock
++// jumps by `jump_us` (the sleep ran on it) and the platform's notes arrive as given: 0 = resume only, 1 = suspend then resume,
++// 2 = the clock jumps and no note arrives (what the guest would see without this feature).
++std::atomic<std::uint64_t> g_clock_jump_us{0};
++std::uint64_t fake_monotonic_us() {
++    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()) +
++           g_clock_jump_us.load();
++}
++void use_fake_clock() {
++    KernelPlatform platform = kernel_platform();
++    platform.monotonic_us = &fake_monotonic_us;
++    set_kernel_platform(platform);
++}
++void stub_host_sleep(CorpusRuntime &, AllegrexContext &ctx) {
++    const std::uint32_t how = arg(ctx, 0);
++    if (how == 1u) Kernel::note_host_suspended();
++    g_clock_jump_us.fetch_add(arg(ctx, 1));
++    if (how <= 1u) Kernel::note_host_resumed();
++    kernel().finish(ctx, 0u);
++    ret(ctx);
++}
++std::uint64_t g_marks[8];
++std::chrono::steady_clock::time_point g_host_start;
++void stub_mark(CorpusRuntime &, AllegrexContext &ctx) {
++    g_marks[arg(ctx, 0) & 7u] = kernel().now_us();
++    kernel().finish(ctx, 0u);
++    ret(ctx);
++}
++// The callback the game registered with scePowerRegisterCallback: what it holds when the guest checks its callbacks, then delivery.
++constexpr SceUID kPowerCbUid = 0x7001;
++std::uint32_t g_cb_argument = 0, g_cb_count = 0;
++bool g_cb_pending_before = false;
++void stub_deliver(CorpusRuntime &, AllegrexContext &ctx) {
++    (void)kernel().now_us();   // a clock read is a scheduler pass: the platform's note is picked up there
++    const auto found = kernel().callbacks.find(kPowerCbUid);
++    if (found != kernel().callbacks.end()) {
++        g_cb_pending_before = found->second.pending;
++        g_cb_argument = found->second.notify_argument;
++        g_cb_count = found->second.notify_count;
++    }
++    kernel().deliver_callbacks();
++    kernel().finish(ctx, 0u);
++    ret(ctx);
++}
++
+ constexpr std::uint32_t kLog = 0x08800100u;
+ constexpr std::uint32_t kDelay = 0x08800104u;
+ constexpr std::uint32_t kStart = 0x08800108u;
+@@ -183,6 +228,9 @@ constexpr std::uint32_t kPriority = 0x0880012Cu;
+ constexpr std::uint32_t kPauseScope = 0x08800130u;
+ constexpr std::uint32_t kTick = 0x08800134u;
+ constexpr std::uint32_t kStartPauser = 0x08800138u;
++constexpr std::uint32_t kHostSleep = 0x0880013Cu;
++constexpr std::uint32_t kMark = 0x08800140u;
++constexpr std::uint32_t kDeliver = 0x08800144u;
+ 
+ // ---------------------------------------------------------------------------
+ // A tiny assembler.
+@@ -222,6 +270,9 @@ struct Code {
+     Code &pause_scope() { call(kPauseScope); return *this; }
+     Code &tick() { call(kTick); return *this; }
+     Code &start_pauser() { call(kStartPauser); return *this; }
++    Code &host_sleep(std::uint32_t how, std::uint32_t jump_us) { li(4u, how); li(5u, jump_us); call(kHostSleep); return *this; }
++    Code &mark(std::uint32_t index) { li(4u, index); call(kMark); return *this; }
++    Code &deliver() { call(kDeliver); return *this; }
+     Code &set_v0(std::uint32_t value) { li(2u, value); return *this; }
+     Code &log_v0() { op(0x00022021u); call(kLog); return *this; }              // addu a0, zero, v0; log(a0)
+     Code &add_v0(std::uint32_t value) { op(i_type(0x09u, 2u, 2u, value)); return *this; }  // addiu v0, v0, value
+@@ -262,6 +313,9 @@ struct Fixture {
+         runtime.register_function(kPauseScope, &stub_pause_scope, "pause_scope");
+         runtime.register_function(kTick, &stub_tick, "tick");
+         runtime.register_function(kStartPauser, &stub_start_pauser, "start_pauser");
++        runtime.register_function(kHostSleep, &stub_host_sleep, "host_sleep");
++        runtime.register_function(kMark, &stub_mark, "mark");
++        runtime.register_function(kDeliver, &stub_deliver, "deliver");
+         kernel().install(runtime, 0u, kImageEnd);
+     }
+ 
+@@ -569,6 +623,77 @@ void pause_from_another_thread_scenario(const char *mode) {
+ void pause_other_thread_virtual() { pause_from_another_thread_scenario("virtual"); }
+ void pause_other_thread_realtime() { pause_from_another_thread_scenario("realtime"); }
+ 
++// The host sleeps (Kernel::note_host_resumed): the guest clock carries on from where it was; the sleep is not in it, and it does not stall.
++// `how` as in stub_host_sleep. The clock jumps by 5 s in the middle of a guest that runs 2 ms + 3 ms of delays around it.
++void host_sleep_scenario(std::uint32_t how, bool expect_jump) {
++    use_clock("realtime");
++    use_fake_clock();
++    g_host_start = std::chrono::steady_clock::now();
++    Fixture f;
++    const SceUID starter = f.create("starter", 0, 20u);
++    install(f.runtime, 0, Code().delay(2000u).mark(0u).host_sleep(how, 5000000u).mark(1u).delay(3000u).mark(2u).log(7u).stop());
++    f.start(starter);
++    f.run();
++    log_is({7u}, "the guest runs on after the sleep");
++    const std::uint64_t across = g_marks[1] - g_marks[0];
++    const std::uint64_t whole = g_marks[2] - g_marks[0];
++    if (expect_jump) {
++        check(across >= 5000000u, "control: without a note from the platform the guest sees the whole sleep as time that passed");
++    } else {
++        check(across < 20000u, "the sleep is not in the guest's clock");
++        check(whole >= 3000u && whole < 100000u, "a delay after the sleep takes its own time: no stall, no early wake");
++        check(kernel().host_resumes_seen() == 1u, "the kernel saw one resume");
++    }
++    const auto host_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - g_host_start).count();
++    check(host_ms < 1500, "the run did not wait out the sleep");
++}
++void host_sleep_resume_only() { host_sleep_scenario(0u, false); }
++void host_sleep_suspend_resume() { host_sleep_scenario(1u, false); }
++void host_sleep_no_note() { host_sleep_scenario(2u, true); }
++
++// A resume reaches the power callbacks the game registered, as RESUMING | RESUME_COMPLETE | status; other callbacks are left alone.
++void host_resume_power_callback() {
++    use_clock("realtime");
++    use_fake_clock();
++    Fixture f;
++    const SceUID starter = f.create("starter", 0, 20u);
++    install(f.runtime, 0, Code().deliver().log(1u).host_sleep(0u, 1000000u).delay(1000u).deliver().log(2u).deliver().log(3u)
++                              .host_sleep(0u, 1000000u).host_sleep(1u, 1000000u).delay(1000u).deliver().log(4u).stop());
++    install(f.runtime, 6, Code().log(0xCBu));
++    kernel().callbacks[kPowerCbUid] = Callback{"power", slot_address(6), 0u, starter, 0u, 0u, false};
++    kernel().callbacks[kPowerCbUid + 1] = Callback{"other", slot_address(6), 0u, starter, 0u, 0u, false};
++    check(kernel().register_power_callback(-1, kPowerCbUid) == 0, "the first free slot is 0");
++    check(kernel().register_power_callback(3, kPowerCbUid) == 3, "a slot can be asked for");
++    check(kernel().register_power_callback(16, kPowerCbUid) == -1 && kernel().register_power_callback(-2, kPowerCbUid) == -1, "slots out of range are refused");
++    check(kernel().unregister_power_callback(0) && !kernel().unregister_power_callback(0), "a slot is dropped once");
++    check(kernel().power_callback_count() == 1u, "one callback is registered");
++    f.start(starter);
++    f.run();
++    // 1: nothing before the first sleep. 0xCB 2: delivered after the sleep. 3: nothing more when nothing happened. Two sleeps before the
++    // next check are one callback with the bits added up.
++    log_is({1u, 0xCBu, 2u, 3u, 0xCBu, 4u}, "the callback ran once after a resume, not before, not again");
++    check(g_cb_argument == Kernel::kPowerCbResumeEvent && (g_cb_argument & Kernel::kPowerCbResumeComplete) != 0u, "its argument says the resume is complete");
++    check(g_cb_count == 2u, "two resume notes were folded into the callback that was pending");
++    check(kernel().callbacks[kPowerCbUid + 1].notify_count == 0u, "a callback that is not a power callback was not notified");
++    check(kernel().host_resumes_seen() == 3u, "three resumes seen");
++}
++
++// Without a registered callback a resume only moves the clock; unregistering stops the notes.
++void host_resume_unregistered() {
++    use_clock("realtime");
++    use_fake_clock();
++    Fixture f;
++    const SceUID starter = f.create("starter", 0, 20u);
++    install(f.runtime, 0, Code().host_sleep(0u, 1000000u).delay(1000u).deliver().log(1u).stop());
++    install(f.runtime, 6, Code().log(0xCBu));
++    kernel().callbacks[kPowerCbUid] = Callback{"power", slot_address(6), 0u, starter, 0u, 0u, false};
++    check(kernel().register_power_callback(2, kPowerCbUid) == 2, "registered");
++    check(kernel().unregister_power_callback(2), "unregistered");
++    f.start(starter);
++    f.run();
++    log_is({1u}, "no callback after a resume when none is registered");
++}
++
+ struct Scenario {
+     const char *name;
+     void (*run)();
+@@ -591,6 +716,11 @@ const Scenario kScenarios[] = {
+     {"pause scope, realtime clock", &pause_scope_realtime},
+     {"pause from another thread, virtual clock", &pause_other_thread_virtual},
+     {"pause from another thread, realtime clock", &pause_other_thread_realtime},
++    {"host sleep: resume note only", &host_sleep_resume_only},
++    {"host sleep: suspend and resume notes", &host_sleep_suspend_resume},
++    {"host sleep: no note (control)", &host_sleep_no_note},
++    {"host resume reaches the power callbacks", &host_resume_power_callback},
++    {"host resume with no power callback", &host_resume_unregistered},
+ };
+ constexpr std::size_t kScenarioCount = sizeof(kScenarios) / sizeof(kScenarios[0]);
+ 
+-- 
+2.54.0
+

@@ -50,6 +50,7 @@ struct Audio {
     RateControl rate;                // follows it
     AudioSource source = nullptr;    // pull mode: the pump takes its source frames from here instead of the ring (set before audio_open)
     int16_t* out[2] = {nullptr, nullptr}; // ping-pong PCM buffers (grain * 2 each) so CPU never overwrites live DMA
+    int16_t* silent = nullptr;            // dedicated zeroed grain buffer for post-resume port probe
     uint32_t buf_idx = 0;                 // active CPU buffer index; toggled ^= 1 after sceAudioOutOutput
     int16_t* stg = nullptr;          // staging for the resampler (source frames; frame 0 is the history frame), capacity stg_cap
     uint32_t stg_cap = 0, stg_n = 0;
@@ -129,7 +130,17 @@ void check_port_after_resume() {
         return;
     }
     const int rc = sceAudioOutGetRestSample(g.port);
-    if (rc < 0 && retry_on) { reopen_port("the resume", rc); return; }
+    if (rc < 0) {
+        if (retry_on) reopen_port("the resume (rest sample)", rc);
+        return;
+    }
+    if (g.silent) {
+        const int probe_rc = sceAudioOutOutput(g.port, g.silent);
+        if (probe_rc < 0) {
+            if (retry_on) reopen_port("the resume (silent probe)", probe_rc);
+            return;
+        }
+    }
     logf("audio: the port answers after the resume (rest sample %d)", rc);
 }
 
@@ -378,12 +389,13 @@ bool audio_open(const AudioParams& p) {
     g.ring = (int16_t*)memalign(64, (size_t)ring_frames * 4);
     g.out[0] = (int16_t*)memalign(64, (size_t)grain * 4);
     g.out[1] = (int16_t*)memalign(64, (size_t)grain * 4);
+    g.silent = (int16_t*)memalign(64, (size_t)grain * 4);
     g.stg_cap = (uint32_t)grain * 2 + 16;
     g.stg = (int16_t*)memalign(64, (size_t)g.stg_cap * 4);
-    if (!g.ring || !g.out[0] || !g.out[1] || !g.stg) {
+    if (!g.ring || !g.out[0] || !g.out[1] || !g.silent || !g.stg) {
         logf("audio_open: out of memory");
-        free(g.ring); free(g.out[0]); free(g.out[1]); free(g.stg);
-        g.ring = g.out[0] = g.out[1] = g.stg = nullptr;
+        free(g.ring); free(g.out[0]); free(g.out[1]); free(g.silent); free(g.stg);
+        g.ring = g.out[0] = g.out[1] = g.silent = g.stg = nullptr;
         sceAudioOutReleasePort(port);
         g.port = -1;
         return false;
@@ -391,6 +403,7 @@ bool audio_open(const AudioParams& p) {
     memset(g.ring, 0, (size_t)ring_frames * 4);
     memset(g.out[0], 0, (size_t)grain * 4);
     memset(g.out[1], 0, (size_t)grain * 4);
+    memset(g.silent, 0, (size_t)grain * 4);
     memset(g.stg, 0, (size_t)g.stg_cap * 4);
     g.buf_idx = 0;
     g.head = 0; g.tail = 0; g.stg_n = 1; g.phase = 0;   // stg frame 0 is the (silent) history frame of the cubic
@@ -425,8 +438,8 @@ bool audio_open(const AudioParams& p) {
     g.th = thread_start(d);
     if (!g.th) {
         g.run = false;
-        free(g.ring); free(g.out[0]); free(g.out[1]); free(g.stg);
-        g.ring = g.out[0] = g.out[1] = g.stg = nullptr;
+        free(g.ring); free(g.out[0]); free(g.out[1]); free(g.silent); free(g.stg);
+        g.ring = g.out[0] = g.out[1] = g.silent = g.stg = nullptr;
         sceAudioOutReleasePort(port);
         g.port = -1;
         return false;
@@ -444,8 +457,8 @@ void audio_close() {
     thread_join(g.th);
     g.th = nullptr;
     release_port_drained();
-    free(g.ring); free(g.out[0]); free(g.out[1]); free(g.stg);
-    g.ring = g.out[0] = g.out[1] = g.stg = nullptr;
+    free(g.ring); free(g.out[0]); free(g.out[1]); free(g.silent); free(g.stg);
+    g.ring = g.out[0] = g.out[1] = g.silent = g.stg = nullptr;
     g.open = false;
     logf("audio_close: done");
 }

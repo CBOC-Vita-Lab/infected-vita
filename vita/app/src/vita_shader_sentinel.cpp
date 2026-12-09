@@ -14,6 +14,7 @@
 
 #include "platform.h"
 
+#include <psp2/io/fcntl.h>
 #include <vitashark.h>
 
 #include <atomic>
@@ -87,7 +88,7 @@ public:
                 }
             }
             std::fclose(pf);
-            std::remove(pending_path_.c_str());
+            sceIoRemove(pending_path_.c_str());
         }
     }
 
@@ -109,10 +110,16 @@ public:
         std::lock_guard<std::mutex> hold(mtx_);
         if (bad_.find(key) != bad_.end()) return false;
         ++depth_;
-        if (FILE* f = std::fopen(pending_path_.c_str(), "wb")) {
-            std::fprintf(f, "%016llx\n", static_cast<unsigned long long>(key));
-            std::fflush(f);
-            std::fclose(f);
+        sceIoRemove(pending_path_.c_str());
+        const SceUID fd = sceIoOpen(pending_path_.c_str(), SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
+        if (fd >= 0) {
+            char buf[32];
+            const int n = std::snprintf(buf, sizeof(buf), "%016llx\n", static_cast<unsigned long long>(key));
+            if (n > 0) {
+                (void)sceIoWrite(fd, buf, static_cast<SceSize>(n));
+                (void)sceIoSyncByFd(fd, 0);
+            }
+            sceIoClose(fd);
         }
         return true;
     }
@@ -121,7 +128,7 @@ public:
         if (!enabled_.load(std::memory_order_acquire)) return;
         std::lock_guard<std::mutex> hold(mtx_);
         if (depth_ > 0) --depth_;
-        if (depth_ == 0) std::remove(pending_path_.c_str());
+        if (depth_ == 0) sceIoRemove(pending_path_.c_str());
     }
 
 private:

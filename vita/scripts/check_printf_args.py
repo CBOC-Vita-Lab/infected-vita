@@ -7,6 +7,7 @@ vsnprintf, logf, sceClibPrintf, boot_line, etc.
 """
 
 import os
+from pathlib import Path
 import re
 import sys
 
@@ -45,7 +46,11 @@ def scan_files(root_dirs):
     return matches
 
 def main():
-    root_dirs = ["vita", "port"]
+    if len(sys.argv) > 1:
+        root_dirs = sys.argv[1:]
+    else:
+        repo_root = Path(__file__).resolve().parents[2]
+        root_dirs = [str(repo_root / "vita"), str(repo_root / "port")]
     print(f"Scanning directories {root_dirs} for VitaSDK newlib %z format traps (%zu, %zd, etc.)...")
     matches = scan_files(root_dirs)
     

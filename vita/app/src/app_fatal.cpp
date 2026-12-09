@@ -35,7 +35,7 @@ void fatal(const char* title, const std::string& message, bool has_guest_pc, uin
         if (plat::gl_init(p)) ui::init();
     }
     if (plat::gl_is_ready() && plat::gl_is_current_thread()) {
-        ui::message_show(title, body.c_str(), wait ? "Press START to exit.  The details are in ux0:data/infected/log.txt" : "Exiting.");
+        ui::message_show(title, body.c_str(), wait ? "Press START to exit. Log: ux0:data/infected/log.txt" : "Exiting.");
         const uint64_t t0 = plat::now_us();
         for (;;) {
             ui::present();

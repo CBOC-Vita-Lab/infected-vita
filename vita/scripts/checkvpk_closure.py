@@ -287,6 +287,9 @@ def _make_indexed_png(w: int, h: int, color_type: int = 3, bit_depth: int = 8) -
 
 
 def run_selftest() -> None:
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
     from pack_shaders import build_pack_bytes
 
     def build_valid_vpk(path: Path, overrides: Optional[Dict[str, Optional[bytes]]] = None) -> None:

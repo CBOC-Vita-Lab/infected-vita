@@ -392,6 +392,8 @@ uint64_t power_tick_count() { return 0; }
 void power_set_keep_awake_mode(KeepAwakeMode) {}
 void power_poll_events() {}
 void resume_handler_add(ResumeHandler) {}
+void resume_early_handler_add(ResumeHandler) {}
+void suspend_handler_add(ResumeHandler) {}
 void power_callbacks_start() {}
 PowerStats power_stats() { return PowerStats(); }
 bool thread_set_priority(Thread*, int) { return true; }   // no-op on the desktop

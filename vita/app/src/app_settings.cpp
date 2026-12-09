@@ -47,13 +47,13 @@ void apply() {
             if (want != 444 && measured >= want - want / 20) {
                 plat::logf("settings: the ARM clock runs at %d MHz (measured; PSVshellPlus profile)", measured);
             } else if (want != 444 && !installed) {
-                port::set_cpu_clock_reason("500 needs PSVshellPlus", "500 MHz needs PSVshellPlus (see INSTALL.md). The game stays at 444 MHz.");
+                port::set_cpu_clock_reason("needs PSVshellPlus", "500 MHz needs PSVshellPlus. Staying at 444 MHz.");
                 plat::logf("settings: the ARM clock stays at %d MHz measured: 500 MHz needs PSVshellPlus, which is not installed", measured);
             } else if (want != 444 && written == 1) {
-                port::set_cpu_clock_reason("500 from the next start", "500 MHz from the next start (PSVshellPlus applies its profile when the game starts).");
+                port::set_cpu_clock_reason("500 next", "500 MHz applies on next launch (PSVshellPlus).");
                 plat::logf("settings: 500 MHz from the next start (the PSVshellPlus profile was written; the clock measures %d MHz now)", measured);
             } else if (want != 444 && written == -1) {
-                port::set_cpu_clock_reason("your PSVshell profile", "The game found a PSVshellPlus profile of your own for it and left it alone.");
+                port::set_cpu_clock_reason("custom profile", "Custom PSVshellPlus profile found; left as-is.");
                 plat::logf("settings: the ARM clock stays at %d MHz measured: the PSVshellPlus profile for this game is the player's own", measured);
             } else if (want != 444) {
                 plat::logf("settings: the ARM clock stays at %d MHz measured (PSVshellPlus profile: %s)", measured, written < 0 ? "could not be written" : "in place, applied at the next start");

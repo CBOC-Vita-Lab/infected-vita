@@ -157,6 +157,8 @@ void apply_config_defaults() {
     app::config_default("GL_COMPACT_VERTICES", "1");
     app::config_default("GL_GPU_SKIN", "1");
     app::config_default("GL_STATIC_VBO", "1");
+    app::config_default("GL_HD_RELEASE_BATCH", "8");
+    app::config_default("GL_STATIC_UPLOAD_BUDGET", "24");
     // Forward explicit config.txt gl_msaa= override into GlRenderer so selective per-FBO MSAA honours it.
     if (const char* msaa = app::cfg_get("gl_msaa"); msaa != nullptr && *msaa != '\0')
         app::config_default("GL_MSAA_OVERRIDE", msaa);
@@ -171,7 +173,7 @@ plat::GlParams gl_params_from_config(bool safe_mode) {
     p.direct_fbo0_msaa = !safe_mode && app::cfg_bool("gl_direct_fbo0", true);
     p.vsync = app::settings::vsync();           // gl_vsync= in config.txt, else perf.frame_cap (off = not synchronised)
     p.display_buffers = (int)app::cfg_int("gl_buffers", 3);
-    p.ram_pool_mib = (int)app::cfg_int("gl_ram_pool_mib", 40);
+    p.ram_pool_mib = (int)app::cfg_int("gl_ram_pool_mib", 32);
     p.cdram_pool_mib = (int)app::cfg_int("gl_cdram_pool_mib", -1);
     p.circular_pool_mib = (int)app::cfg_int("gl_circular_pool_mib", 16);
     p.vdm_ring_kib = (int)app::cfg_int("gl_vdm_kib", 256);
@@ -288,10 +290,10 @@ int main(int, char**) {
     }
 
     if (!safe_mode && app::cfg_bool("rend_arena", true)) {
-        const size_t walker_bytes = (size_t)app::cfg_int("rend_arena_walker_kib", 16384) * 1024u;
+        const size_t walker_bytes = (size_t)app::cfg_int("rend_arena_walker_kib", 10240) * 1024u;
         const size_t default_decode_kib = app::cfg_bool("ge_core3_pipe", false) ? 8192u : 0u;
         const size_t decode_bytes = (size_t)app::cfg_int("rend_arena_decode_kib", (int)default_decode_kib) * 1024u;
-        const size_t gl_bytes = (size_t)app::cfg_int("rend_arena_gl_kib", 4096) * 1024u;
+        const size_t gl_bytes = (size_t)app::cfg_int("rend_arena_gl_kib", 12288) * 1024u;
         const int ok = infected_rend_arena_init3(walker_bytes, decode_bytes, gl_bytes);
         plat::logf("rend_arena: %s (walker %u KiB, decode %u KiB, gl %u KiB)", ok ? "on" : "failed",
                    (unsigned)(walker_bytes / 1024u), (unsigned)(decode_bytes / 1024u), (unsigned)(gl_bytes / 1024u));
@@ -612,7 +614,7 @@ int main(int, char**) {
         app::ui::loading_phase("Starting the game", 0.95f, 0.995f, false, 12.0f);
         app::ui::boot_line("Starting the game (%s)", portablekit::kernel().realtime() ? "realtime clock" : "virtual clock");
         plat::logf("%s", app::memory_line().c_str());
-        plat::log_flush();
+        plat::log_request_flush();
 
         // ---- run: the guest on core 0, the GE list walk + GL submission on core 1 (this thread owns the GL context);
         // perf.threaded_renderer=off (settings.txt) or threaded_renderer=0 (config.txt) runs everything on this thread as before.

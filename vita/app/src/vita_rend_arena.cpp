@@ -65,13 +65,12 @@ struct Node {
     Node* next;
 };
 
-struct SlabArena {
+struct alignas(64) SlabArena {
     uint8_t* base = nullptr;
     uint8_t* top = nullptr;
     uint8_t* end = nullptr;
     Node* free_list[kClasses] = {};
     std::atomic<Node*> remote_free[kClasses] = {};
-    std::atomic<uintptr_t> owner_tp{0};
     int bypass_depth = 0;
     uint32_t allocs = 0;
     std::atomic<uint32_t> fallbacks{0};
@@ -88,16 +87,11 @@ struct SlabArena {
     }
 
     static inline int cls_for(size_t n) noexcept {
-        if (n <= 64u) {
-            if (n <= 16u) return 0;
-            if (n <= 32u) return 1;
-            if (n <= 48u) return 2;
-            return 3;
-        }
-        for (int c = 4; c < kClasses; ++c) {
-            if (n <= kSize[c]) return c;
-        }
-        return -1;
+        if (n <= 64u) return (n <= 16u) ? 0 : static_cast<int>((n - 1u) >> 4);
+        if (n > 262144u) return -1;
+        const uint32_t x = static_cast<uint32_t>(n - 1u);
+        const int b = 31 - __builtin_clz(x);
+        return (b << 1) - 8 + static_cast<int>((x >> (b - 1)) & 1u);
     }
 
     inline void drain_remote_class(int c) noexcept {
@@ -130,7 +124,7 @@ struct SlabArena {
             auto* h = reinterpret_cast<Hdr*>(reinterpret_cast<uint8_t*>(f) - sizeof(Hdr));
             h->cls = static_cast<uint8_t>(c);
             h->owner = id;
-            __atomic_store_n(&h->magic, kMagic, __ATOMIC_RELEASE);
+            __atomic_store_n(&h->magic, kMagic, __ATOMIC_RELAXED);
             p = f;
         } else {
             const size_t need = sizeof(Hdr) + kSize[c];
@@ -157,7 +151,7 @@ struct SlabArena {
                 h0->cls = static_cast<uint8_t>(c);
                 h0->owner = id;
                 h0->pad = 0;
-                __atomic_store_n(&h0->magic, kMagic, __ATOMIC_RELEASE);
+                __atomic_store_n(&h0->magic, kMagic, __ATOMIC_RELAXED);
                 p = h0 + 1;
                 q += need;
                 while (static_cast<size_t>(qend - q) >= need) {
@@ -181,7 +175,7 @@ struct SlabArena {
             h->cls = static_cast<uint8_t>(c);
             h->owner = id;
             h->pad = 0;
-            __atomic_store_n(&h->magic, kMagic, __ATOMIC_RELEASE);
+            __atomic_store_n(&h->magic, kMagic, __ATOMIC_RELAXED);
             p = h + 1;
         }
         ++allocs;
@@ -211,6 +205,7 @@ SlabArena g_arenas[kNumOwners];
 SlabArena& g_walker_arena = g_arenas[0];
 SlabArena& g_gl_arena = g_arenas[1];
 SlabArena& g_decode_arena = g_arenas[2];
+alignas(64) std::atomic<uintptr_t> g_owner_tp[kNumOwners] = {};
 
 uintptr_t g_slab_base = 0;
 uintptr_t g_slab_size = 0;
@@ -242,9 +237,9 @@ inline SlabArena* current_owner_arena() noexcept {
     if (__builtin_expect(g_enabled.load(std::memory_order_relaxed) == 0, 0)) return nullptr;
     const uintptr_t tp = read_tpidruro();
     if (tp == 0u) return nullptr;
-    if (tp == g_walker_arena.owner_tp.load(std::memory_order_relaxed)) return &g_walker_arena;
-    if (tp == g_decode_arena.owner_tp.load(std::memory_order_relaxed)) return &g_decode_arena;
-    if (tp == g_gl_arena.owner_tp.load(std::memory_order_relaxed)) return &g_gl_arena;
+    if (tp == g_owner_tp[0].load(std::memory_order_relaxed)) return &g_walker_arena;
+    if (tp == g_owner_tp[2].load(std::memory_order_relaxed)) return &g_decode_arena;
+    if (tp == g_owner_tp[1].load(std::memory_order_relaxed)) return &g_gl_arena;
     return nullptr;
 }
 
@@ -358,29 +353,29 @@ void infected_rend_arena_set_enabled(int enabled) {
 
 void infected_rend_arena_register_walker(void) {
     const uintptr_t tp = read_tpidruro();
-    if (tp && g_walker_arena.base) g_walker_arena.owner_tp.store(tp, std::memory_order_release);
+    if (tp && g_walker_arena.base) g_owner_tp[0].store(tp, std::memory_order_release);
 }
 
 void infected_rend_arena_unregister_walker(void) {
-    g_walker_arena.owner_tp.store(0, std::memory_order_release);
+    g_owner_tp[0].store(0, std::memory_order_release);
 }
 
 void infected_rend_arena_register_decode(void) {
     const uintptr_t tp = read_tpidruro();
-    if (tp && g_decode_arena.base) g_decode_arena.owner_tp.store(tp, std::memory_order_release);
+    if (tp && g_decode_arena.base) g_owner_tp[2].store(tp, std::memory_order_release);
 }
 
 void infected_rend_arena_unregister_decode(void) {
-    g_decode_arena.owner_tp.store(0, std::memory_order_release);
+    g_owner_tp[2].store(0, std::memory_order_release);
 }
 
 void infected_rend_arena_register_gl(void) {
     const uintptr_t tp = read_tpidruro();
-    if (tp && g_gl_arena.base) g_gl_arena.owner_tp.store(tp, std::memory_order_release);
+    if (tp && g_gl_arena.base) g_owner_tp[1].store(tp, std::memory_order_release);
 }
 
 void infected_rend_arena_unregister_gl(void) {
-    g_gl_arena.owner_tp.store(0, std::memory_order_release);
+    g_owner_tp[1].store(0, std::memory_order_release);
 }
 
 void infected_rend_arena_stats(struct InfectedArenaStats* out) {
@@ -423,7 +418,7 @@ void __wrap_free(void* ptr) {
         if (owner >= kNumOwners || cls >= kClasses) return;
         SlabArena& a = g_arenas[owner];
         const uintptr_t tp = read_tpidruro();
-        a.free_block(ptr, cls, tp != 0u && tp == a.owner_tp.load(std::memory_order_relaxed));
+        a.free_block(ptr, cls, tp != 0u && tp == g_owner_tp[owner].load(std::memory_order_relaxed));
         return;
     }
     __real_free(ptr);

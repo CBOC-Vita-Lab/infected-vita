@@ -1263,7 +1263,6 @@ SceCtrlPortInfo g_port_info{};
 uint64_t g_port_info_us = 0;
 bool g_port_info_ok = false;
 int g_last_active_port = -1;
-bool g_virt_ext_triggers = false;
 
 bool ctrl_has_input(const SceCtrlData& d) {
     auto stick_moved = [](uint8_t v) { return v > 148 || v < 108; };  // |v - 128| > 20
@@ -1306,11 +1305,11 @@ void poll_rear_touch(uint64_t now, bool* rear_left, bool* rear_right) {
         g_back_touch_valid = (g_back_touch_rc >= 0);
     }
     if (g_back_touch_rc < 1) return;
-    // Standard 1920 x 1088 back touch coordinates: upper-inner left & right zones avoid accidental palm grips.
+    // Standard 1920 x 1088 back touch coordinates: upper-inner/middle left & right zones avoid accidental palm grips.
     for (unsigned i = 0; i < g_back_touch_data.reportNum && i < SCE_TOUCH_MAX_REPORT; ++i) {
         const int x = g_back_touch_data.report[i].x;
         const int y = g_back_touch_data.report[i].y;
-        if (y >= 100 && y <= 660) {
+        if (y >= 100 && y <= 820) {
             if (x >= 180 && x <= 860) *rear_left = true;
             if (x >= 1060 && x <= 1740) *rear_right = true;
         }
@@ -1348,11 +1347,12 @@ bool pad_poll(PadState* out) {
     int active_port = -1;
 
     if (g_port_info_ok) {
-        // Poll any connected DS3/DS4 on ports 1..4 alongside handheld port 0 so ds4vita is never starved.
+        // Poll any connected DS3/DS4/VIRT on ports 1..4 alongside port 0 so ds4vita / MiniVitaTV is never starved by idle port 0.
         SceCtrlData polled[5]{};
         bool valid[5]{};
         for (int p = 1; p <= 4; ++p) {
-            if (g_port_info.port[p] == SCE_CTRL_TYPE_DS3 || g_port_info.port[p] == SCE_CTRL_TYPE_DS4) {
+            if (g_port_info.port[p] == SCE_CTRL_TYPE_DS3 || g_port_info.port[p] == SCE_CTRL_TYPE_DS4 ||
+                g_port_info.port[p] == SCE_CTRL_TYPE_VIRT) {
                 if (sceCtrlPeekBufferPositive2(p, &polled[p], 1) > 0) {
                     valid[p] = true;
                     if (!got && ctrl_has_input(polled[p])) {
@@ -1366,7 +1366,8 @@ bool pad_poll(PadState* out) {
         }
         if (!got && (g_port_info.port[0] == SCE_CTRL_TYPE_PHY ||
                      g_port_info.port[0] == SCE_CTRL_TYPE_DS3 ||
-                     g_port_info.port[0] == SCE_CTRL_TYPE_DS4)) {
+                     g_port_info.port[0] == SCE_CTRL_TYPE_DS4 ||
+                     g_port_info.port[0] == SCE_CTRL_TYPE_VIRT)) {
             if (sceCtrlPeekBufferPositive2(0, &polled[0], 1) > 0) {
                 valid[0] = true;
                 if (ctrl_has_input(polled[0])) {
@@ -1448,17 +1449,10 @@ bool pad_poll(PadState* out) {
     if (g_port_info_ok && active_port >= 0 && active_port <= 4) {
         port_type = g_port_info.port[active_port];
     }
-    if (port_type == SCE_CTRL_TYPE_VIRT) {
-        if (d.lt >= 64 || d.rt >= 64) g_virt_ext_triggers = true;
-    } else {
-        g_virt_ext_triggers = false;
-    }
-    // Never treat SCE_CTRL_L1/SCE_CTRL_R1 on SCE_CTRL_TYPE_VIRT as a 4-trigger DS3/DS4:
-    // sceCtrlPeekBufferPositive2 reports handheld Vita L/R as SCE_CTRL_L1/SCE_CTRL_R1, so
-    // virtual-pad plugins spoofing port 0 as VIRT would otherwise route handheld R to Viral
-    // Gun (Square) instead of Primary Fire (Cross).
+    // Never treat port 0 SCE_CTRL_TYPE_VIRT (reVita on handheld Vita) as 4-trigger DS3/DS4:
+    // handheld L/R share SCE_CTRL_L1/R1, so ext_triggers is only true for real DS3/DS4 or external ports 1..4 VIRT.
     const bool ext_triggers = (port_type == SCE_CTRL_TYPE_DS3 || port_type == SCE_CTRL_TYPE_DS4 ||
-                               (port_type == SCE_CTRL_TYPE_VIRT && g_virt_ext_triggers));
+                               (port_type == SCE_CTRL_TYPE_VIRT && active_port >= 1 && active_port <= 4));
     out->has_ext_triggers = ext_triggers;
     out->lt = d.lt;
     out->rt = d.rt;
@@ -1467,8 +1461,8 @@ bool pad_poll(PadState* out) {
     uint32_t b = d.buttons & (PAD_SELECT | PAD_START | PAD_UP | PAD_RIGHT | PAD_DOWN | PAD_LEFT |
                               PAD_TRIANGLE | PAD_CIRCLE | PAD_CROSS | PAD_SQUARE);
     if (ext_triggers) {
-        // On DS3/DS4 via sceCtrlPeekBufferPositive2, L1/R1 are bumpers and L2/R2 (which share 0x100/0x200 with
-        // handheld LTRIGGER/RTRIGGER) are triggers. Keep L1/R1 and L2/R2 distinct.
+        // On DS3/DS4 (or external VIRT on ports 1..4) via sceCtrlPeekBufferPositive2, L1/R1 are bumpers and L2/R2
+        // (which share 0x100/0x200 with handheld LTRIGGER/RTRIGGER) are triggers. Keep L1/R1 and L2/R2 distinct.
         if (d.buttons & SCE_CTRL_L1) b |= PAD_LTRIGGER;
         if (d.buttons & SCE_CTRL_R1) b |= PAD_RTRIGGER;
         if ((d.buttons & SCE_CTRL_L2) || d.lt >= 64) b |= PAD_L2;
@@ -1476,6 +1470,10 @@ bool pad_poll(PadState* out) {
     } else {
         if (d.buttons & (SCE_CTRL_LTRIGGER | SCE_CTRL_L1)) b |= PAD_LTRIGGER;
         if (d.buttons & (SCE_CTRL_RTRIGGER | SCE_CTRL_R1)) b |= PAD_RTRIGGER;
+        if (port_type == SCE_CTRL_TYPE_VIRT) {
+            if (d.lt >= 64) b |= PAD_L2;
+            if (d.rt >= 64) b |= PAD_R2;
+        }
         poll_rear_touch(poll_us, &out->rear_left, &out->rear_right);
     }
     if (d.buttons & SCE_CTRL_L3) b |= PAD_L3;
@@ -1508,7 +1506,10 @@ bool touch_corner_tap() {
         g_touch_stamp_us = now;
         g_touch_valid = (g_touch_rc >= 0);
     }
-    if (g_touch_rc < 1) return false;
+    if (g_touch_rc < 1) {
+        g_touch_down_before = false;
+        return false;
+    }
     bool in_corner = false;
     for (unsigned i = 0; i < g_touch_data.reportNum && i < SCE_TOUCH_MAX_REPORT; ++i)
         if (g_touch_data.report[i].x >= 1920 - 310 && g_touch_data.report[i].y < 220) in_corner = true;
@@ -1660,6 +1661,16 @@ void resume_handler_add(ResumeHandler h) {
     for (int i = 0; i < kMaxResumeHandlers; i++)
         if (!g_resume_handlers[i]) { g_resume_handlers[i] = h; return; }
 }
+static ResumeHandler g_resume_early_handlers[kMaxResumeHandlers];
+static ResumeHandler g_suspend_handlers[kMaxResumeHandlers];
+void resume_early_handler_add(ResumeHandler h) {
+    for (int i = 0; i < kMaxResumeHandlers; i++)
+        if (!g_resume_early_handlers[i]) { g_resume_early_handlers[i] = h; return; }
+}
+void suspend_handler_add(ResumeHandler h) {
+    for (int i = 0; i < kMaxResumeHandlers; i++)
+        if (!g_suspend_handlers[i]) { g_suspend_handlers[i] = h; return; }
+}
 PowerStats power_stats() {
     PowerStats p;
     p.suspends = g_suspends.load();
@@ -1722,7 +1733,10 @@ void power_poll_events() {
     if (g_pending_suspend.exchange(false, std::memory_order_acq_rel)) {
         const uint32_t bits = g_pending_suspend_bits.load(std::memory_order_relaxed);
         const uint32_t n = ++g_suspends;
+        g_last_resume_us.store(0, std::memory_order_relaxed);
         logf("suspend %u: power callback 0x%08X", (unsigned)n, (unsigned)bits);
+        for (int i = 0; i < kMaxResumeHandlers; i++)
+            if (g_suspend_handlers[i]) g_suspend_handlers[i]();
     }
     if (g_pending_resume.exchange(false, std::memory_order_acq_rel)) {
         const uint32_t bits = g_pending_resume_bits.load(std::memory_order_relaxed);
@@ -1733,6 +1747,8 @@ void power_poll_events() {
         if (last == 0 || now - last > 3000000u) {
             g_last_resume_us.store(now, std::memory_order_relaxed);
             logf("resume: power callback 0x%08X", (unsigned)bits);
+            for (int i = 0; i < kMaxResumeHandlers; i++)   // the guest's clock and power callbacks: before the settle time of do_resume()
+                if (g_resume_early_handlers[i]) g_resume_early_handlers[i]();
             do_resume();
         }
     }

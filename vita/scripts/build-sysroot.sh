@@ -29,7 +29,7 @@ if ! have libSceShaccCgExt.a; then
   rm -rf build/shaccgext && mkdir -p build/shaccgext
   (cd build/shaccgext
    nice -n 10 cmake -S ../../third_party/SceShaccCgExt -B . -DCMAKE_TOOLCHAIN_FILE="$VITASDK/share/vita.toolchain.cmake" \
-       -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS="-std=gnu17 -I$VITA_SYSROOT/include" -DCMAKE_CXX_FLAGS="-I$VITA_SYSROOT/include" > /dev/null
+       -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS="-std=gnu17 -I\"$VITA_SYSROOT/include\"" -DCMAKE_CXX_FLAGS="-I\"$VITA_SYSROOT/include\"" > /dev/null
    nice -n 10 make -j2 > /dev/null
    cp libSceShaccCgExt.a "$VITA_SYSROOT/lib/" && cp ../../third_party/SceShaccCgExt/include/shacccg_ext.h "$VITA_SYSROOT/include/")
 fi
@@ -38,7 +38,7 @@ fi
 if ! have libvitashark.a; then
   echo "== vitaShaRK"
   (cd third_party/vitaShaRK
-   nice -n 10 make CFLAGS="-g -Wl,-q -O2 -ffast-math -mtune=cortex-a9 -mfpu=neon -ftree-vectorize -std=gnu17 -I$VITA_SYSROOT/include" > /dev/null
+   nice -n 10 make CFLAGS="-g -Wl,-q -O2 -ffast-math -mtune=cortex-a9 -mfpu=neon -ftree-vectorize -std=gnu17 -I\"$VITA_SYSROOT/include\"" > /dev/null
    cp libvitashark.a "$VITA_SYSROOT/lib/" && cp source/vitashark.h "$VITA_SYSROOT/include/")
 fi
 

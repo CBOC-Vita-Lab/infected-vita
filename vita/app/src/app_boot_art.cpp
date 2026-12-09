@@ -2,6 +2,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <exception>
 #include <filesystem>
@@ -20,13 +21,97 @@ namespace app::boot_art {
 namespace {
 
 constexpr const char* kCache = "art/boot_art.bin";
+constexpr const char* kPlateCache = "art/boot_plate.bin";
 constexpr const char* kIsoStamp = "art/boot_art.iso";
 constexpr const char* kBundled = "sce_sys/livearea/contents/bg.png";   // the package's LiveArea background (840x500)
 constexpr size_t kMaxPng = 2u << 20;   // PIC1 is about 100-300 KiB on a PSP disc; anything over 2 MiB is not one
+constexpr char kPlateMagic[4] = {'I', 'B', 'P', '1'};
+constexpr uint32_t kPlateVersion = 1u;
+
+struct PlateHeader {
+    char magic[4];
+    uint32_t version;
+    uint32_t key;
+    int32_t logo_bottom;
+    uint32_t width;
+    uint32_t height;
+};
+static_assert(sizeof(PlateHeader) == 24u, "PlateHeader layout");
 
 uint32_t g_shown_key = 0;
 bool g_shown = false;
 bool g_shown_cached = false;   // the cache file holds what is shown (false: shown from the disc before the title's data folder was known, or the bundled art)
+
+bool read_art_cache_key(uint32_t* out_key) {
+    plat::File* f = plat::file_open(plat::Root::Data, kCache, plat::FileMode::Read);
+    if (!f) return false;
+    uint8_t hdr[8]{};
+    const size_t got = plat::file_read(f, hdr, sizeof(hdr));
+    plat::file_close(f);
+    if (got != sizeof(hdr) || memcmp(hdr, "IBA1", 4) != 0) return false;
+    *out_key = static_cast<uint32_t>(hdr[4]) | (static_cast<uint32_t>(hdr[5]) << 8) |
+               (static_cast<uint32_t>(hdr[6]) << 16) | (static_cast<uint32_t>(hdr[7]) << 24);
+    return true;
+}
+
+void write_plate_cache(uint32_t key, int logo_bottom, const std::vector<uint32_t>& plate) {
+    namespace lo = portablekit::loading;
+    if (plate.size() != static_cast<size_t>(lo::kW) * static_cast<size_t>(lo::kH)) return;
+    plat::dir_make(plat::Root::Data, "art");
+    plat::File* f = plat::file_open(plat::Root::Data, kPlateCache, plat::FileMode::WriteTruncate, 65536);
+    if (!f) return;
+    PlateHeader hdr{};
+    memcpy(hdr.magic, kPlateMagic, 4);
+    hdr.version = kPlateVersion;
+    hdr.key = key;
+    hdr.logo_bottom = static_cast<int32_t>(logo_bottom);
+    hdr.width = static_cast<uint32_t>(lo::kW);
+    hdr.height = static_cast<uint32_t>(lo::kH);
+    const size_t px_bytes = plate.size() * sizeof(uint32_t);
+    const bool ok = (plat::file_write(f, &hdr, sizeof(hdr)) == sizeof(hdr)) &&
+                    (plat::file_write(f, plate.data(), px_bytes) == px_bytes) &&
+                    plat::file_flush(f);
+    plat::file_close(f);
+    if (!ok) plat::file_remove(plat::Root::Data, kPlateCache);
+}
+
+bool load_plate_cache() {
+    namespace lo = portablekit::loading;
+    plat::File* f = plat::file_open(plat::Root::Data, kPlateCache, plat::FileMode::Read);
+    if (!f) return false;
+    const size_t px_count = static_cast<size_t>(lo::kW) * static_cast<size_t>(lo::kH);
+    const size_t px_bytes = px_count * sizeof(uint32_t);
+    const int64_t expected_size = static_cast<int64_t>(sizeof(PlateHeader) + px_bytes);
+    if (plat::file_size(f) != expected_size) {
+        plat::file_close(f);
+        return false;
+    }
+    PlateHeader hdr{};
+    if (plat::file_read(f, &hdr, sizeof(hdr)) != sizeof(hdr) ||
+        memcmp(hdr.magic, kPlateMagic, 4) != 0 ||
+        hdr.version != kPlateVersion ||
+        hdr.width != static_cast<uint32_t>(lo::kW) ||
+        hdr.height != static_cast<uint32_t>(lo::kH) ||
+        hdr.logo_bottom < 0 || hdr.logo_bottom > lo::kH) {
+        plat::file_close(f);
+        return false;
+    }
+    uint32_t art_key = 0;
+    if (read_art_cache_key(&art_key) && art_key != hdr.key) {
+        plat::file_close(f);
+        return false;
+    }
+    std::vector<uint32_t> plate(px_count);
+    const size_t got = plat::file_read(f, plate.data(), px_bytes);
+    plat::file_close(f);
+    if (got != px_bytes) return false;
+    ui::set_art(std::move(plate), lo::kW, lo::kH, static_cast<int>(hdr.logo_bottom));
+    g_shown = true;
+    g_shown_key = hdr.key;
+    g_shown_cached = true;
+    plat::logf("boot art: pre-baked plate from %s (%dx%d)", kPlateCache, lo::kW, lo::kH);
+    return true;
+}
 
 bool iso_stamp_matches(uint64_t iso_size, int64_t iso_mtime, uint32_t key) {
     void* data = nullptr;
@@ -72,7 +157,9 @@ void show(const Art& art) {
     const lo::ImageView bg{art.bg.px.data(), art.bg.w, art.bg.h};
     const lo::ImageView icon{art.logo.px.data(), art.logo.w, art.logo.h};
     if (lo::make_plate(bg, icon, lo::ImageView{}, &plate, &source)) {
-        ui::set_art(std::move(plate), lo::kW, lo::kH, source == lo::PlateSource::Pic1 && !art.logo.empty() ? 24 + art.logo.h : 0);
+        const int bottom = (source == lo::PlateSource::Pic1 && !art.logo.empty()) ? (24 + art.logo.h) : 0;
+        write_plate_cache(art.key, bottom, plate);
+        ui::set_art(std::move(plate), lo::kW, lo::kH, bottom);
     } else {
         Image screen;
         int bottom = 0;
@@ -93,6 +180,7 @@ void load_cached() {
         plat::logf("boot art: off (ui_boot_art=0)");
         return;
     }
+    if (load_plate_cache()) return;
     void* data = nullptr;
     size_t size = 0;
     if (!plat::file_read_all(plat::Root::Data, kCache, &data, &size)) {   // the first start: the disc has to be read first
