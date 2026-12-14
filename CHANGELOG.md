@@ -2,7 +2,7 @@
 
 ## Version 2.1 — Hardware-Verified (December 2026)
 
-**Controls reliability fixes, 44% faster warm boots, zero-fallback arena & crash elimination, full real-Vita GCC 15 PGO across the app/PortableKit/`vitaGL`, 264 harvested shaders (`0` runtime compiles), and verified Stock-Vita (`444 MHz`, no Core 3) & Heavy Horde `200%` stability (`8/8` hardware runs, `psp2core delta = 0`).**
+**Controls reliability fixes, 44% faster warm boots, zero-fallback arena & crash elimination, full real-Vita GCC 15 PGO across the app/PortableKit/`vitaGL`, 264 harvested shaders (`0` runtime compiles), and verified Stock-Vita (`444 MHz`, no Core 3) & Heavy Horde `200%` stability (`9/9` hardware runs, `psp2core delta = 0`).**
 
 ### Real-Vita Hardware Highlights (`dist/2.1-ready/infected-aot-v2.1.vpk`)
 - **Warm Boot Cut by 44% (`4.72 s -> 2.63 s`):** Direct `USER_RW` AOT reload (`1,001 ms -> 696 ms`), lazy `SceShaccCg` (`libshacccg.suprx` skipped completely on warm boots), pre-baked `boot_plate.bin`, and `264`-shader `VGXPACK1` (`142 ms` RAM load).
