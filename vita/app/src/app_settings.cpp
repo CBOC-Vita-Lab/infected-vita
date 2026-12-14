@@ -80,61 +80,89 @@ void apply() {
 }  // namespace
 
 void init() {
-    // The Vita's own defaults (one list for the app and the replayer, PortableKit's apply_vita_defaults): the renderer thread split in
-    // two (mission 1: 29-31 fps against 25 with one renderer thread), 30 frames a second (the game's own rate; a steady 30 looks smoother
-    // than 27-34), the CPU at 500 MHz (12 % more cycles for all three threads; the app keeps 444 when the system refuses, and the menu's
-    // "CPU clock" row goes back to 444 for a cooler console) and anti-aliasing Auto (FXAA while the renderer has room for it).
+    // The Vita's own defaults (PortableKit's apply_vita_defaults plus Infected's Direct FBO 0 MSAA 2x default):
+    // split renderer across 4 cores, 60 fps cap, 500 MHz CPU clock (falls back cleanly to 444 MHz without
+    // PSVshellPlus), and 2x hardware MSAA directly on Display FBO 0 (1 GXM scene, 54-59 fps).
     // A settings.txt that names a value keeps it.
     port::apply_vita_defaults(port::settings());
+    port::settings().set_platform_default(port::Key::GfxAntialiasing, "msaa2");
     portablekit::overlay_host::init_settings();   // the data root comes from INFECTED_DATA_DIR (ux0:data/infected/)
-    // The menu writes every row to settings.txt, so a console that has used the menu holds perf.cpu_clock=444, the old default,
-    // and 444 would win over the new default for good. Once (the marker file records it), that 444 becomes 500; a 444 chosen
-    // afterwards in the menu stays. A config.txt override is left alone.
-    // Consolidate the three legacy .done stat checks behind a single fast-check marker (migrations_v2.done) on warm boots.
-    if (!plat::file_exists(plat::Root::Data, "migrations_v2.done")) {
+    // One-time migrations for older settings.txt files (v1.0/v1.1/v2.0), consolidated behind a single
+    // fast-check marker (migrations_v21.done) so warm boots pay only one stat().
+    if (!plat::file_exists(plat::Root::Data, "migrations_v21.done")) {
         bool all_done = true;
-        if (!plat::file_exists(plat::Root::Data, "cpu_clock_500.done")) {
-            port::Settings& s = port::settings();
-            bool ok = true;
-            if (!s.overridden(port::Key::PerfCpuClock) && s.index(port::Key::PerfCpuClock) == 0u) {
-                s.set(port::Key::PerfCpuClock, "500");
-                ok = s.save();
-                plat::logf("settings: perf.cpu_clock 444 in settings.txt was the old default; it is now 500 MHz (%s)",
-                           ok ? "saved" : "NOT saved");
+        if (!plat::file_exists(plat::Root::Data, "migrations_v2.done")) {
+            if (!plat::file_exists(plat::Root::Data, "cpu_clock_500.done")) {
+                port::Settings& s = port::settings();
+                bool ok = true;
+                if (!s.overridden(port::Key::PerfCpuClock) && s.index(port::Key::PerfCpuClock) == 0u) {
+                    s.set(port::Key::PerfCpuClock, "500");
+                    ok = s.save();
+                    plat::logf("settings: perf.cpu_clock 444 in settings.txt was the old default; it is now 500 MHz (%s)",
+                               ok ? "saved" : "NOT saved");
+                }
+                if (ok) ok = plat::file_write_all(plat::Root::Data, "cpu_clock_500.done", "1\n", 2);
+                if (!ok) all_done = false;
             }
-            if (ok) ok = plat::file_write_all(plat::Root::Data, "cpu_clock_500.done", "1\n", 2);
-            if (!ok) all_done = false;
+            // 60 fps is the new default; run BEFORE AA migration so untouched 30 fps settings.txt files match defaults.
+            if (!plat::file_exists(plat::Root::Data, "frame_cap_60.done")) {
+                port::Settings& s = port::settings();
+                bool ok = true;
+                if (!s.overridden(port::Key::PerfFrameCap) && s.index(port::Key::PerfFrameCap) == 1u) {
+                    s.set(port::Key::PerfFrameCap, "60");
+                    ok = s.save();
+                    plat::logf("settings: perf.frame_cap 30 in settings.txt was the old default; it is now 60 fps (%s)",
+                               ok ? "saved" : "NOT saved");
+                }
+                if (ok) ok = plat::file_write_all(plat::Root::Data, "frame_cap_60.done", "1\n", 2);
+                if (!ok) all_done = false;
+            }
+            if (!plat::file_exists(plat::Root::Data, "aa_auto.done")) {
+                port::Settings& s = port::settings();
+                bool ok = true;
+                if (s.adopt_auto_antialiasing()) {
+                    ok = s.save();
+                    plat::logf("settings: gfx.antialiasing off in settings.txt was the old default; it is now Auto (%s)", ok ? "saved" : "NOT saved");
+                }
+                if (ok) ok = plat::file_write_all(plat::Root::Data, "aa_auto.done", "1\n", 2);
+                if (!ok) all_done = false;
+            }
+            if (all_done) {
+                plat::file_write_all(plat::Root::Data, "migrations_v2.done", "1\n", 2);
+            }
         }
-        // 60 fps is the new default; run BEFORE aa_auto.done so untouched 30 fps settings.txt files match default_[PerfFrameCap]
-        // and adopt_auto_antialiasing() can also upgrade untouched 1.0/1.1 consoles cleanly.
-        if (!plat::file_exists(plat::Root::Data, "frame_cap_60.done")) {
+        // Infected v2.1: upgrade untouched v1.1/v2.0 default gfx.antialiasing=auto (index 0), or untouched
+        // v1.0 default gfx.antialiasing=off (index 1 with every other setting at default and no prior aa_auto.done),
+        // to msaa2 so existing installs also get single-scene Direct FBO 0 2x hardware MSAA.
+        // Explicit user choices (off with custom settings, fxaa, msaa4) and config.txt overrides are preserved.
+        if (!plat::file_exists(plat::Root::Data, "aa_msaa2.done")) {
             port::Settings& s = port::settings();
             bool ok = true;
-            if (!s.overridden(port::Key::PerfFrameCap) && s.index(port::Key::PerfFrameCap) == 1u) {
-                s.set(port::Key::PerfFrameCap, "60");
-                ok = s.save();
-                plat::logf("settings: perf.frame_cap 30 in settings.txt was the old default; it is now 60 fps (%s)",
-                           ok ? "saved" : "NOT saved");
+            if (!s.overridden(port::Key::GfxAntialiasing)) {
+                const std::uint8_t cur_aa = s.index(port::Key::GfxAntialiasing);
+                bool adopt_v1_off = false;
+                if (cur_aa == 1u && !plat::file_exists(plat::Root::Data, "aa_auto.done")) {
+                    adopt_v1_off = true;
+                    for (std::size_t i = 0; i < port::kKeyCount; ++i) {
+                        const port::Key k = static_cast<port::Key>(i);
+                        if (k != port::Key::GfxAntialiasing && !s.is_default(k)) {
+                            adopt_v1_off = false;
+                            break;
+                        }
+                    }
+                }
+                if (cur_aa == 0u || adopt_v1_off) {
+                    s.set(port::Key::GfxAntialiasing, "msaa2");
+                    ok = s.save();
+                    plat::logf("settings: gfx.antialiasing %s in settings.txt was the old default; it is now MSAA 2x (%s)",
+                               cur_aa == 0u ? "auto" : "off", ok ? "saved" : "NOT saved");
+                }
             }
-            if (ok) ok = plat::file_write_all(plat::Root::Data, "frame_cap_60.done", "1\n", 2);
-            if (!ok) all_done = false;
-        }
-        // Anti-aliasing Auto is new in 1.1. The menu of 1.0 wrote every row to settings.txt, so a console that has used the menu holds
-        // gfx.antialiasing=off, the old default, and Off would win over Auto for good. Once (the marker file records it): a settings.txt
-        // in which every other row is at its default has no choice in it, and its Off becomes Auto; a file in which the player changed
-        // anything else keeps its Off (it may be a choice), and so does a real FXAA or MSAA choice. A config.txt override is left alone.
-        if (!plat::file_exists(plat::Root::Data, "aa_auto.done")) {
-            port::Settings& s = port::settings();
-            bool ok = true;
-            if (s.adopt_auto_antialiasing()) {
-                ok = s.save();
-                plat::logf("settings: gfx.antialiasing off in settings.txt was the old default; it is now Auto (%s)", ok ? "saved" : "NOT saved");
-            }
-            if (ok) ok = plat::file_write_all(plat::Root::Data, "aa_auto.done", "1\n", 2);
+            if (ok) ok = plat::file_write_all(plat::Root::Data, "aa_msaa2.done", "1\n", 2);
             if (!ok) all_done = false;
         }
         if (all_done) {
-            plat::file_write_all(plat::Root::Data, "migrations_v2.done", "1\n", 2);
+            plat::file_write_all(plat::Root::Data, "migrations_v21.done", "1\n", 2);
         }
     }
     port::settings().mark_started();

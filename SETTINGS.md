@@ -60,8 +60,8 @@ The heavier optional visuals are **Pixel lighting**, **MSAA 4x**, **Sharpen / De
 | **Mipmaps** | **On**, Off | Smaller copies of each texture for faraway ground and walls, so they don't shimmer. Uses about a third more texture memory. | Low |
 | **Mip blend** | **Off**, On | Optional trilinear filtering (`GL_LINEAR_MIPMAP_LINEAR`) between mip levels on HD textures. | Low |
 | **Anti-aliasing** | Auto, Off, FXAA, **MSAA 2x**, MSAA 4x | Smooths jagged edges. **MSAA 2x** (the default) uses the Vita's hardware multisampling directly on the main display target (`direct_fbo0`) for crisp geometry edges with minimal overhead. **Auto** uses FXAA when GPU time allows and scales 3D to 85% under heavy load. **FXAA** applies post-process AA on every frame. **MSAA** changes require a **restart**. | MSAA 2x: Low (50–59 fps measured). Auto/FXAA: Medium. MSAA 4x: High |
-| **Sharpen** | **0** (Off), 1, 2, 3 | Post-process contrast-adaptive sharpening pass (`0` = off, `1`–`3` = subtle to strong). | Medium (adds a full-screen resolve pass) |
-| **Deband** | **0** (Off), 1, 2, 3 | Interleaved gradient-noise dithering inside the post pass to smooth color banding in dark skies and fire glows. | Low (piggybacks on post pass) |
+| **Sharpen** | **0** (Off), 1–10 | Post-process contrast-adaptive sharpening pass (`0` = off, `1`–`10` = subtle to strong). | Medium (adds a full-screen resolve pass) |
+| **Deband** | **0** (Off), 1–10 | Interleaved gradient-noise dithering inside the post pass to smooth color banding in dark skies and fire glows. | Low (piggybacks on post pass) |
 | **Pixel lighting** | **Off**, On | Lights characters per pixel instead of per vertex for smoother highlights. Precompiled in v2.1's `shaders.vgxpack` (`0` stalls) and 2.5–3× faster via FP16 early-discard. | Medium–High (44.4 fps measured even combined with `sharpen=2`, `deband=2`, `2× MSAA`, and `200%` Horde) |
 | **Effects resolution** | **Normal**, Double | The resolution of the hidden pictures behind the glow and blur effects. Double makes glows finer. | Medium |
 | **Movie scaling** | **Sharp**, Edge, Bilinear | How the original 480×272 movies are enlarged to the screen. Sharp uses bicubic scaling; Edge uses edge-adaptive scaling; Bilinear is softer. | Low |
@@ -92,7 +92,7 @@ The heavier optional visuals are **Pixel lighting**, **MSAA 4x**, **Sharpen / De
 | --- | --- | --- |
 | **Button layout** | **Modern**, Classic | **Modern** turns live gameplay into a twin-stick shooter (while game menus keep the standard PSP buttons): the **left stick** moves and strafes in 360°, the **right stick** aims the camera, **R** (or **R2** on PSTV/DS3/DS4) fires, **L** (or **L2**) locks on and strafes, and tapping **SELECT** (or **R3**) opens the map. **Classic** is the PSP layout unchanged. |
 | **Hold to fire** | **On**, Off | With the Modern layout, holding the fire button keeps shooting continuously instead of requiring a tap per shot. |
-| **Aim sensitivity** | Low, **Medium**, High, Very High | How quickly the right stick turns and pitches the camera in Modern twin-stick gameplay. |
+| **Aim sensitivity** | 1–10 (default **4**) | How quickly the right stick turns and pitches the camera in Modern twin-stick gameplay (`95–405 deg/s`). |
 | **Invert Y** | **Off**, On | Flips the vertical (pitch) direction of the right stick in Modern twin-stick gameplay. |
 | **Stick deadzone** | 5%, **10%**, 15%, 20% | Circular radial deadzone with smooth rescaling applied to both sticks in all modes, eliminating stick drift without square-axis snapping. |
 | **Rear touch** | **On**, Off | On a handheld PS Vita in Modern gameplay, tapping the upper-right rear touchpad fires the viral gun (**Square**) and the upper-left activates speed boost (**Circle**). Outer and lower edges are ignored to avoid accidental palm touches. |

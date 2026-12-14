@@ -6,9 +6,9 @@
 
 ### Real-Vita Hardware Highlights (`dist/2.1-ready/infected-aot-v2.1.vpk`)
 - **Warm Boot Cut by 44% (`4.72 s -> 2.63 s`):** Direct `USER_RW` AOT reload (`1,001 ms -> 696 ms`), lazy `SceShaccCg` (`libshacccg.suprx` skipped completely on warm boots), pre-baked `boot_plate.bin`, and `264`-shader `VGXPACK1` (`142 ms` RAM load).
-- **264 Harvested Shaders (`0` Runtime Compiles Across Every Mode):** Covers `284 / 284` FP16 variants in `variants.txt` (vertex-lit, pixel-lit `LIGHT_PIXEL`, bicubic `sharp`, edge-adaptive `edge`, `skin4`/`skin8`) plus `fxaa`, `sharpen`, `deband`, and `overlay` — verified with loose disk `shader_cache/v3/` cleared.
+- **264 Harvested Shaders (`0` Runtime Compiles) & Direct FBO 0 `2× Hardware MSAA` Default:** Covers `284 / 284` FP16 variants in `variants.txt` (vertex-lit, pixel-lit `LIGHT_PIXEL`, bicubic `sharp`, edge-adaptive `edge`, `skin4`/`skin8`) plus `fxaa`, `sharpen`, `deband`, and `overlay` — verified with loose disk `shader_cache/v3/` cleared. Fresh installs now default `gfx.antialiasing` to **`msaa2`** (with one-time `aa_msaa2.done` migration from untouched `auto`) so players immediately get 1-scene Direct FBO 0 `2× Hardware MSAA` (`54–59 fps`) without an extra offscreen FBO resolve pass.
 - **Full Real-Vita GCC 15 PGO + `order.ld` (`58` `.gcda` Units):** Profiled on real PS Vita hardware in Heavy Horde `200%/200%` across `infected`, `pk_runtime`, `gl_renderer`, platform (`28` units), and `libvitaGL.a` (`30` units), linked with `--section-ordering-file` hot-runtime pinning (`order.ld`).
-- **Crash-Free Across All Scenarios (`8 / 8` Hardware Runs, `psp2core delta = 0`):**
+- **Crash-Free Across All Scenarios (`9 / 9` Hardware Runs, `psp2core delta = 0`):**
   - **Mission 1 (`100%`, `500 MHz` + Core 3):** `53.9 fps` avg / `59.2 fps` peak (`66 MiB` free `USER_RW`, `0` arena fallbacks, `0` shader compiles).
   - **Heavy Horde (`200%/200%`, `500 MHz` + Core 3, 16 infected):** Full `87 s` mission completed at `50.2 fps` avg / `59.1 fps` peak (`0` VBO evictions across `1.0M+` hits, `0` arena fallbacks).
   - **Visual Stress (`pixel_lighting=on` + `sharpen=2` + `deband=2` + `2× MSAA` + `200%` Horde):** `44.4 fps` avg / `50.7 fps` peak with `0` shader compiles.
