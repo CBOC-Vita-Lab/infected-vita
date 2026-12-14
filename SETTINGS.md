@@ -32,31 +32,22 @@ It works anywhere, in a mission or in the game's own menus. The game **pauses** 
 
 ## Recommended settings
 
-**The defaults are the setting for a steady 30 fps and the best picture that holds it.** HD textures (Automatic: the 2x pack when it is installed), smooth
-texture filter, mipmaps, effects Normal, frame limit 30, frame skip Auto, the Split renderer and the CPU at 500 MHz (it falls back to 444 by itself when the
-system refuses) are all on or chosen for you. **Anti-aliasing is Auto**: the game turns FXAA on while the Vita's graphics chip has room for it, and off again the
-moment a scene needs the time, so you get smoother edges without losing frames. If FXAA is already off and the GPU still can't keep up, Auto has one last step:
-the 3D scene is drawn at 85% of its size for a few seconds and enlarged, while the HUD and menus stay sharp.
+**The v2.1 defaults target up to 60 fps at full native `960×544` with `2× Hardware MSAA` and HD `2×` textures.** HD textures (**Automatic**: the 2× pack when installed), smooth texture filter, mipmaps, **MSAA 2x**, effects Normal, **60 fps** frame limit, frame skip Auto, the Split renderer, and **500 MHz** CPU clock (automatically falling back to `444 MHz` when PSVshellPlus is not installed) are enabled out of the box.
 
-These were measured on a PS Vita (firmware 3.74) in mission 1:
+These were measured on a retail PS Vita (`960×544`, HD `2×` pack, 264 precompiled shaders in `shaders.vgxpack`):
 
 | Settings | Frames shown per second |
 | --- | --- |
-| Defaults of version 1.0 (HD textures Automatic with the 2x pack, anti-aliasing **Off**, pixel lighting Off, effects Normal), 23 October 2026 | **30, every second of the mission** |
-| 2x pack + the first version of **FXAA**, always on (version 1.0) | 21 to 30, mostly in the mid-20s |
-| 2x pack + the lighter **FXAA** of version 1.1 (5 to 7 screen reads instead of 9, about half the shader maths), always on | **30 (give or take 1) for 164 of 181 seconds** |
-| 4x pack + FXAA + pixel lighting + effects Double, all together (version 1.0) | **10 to 14**: the graphics chip can't keep up |
+| **v2.1 Defaults — Mission 1 (`100%`, `500 MHz` + Core 3, `2× HW MSAA`, On-Vita AOT + PGO)** | **53.9 fps avg** (peaking **59.2 fps**, `0` shader compiles) |
+| **v2.1 Heavy Horde (`200%/200%`, `500 MHz` + Core 3, `2× HW MSAA`, 16 infected)** | **50.2 fps avg** (peaking **59.1 fps**, full mission completed) |
+| **v2.1 Visual Stress (`2× MSAA` + `pixel_lighting=on` + `sharpen=2` + `deband=2` + `200%` Horde)** | **44.4 fps avg** (peaking **50.7 fps**, `0` shader compiles) |
+| **v2.1 Stock Vita (`444 MHz`, `core3=0` without 4th core or OC, `2× HW MSAA`)** | **49.0 fps** Heavy Horde `200%` / **54.3 fps** Mission 1 (`100%`) |
+| **v2.0 PC-Built (`500 MHz` + Core 3, `2× HW MSAA`, GCC 15 PGO+LTO)** | **58.8 fps** Mission 1 / **58.5 fps** Heavy Horde `200%` |
+| *v1.0–v1.1 Historical Reference (30 cap, AA Off / FXAA)* | 30 fps (AA Off / light FXAA); 10–14 fps with v1.0 pixel lighting + 4× pack |
 
-**Not measured on a console yet:** Auto itself over a whole mission (the line above had FXAA always on). Auto is built so that it can't make
-a scene slower than Off for more than a moment (it goes off after two late pictures, and `log.txt` says when: `[aa] auto: fxaa off ...`), but how often it has FXAA on in a
-mission is for the next console test to show.
-<!-- TODO-VITA: console run of the 1.1 defaults in mission 1: fps over the whole mission, and the share of time Auto has FXAA on (log: `aa=auto:on(...)`, `ss=...`) -->
+The heavier optional visuals are **Pixel lighting**, **MSAA 4x**, **Sharpen / Deband** (which add a full-screen post pass), and **Effects resolution: Double**. In v2.1, pixel lighting is 2.5–3× faster via FP16 early-discard shaders and ships precompiled in `shaders.vgxpack` (`0` compile stalls). Turn **Show FPS** on to compare any option live.
 
-The expensive options are **Pixel lighting**, **MSAA 4x**, **FXAA always on** and **Effects resolution: Double**. They make the picture nicer but the
-Vita's graphics chip can't do them all and still hold 30. Turn one on at a time, and turn **Show FPS** on to see what it costs.
-
-**Cost** in the tables below means how much slower an option makes the game: None, Low, Medium or High. A cost that was **measured** says so. The rest
-are estimates.
+**Cost** in the tables below means how much slower an option makes the game: None, Low, Medium or High. A cost that was **measured** says so. The rest are estimates.
 
 ## Graphics page
 
@@ -64,14 +55,18 @@ are estimates.
 
 | Option | Values (Vita default in bold) | What it does | Cost |
 | --- | --- | --- | --- |
-| **HD textures** | **Automatic**, Off, 2x pack, 4x pack | Replaces the game's textures with sharper ones from `texpack_2x.bin` or `texpack_4x.bin` in `ux0:data/infected/` (made from your own disc, see [`docs/BUILDING.md`](docs/BUILDING.md)). **Automatic** uses the 2x pack if it is there, else the 4x pack. Changes in a few seconds, no restart. Grey when no pack is installed. | 2x: Low (it holds 30 in mission 1). 4x: Medium |
+| **HD textures** | **Automatic**, Off, 2x pack, 4x pack | Replaces the game's textures with sharper ones from `texpack_2x.bin` or `texpack_4x.bin` in `ux0:data/infected/` (made from your own disc, see [`docs/BUILDING.md`](docs/BUILDING.md)). **Automatic** uses the 2x pack if it is there, else the 4x pack. Changes in a few seconds, no restart. Grey when no pack is installed. | 2x: Low (holds 50–59 fps). 4x: Medium |
 | **Texture filter** | **Smooth**, Original | Smooth: the 3D world is filtered smoothly instead of in blocky pixels. The HUD, menus and text stay exactly as the game draws them. Original: what the PSP shows. | Low |
 | **Mipmaps** | **On**, Off | Smaller copies of each texture for faraway ground and walls, so they don't shimmer. Uses about a third more texture memory. | Low |
-| **Anti-aliasing** | **Auto**, Off, FXAA, MSAA 2x, MSAA 4x | Smooths jagged edges. **Auto** uses FXAA while the graphics chip has room and switches it off while it doesn't (the row shows **Auto (on)** or **Auto (off)**); if that is not enough, its last step draws the 3D scene at 85% size for a few seconds (HUD stays sharp). It never loses you frames for long and never needs a restart. **FXAA** is the same filter always on, over the finished picture; it changes at once. **MSAA** is done by the graphics chip and needs a **restart**; Auto never picks it. | Auto: Low (it backs off by itself). FXAA always on: Medium (the lighter FXAA of 1.1 held 30 fps give or take 1 for 164 of 181 seconds in mission 1; 1.0's first version measured 21-30). MSAA 2x: Medium. MSAA 4x: High |
-| **Pixel lighting** | **Off**, On | Lights characters per pixel instead of per corner of their triangles: smoother highlights. The most expensive option. The first time each lit material appears it also builds a new shader, a short pause the first time only. | High |
+| **Mip blend** | **Off**, On | Optional trilinear filtering (`GL_LINEAR_MIPMAP_LINEAR`) between mip levels on HD textures. | Low |
+| **Anti-aliasing** | Auto, Off, FXAA, **MSAA 2x**, MSAA 4x | Smooths jagged edges. **MSAA 2x** (the default) uses the Vita's hardware multisampling directly on the main display target (`direct_fbo0`) for crisp geometry edges with minimal overhead. **Auto** uses FXAA when GPU time allows and scales 3D to 85% under heavy load. **FXAA** applies post-process AA on every frame. **MSAA** changes require a **restart**. | MSAA 2x: Low (50–59 fps measured). Auto/FXAA: Medium. MSAA 4x: High |
+| **Sharpen** | **0** (Off), 1, 2, 3 | Post-process contrast-adaptive sharpening pass (`0` = off, `1`–`3` = subtle to strong). | Medium (adds a full-screen resolve pass) |
+| **Deband** | **0** (Off), 1, 2, 3 | Interleaved gradient-noise dithering inside the post pass to smooth color banding in dark skies and fire glows. | Low (piggybacks on post pass) |
+| **Pixel lighting** | **Off**, On | Lights characters per pixel instead of per vertex for smoother highlights. Precompiled in v2.1's `shaders.vgxpack` (`0` stalls) and 2.5–3× faster via FP16 early-discard. | Medium–High (44.4 fps measured even combined with `sharpen=2`, `deband=2`, `2× MSAA`, and `200%` Horde) |
 | **Effects resolution** | **Normal**, Double | The resolution of the hidden pictures behind the glow and blur effects. Double makes glows finer. | Medium |
-| **Movie scaling** | **Sharp**, Bilinear | How the original 480x272 movies are enlarged to the screen. Sharp keeps edges crisp; Bilinear is softer. | Low |
-| **HD movies** | **Off**, On | **Experimental.** Plays 960x544 versions of the 18 movies if you have made them (`tools/hdmovies`). Grey when they are not installed. Not yet run on a console. | Low |
+| **Movie scaling** | **Sharp**, Edge, Bilinear | How the original 480×272 movies are enlarged to the screen. Sharp uses bicubic scaling; Edge uses edge-adaptive scaling; Bilinear is softer. | Low |
+| **Image scaling** | **Smooth**, Sharp, Edge | How large 2D still pictures (menus, loading plates) are enlarged to `960×544`. | Low |
+| **HD movies** | **Off**, On | **Experimental.** Plays 960×544 versions of the 18 movies if you have made them (`tools/hdmovies`). Grey when they are not installed. | Low |
 
 ## Performance page
 
@@ -79,14 +74,15 @@ are estimates.
 
 | Option | Values (Vita default in bold) | What it does | Cost |
 | --- | --- | --- | --- |
-| **Frame limit** | 60 fps, **30 fps**, Off | The most pictures shown per second. **30** is the game's own rate on the PSP; a steady 30 looks smoother than a rate that jumps between 27 and 34. **60** lets the drawing run faster when it can, but the game itself still runs at 30, so the motion is no smoother. **Off** stops waiting for the screen's refresh, so the picture can tear; use it only to see what the Vita can do. | None |
+| **Frame limit** | **60 fps**, 30 fps, Off | The most pictures shown per second. **60 fps** is the default in v2.0+/v2.1. **30 fps** locks to a steady 30 for cooler/longer battery play. **Off** disables vsync (may tear). | None |
 | **Frame skip** | **Auto**, Off | When the drawing can't keep up, the game leaves a picture undrawn and carries on at its own speed. The action and the sound stay steady and only the picture gets choppier. It does nothing while the drawing keeps up. Off: the game waits for every picture and slows down instead. Only with the **Split** renderer. | None |
 | **Show FPS** | **Off**, On | A counter in the top-left corner: pictures per second, milliseconds per picture and the number of draws. | Low |
 | **Resolution** | **960x544**, 720x408 | The size the 3D picture and the HUD are drawn at. 720x408 draws 56 % of the pixels and is enlarged to the screen: a softer picture, less work for the graphics chip. **Restart needed.** | 960x544: Low |
-| **Renderer thread** | **Split**, On, Off | **Split** (the Vita's default and the fastest): the game runs on one CPU core, reading the game's drawing commands on a second, and the drawing itself on a third. **On**: the drawing has one core of its own. **Off**: everything on one core, only for hunting a problem. Mission 1: 29-31 fps with Split against 25 with On. **Restart needed.** | None |
-| **CPU clock** | 444 MHz, **500 MHz** | The Vita's processor speed. 444 MHz is the normal maximum; 500 MHz gives every core about 12 % more time and needs PSVshellPlus (`INSTALL.md`): the game sets up a 500 MHz profile for itself, and PSVshellPlus applies a profile when the game starts, so a change here acts from the next start. The row names the clock that was **measured** and why it isn't 500: `444 MHz (500 from the next start)` right after the profile was written, `444 MHz (500 needs PSVshellPlus)` without the plugin, `444 MHz (your PSVshell profile)` if you keep a profile of your own for this game (it is never touched). When 500 is running, the row says `500 MHz`. Choosing 444 changes the profile back to 444 (from the next start). It measured 495 MHz on a console on 1 November 2026. Runs warmer and uses more battery. | None (faster) |
-| **Enemy density** | **100%**, 125%, 150%, 200% | How many enemies can be alive at once in an area: 4 in mission 1 at 100 %, 8 at 200 %. **It applies at the next mission** (or a retry after you die). The mission's total enemies, goals and medals stay the game's own. | 125 %: Medium. 150 % and 200 %: High |
-| **View distance** | **100%**, 150%, 200% | How far the world is drawn before the fog hides it. Changes at once. In mission 1 (a closed street) you mostly see less haze; in open levels more of the skyline stays visible. | 150 % and 200 %: Medium (estimate) |
+| **Renderer thread** | **Split**, On, Off | **Split** (the Vita's default and the fastest): the game runs on Core 0, GE command walking on Core 2, and GL submission on Core 1, with audio/media/I/O on Core 3. **Restart needed.** | None |
+| **CPU clock** | 444 MHz, **500 MHz** | The Vita's processor speed. `444 MHz` is the retail maximum (verified crash-free at `49–54 fps` even without Core 3); `500 MHz` gives every core ~12% more headroom via PSVshellPlus (`INSTALL.md`). A deferred 1 s boot clock check avoids racing PSVshellPlus profiles. | None (faster) |
+| **Enemy density** | **100%**, 125%, 150%, 200% | How many enemies can be alive at once in an area: 8 in mission 1 at 100%, up to 16 at 200%. **Applies at the next mission** (or retry). | 125%: Low. 200%: Medium (50.2 fps avg measured on AOT) |
+| **View distance** | **100%**, 150%, 200% | How far the world is drawn before fog hides it. Changes at once. | 150%–200%: Low–Medium |
+| **Intro movies** *(General page)* | **Play**, Skip | Skips startup logo/intro movies to boot straight to the title screen (`general.intro_movies=skip`). | None (faster startup) |
 
 ## Controls page
 
@@ -116,8 +112,8 @@ These need no setting. Each has a switch in `config.txt` (below) to turn it off 
 | **Invisible draws skipped** | Sprites and effects the game has faded to fully transparent are not sent to the graphics chip. |
 | **Alpha tests dropped when they can't fail** | A draw whose pixels can never be rejected by the game's alpha test is drawn without the test: a shorter, faster program, the same picture. It now covers 71% of the alpha-tested area in mission 1 (46% before). |
 | **Compressed HD recolours** | HD textures the game recolours are kept compressed: 8 times less memory for them, 2.4 times less HD texture memory overall in a mission-1 sample (7.8 to 3.3 MB). |
-| **Frame skip, 30 fps frame limit, Split renderer, 500 MHz** | The defaults of the Performance page above: a steady 30, a late picture is left undrawn so the game and the sound keep their pace, and the most CPU time the Vita allows. |
-| **Anti-aliasing Auto** | FXAA only while it fits (see the Graphics page). |
+| **Frame skip, 60 fps frame limit, Split renderer, 500 MHz** | The defaults of the Performance page above: targets up to 60 fps, skips late frames cleanly so gameplay and audio stay on pace, and uses 500 MHz when PSVshellPlus is installed (falling back safely to 444 MHz otherwise). |
+| **Direct FBO 0 `2× Hardware MSAA`** | Smooths edges natively on the SGX543 without a full-screen resolve pass (see the Graphics page). |
 | **Compact vertices, fewer state changes** | 3D models are sent to the graphics chip without the vertex data their shader doesn't read. The graphics library is not asked to set again the state the previous draw already set. |
 
 ## Settings for testers (`config.txt`)

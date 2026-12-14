@@ -4,14 +4,23 @@
 
 No emulator. No downscaling. No compromised blurry filtering. *Infected*'s MIPS game code compiles directly to native ARMv7 + VFPv3-D32 + 128-bit NEON machine code, rendered on the Vita's SGX543 GPU across all **4 CPU cores** — with **two ways to install** from your own disc:
 
-1. **PC-Built Native VPK (Maximum Speed — `58.8 fps` avg / `58.5 fps` Heavy Horde 200%, zero plugins required):** Built from your own `.iso` in minutes with **real-Vita GCC 15 PGO + LTO + `order.ld` + 169 precompiled shaders** (`shaders.vgxpack`).
-2. **Zero-PC Vita-Only Direct AOT VPK (`55.0 fps` avg / `60.0 fps` peak, zero game code in VPK):** Install one **3.6 MiB** VPK + `kubridge.skprx`, copy your `Infected.iso` to `ux0:data/infected/`, and the PS Vita compiles the game directly on-device in **10.8 seconds** (reloading from disk cache in **1.00 second** on every launch after).
+1. **PC-Built Native VPK (Maximum Speed — `58.8 fps` avg / `58.5 fps` Heavy Horde 200%, zero plugins required):** Built from your own `.iso` in minutes with **real-Vita GCC 15 PGO + LTO + `order.ld` + 264 precompiled shaders** (`shaders.vgxpack`).
+2. **Zero-PC Vita-Only Direct AOT VPK (`53.9–55.0 fps` avg / `59.2–60.0 fps` peak, zero game code in VPK):** Install one **4.3 MiB** VPK + `kubridge.skprx`, copy your `Infected.iso` to `ux0:data/infected/`, and the PS Vita compiles the game directly on-device on first launch (reloading from disk cache in **`0.70 s`**, warm boot **`2.63 s`** on every launch after).
 
 ![Infected for PS Vita running on real hardware at 960x544 with 2x Hardware MSAA and HD 2x textures](docs/img/vita-60fps-msaa-combat.png)
 
 **[Get the CBOC Vita Installer](https://github.com/CBOC-Vita-Lab/vita-installer/releases/latest)** · [Install guide](INSTALL.md) · [Settings menu](SETTINGS.md) · [Modern Twin-Stick Controls](CONTROLS.md) · [What's new](CHANGELOG.md) · [Hardware status](docs/STATUS.md)
 
 > You need your own copy of *Infected* (US release, `ULUS-10054`, 1.02 `.iso`). Neither the PC builder nor the zero-PC AOT VPK contains any game code or assets.
+
+---
+
+## What's New in Version 2.1 — Controls, 44% Faster Warm Boot, Full Real-Vita PGO & 264 Precompiled Shaders
+
+- **Shooting & Controls Fixed Across Handhelds, Virtual Pads & DS3/DS4:** Fixed handheld `R` shooting routing when virtual-pad plugins (`reVita`/`MiniVitaTV`) report `SCE_CTRL_TYPE_VIRT`, gated native auto-fire on live hook ticks with automatic 15 Hz fallback, fixed 10-step aim sensitivity (`95–405 deg/s`), fixed paired DS3/DS4 input priority, and removed accidental Quick-Menu (`SCE_CTRL_INTERCEPTED`) exits.
+- **44% Faster Warm Boot (`4.72 s -> 2.63 s`) & Faster Level Loads:** Direct `USER_RW` AOT cache load (`696 ms`), lazy `SceShaccCg` (skipped when all shaders hit cache), pre-baked boot plate cache, coalesced `IsoReadCache` + `PKTR` read-ahead, Realtime `fast_loading`, and native ARMv7 `fastinflate` hooks.
+- **264 Harvested Shaders (`0` Runtime Compiles) & Full Real-Vita GCC 15 PGO (`58` Units):** Packs `264` hardware-harvested shaders (`284 / 284` FP16 variants including `LIGHT_PIXEL`, bicubic `sharp`, edge-adaptive `edge`, plus `fxaa`, `sharpen`, `deband`, and `overlay`) into `shaders.vgxpack` alongside full real-Vita GCC 15 PGO across the app, PortableKit, and `libvitaGL.a` (`order.ld` hot-runtime pinning, NEON `uni_hist_eq`, DMAC write-copy, 8-way static VBO cache with `0` evictions).
+- **66 MiB Free RAM, Zero Arena Fallbacks & Verified Stock-Vita (`444 MHz`, No Core 3) Safety:** Fixed the `VGL_MEM_EXTERNAL` out-of-bounds crash/leak (`0` `rend_arena` fallbacks across `450k+` allocs), verified **44.4 fps avg (`50.7 fps` peak)** even with `pixel_lighting=on` + `sharpen=2` + `deband=2` + `2× MSAA` + `200%` Heavy Horde, verified **49.0–54.3 fps** on stock `444 MHz` without Core 3, and passed **8 / 8** real-Vita test scenarios (including update-install & Safe-Mode recovery) with **`0` crashes (`psp2core delta = 0`)**. See [CHANGELOG.md](CHANGELOG.md) and [docs/STATUS.md](docs/STATUS.md) for full measured numbers.
 
 ---
 

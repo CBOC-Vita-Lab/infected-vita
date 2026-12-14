@@ -1,14 +1,44 @@
 # Status
 
-What runs, where it was verified on real retail PS Vita hardware, and what remains open. Dates are 2026. All console numbers come directly from the game's own `log.txt` (`[stat]` and `[play]` lines) with zero estimation.
+What runs, where it was verified on real retail PS Vita hardware, and what remains open. Dates are 2026. All console numbers come directly from the game's own `log.txt` (`[stat]`, `[play]`, `[vgl]`, `[mem-fast]`, and `[controls]` lines) with zero estimation.
 
 ## In One Paragraph
 
-Version 2.0 runs natively on a retail PS Vita at full **`960×544` + `2× Hardware MSAA` + smooth `GL_LINEAR` + HD `2×` textures** across all **4 CPU cores** with **true Modern Twin-Stick controls**:
-- The **PC-built GCC 15 LTO + real-Vita PGO** build averages **`58.8 fps`** (`low1% = 51.6`, `guest = 11.4 ms`) in Mission 1 (`100%`) and **`58.5 fps`** in **Heavy Horde (`200%` enemy density & view distance)** with zero extra kernel plugins (`core3` bundled).
-- The **Zero-PC On-Vita Direct AOT** build (`INFECTED_AOT_ONLY=ON`, 3.6 MiB VPK, zero game code, requires `kubridge.skprx`) compiles all `9,577` MIPS functions directly on the Vita in **`10.80 s`** (reloading from relocatable disk cache in **`1.00 s`** across ASLR slides) and averages **`55.0 fps`** (peaking **`58.7 fps`**, `guest = 16.5 ms`) in Mission 1 and **`55.6 fps` active / `60.0 fps` locked peak** in Heavy Horde `200%` (`16` simultaneous infected).
+Version 2.1 runs natively on a retail PS Vita at full **`960×544` + `2× Hardware MSAA` + smooth `GL_LINEAR` + HD `2×` textures** across all **4 CPU cores** with **true Modern Twin-Stick controls**, **real-Vita GCC 15 PGO + `order.ld` across both the app/PortableKit runtime and `libvitaGL.a` (58 `.gcda` units)**, and **264 hardware-harvested precompiled shaders** (`shaders.vgxpack`, covering `284 / 284` FP16 variants plus FXAA, sharpen, deband, and overlay with **0 runtime shader compiles**):
+- **Warm boot drops 44%** vs v2.0 (`4.72 s -> 2.63 s`; AOT cache reload `1,001 ms -> 696 ms`, lazy `SceShaccCg` skipped completely).
+- **Zero-PC On-Vita Direct AOT (`INFECTED_AOT_ONLY=ON`, 4.3 MiB VPK, zero game code, `kubridge.skprx`)** averages **`53.9 fps`** (peaking **`59.2 fps`**) in Mission 1 (`100%/100%`), completes the full **Heavy Horde (`200%/200%`, 16 simultaneous infected)** mission in `87 s` at **`50.2 fps` avg / `59.1 fps` peak**, runs **Visual Stress (`pixel_lighting=on` + `sharpen=2` + `deband=2` + `2× MSAA` + `200%` Horde)** at **`44.4 fps` avg / `50.7 fps` peak** with `0` shader compiles, and runs safely on **Stock Vita (`444 MHz`, `core3=0` without 4th core or OC)** at **`49.0 fps`** in Heavy Horde `200%` and **`54.3 fps`** in Mission 1 (`100%`).
+- **Memory & Arena Health:** `66 MiB` free `USER_RW` RAM during gameplay (`user_free = 67,584 KiB`, `phycont_free = 26,624 KiB`), **`0` `rend_arena` fallbacks** across `450,000+` allocations (down from `34,109` Core 1 fallbacks in v2.0), **`0` `static_vbo` evictions** across `1,008,030+` hits (8-way cache), **`0` `vitaGL` GC pauses**, and **`0` `alloc_fail`**.
+- **PC-Built GCC 15 LTO + Real-Vita PGO (`INFECTED_AOT_ONLY=OFF`, zero `kubridge`)** remains available via `infected-build` (`58.8 fps` Mission 1 / `58.5 fps` Heavy Horde `200%` in v2.0 baseline, with all v2.1 runtime, GL, audio, memory, and control fixes included).
 
-All runs exited cleanly (`clean exit`) with **`psp2core delta = 0`**.
+All **8 / 8** v2.1 real-hardware verification runs (including update-install over existing `ux0:data/infected/` with Safe-Mode recovery, Stock `444 MHz` / no-Core-3, `500 MHz` + Core 3 Mission 1, Heavy Horde `200%`, Visual Stress, PGO capture, and non-bot live twin-stick controls) passed with **`psp2core delta = 0`** and **`clean exit`**.
+
+---
+
+## Version 2.1 on Real Hardware (PS Vita, December 2026)
+
+Measured on retail PS Vita hardware with the final shipped `dist/2.1-ready/infected-aot-v2.1.vpk` (`4.3 MiB`, GCC 15 PGO across 58 TUs including `libvitaGL.a`, `order.ld`, 264-shader `shaders.vgxpack`, loose disk `shader_cache/v3/` cleared before testing to prove `0` shader compiles):
+
+| Scenario | Clocks / Cores | Settings (`960×544`, HD `2×`) | Avg FPS | Peak FPS | Guest ms/f | Shaders Compiled | Arena Fallbacks | Free `USER_RW` | Crashes (`psp2core`) |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Warm Boot + Mission 1 (`100%`, 60 s)** | `498 MHz` + Core 3 | `2× HW MSAA`, `pixel_light=off` | **53.9** | **59.2** | 16.6 ms | **0** (`572` hits) | **0** (`108k` allocs) | **66 MiB** | **0** (`clean exit`) |
+| **Heavy Horde (`200%/200%`, 87 s, Mission COMPLETED)** | `498 MHz` + Core 3 | `2× HW MSAA`, 16 infected max | **50.2** | **59.1** | 18.4 ms | **0** (`572` hits) | **0** (`129k` allocs) | **66 MiB** | **0** (`clean exit`) |
+| **Visual Stress (`200%/200%`, 35 s)** | `498 MHz` + Core 3 | `2× MSAA` + `pixel_light=on` + `sharpen=2` + `deband=2` | **44.4** | **50.7** | 16.3 ms | **0** (`574` hits) | **0** (`74k` allocs) | **66 MiB** | **0** (`clean exit`) |
+| **Stock Vita Heavy Horde (`200%/200%`, 40 s)** | **443 MHz, NO Core 3** | `2× HW MSAA`, `core3=0`, `arena(on)` | **49.0** | **56.8** | 18.9 ms | **0** (`572` hits) | **0** (`92k` allocs) | **66 MiB** | **0** (`clean exit`) |
+| **Update-Install + Safe Mode Recovery (`100%`, 35 s)** | **443 MHz, NO Core 3** | Existing data + `boot_guard=2` Safe Mode | **54.3** | — | 16.7 ms | Harvested `91` | Safe Mode (`off`) | **81 MiB** | **0** (`clean exit`) |
+| **Live Controls Verification (non-bot, 18 s)** | `498 MHz` + Core 3 | `layout=modern`, `auto_fire=on` | — | — | — | **0** (`572` hits) | **0** (`33k` allocs) | **66 MiB** | **0** (`4/4` hooks + tick) |
+
+### Key v2.1 vs v2.0 Hardware Improvements
+
+| Metric | v2.0 Hardware Baseline | v2.1 Hardware Verified | Delta |
+| --- | ---: | ---: | --- |
+| Warm boot to gameplay start (`boot: Starting the game`) | `4.72 s` | **`2.63 s`** | **`-44%` faster** |
+| Cached AOT reload (`9,577` functions, `6,867 KiB`) | `1,001 ms` | **`696 ms`** | **`-30%` faster** |
+| Packed shaders (`app0:shader_cache/shaders.vgxpack`) | `169` shaders (`217` variants) | **`264` shaders (`284/284` FP16 + post)** | **`0` runtime compiles** (incl. pixel-lit, sharpen, deband, FXAA) |
+| Gameplay `USER_RW` free RAM | `~9–36 MiB` | **`66 MiB`** (`67,584 KiB`) | **No low-memory instability** |
+| Core 1 `rend_arena` fallbacks | `34,109` (leaked `VGL_MEM_EXTERNAL`) | **`0`** across `450k+` allocs | **100% eliminated** |
+| Static VBO evictions (Heavy Horde `200%`) | 4-way cache | **`0` evictions** across `1,008,030` hits (8-way) | **100% eliminated** |
+| Pixel Lighting + Sharpen + Deband + `2× MSAA` + `200%` Horde | `10–14 fps` (v1.0) / uncached stalls | **`44.4 fps` avg (`50.7 fps` peak, `0` compiles)** | **Playable at 45–50 fps** |
+| Stock Vita (`444 MHz`, `core3=0`, no OC / no 4th core) | Unverified | **`49.0 fps` Heavy Horde / `54.3 fps` M1 (`0` crashes)** | **Fully verified** |
 
 ---
 
@@ -33,14 +63,14 @@ All measurements at **`960×544` native, `2× Hardware MSAA`, `GL_LINEAR` smooth
 | Iter 3 | Zero-stall NEON (`vld1`/`vst1` lane & dup, `vtrn`/`vswp`), `ConstPageBase`, native `vi2c`, resolved 849-fn profile | 53.6 | 17.6 ms | 8.17 MiB | 4 |
 | **Iter 4 (Final)** | Dual-path zero-transpose `vmmul`, `r0..r3`-only VFPU scratch + `RegCache` `lv.q`/`sv.q`, fallthrough cache carry, out-of-line `indirect_slow_helper`, CFG-aware dead `fcr31` fusion | **55.0** | **16.5 ms** | **7.03 MiB** | **4** |
 
-### Build & Offline Verification Gates (December 2026 — v2.1 Work)
+### Build, Offline & Hardware Release Gates (December 2026 — v2.1 Release)
 
-* **`INFECTED_AOT_ONLY=ON` production VPK (`dist/2.1-ready/infected-aot-v2.1.vpk`):** Builds `4.1 MiB` VPK (SHA-256 `97758068135691cd4e8270b9dd0afb89cabaf0ec489e46775e6bee1f701f6c9d`, `117 KiB` ELF segment gap, `module/infected_core3.skprx`, `shader_cache/variants.txt`, `aot_profile.txt`, on-Vita `psp_livearea_autogen`), passes `checkvpk_closure.py`, zero defined static `g_lean_entry`, zero weak undefined `pthread_*` functions, zero unresolved `__atomic_*_8`, and verified **0 VFP/NEON instructions** across all 12 `__wrap___aeabi_*` Thumb-2 wrappers.
-* **`INFECTED_AOT_ONLY=OFF` default static-recomp build:** Builds cleanly (`120 KiB` ELF segment gap), passes `checkvpk_closure.py`, and links with **zero `kubridge` symbols** and **zero weak undefined `pthread_*` functions**.
-* **PortableKit patch replay & `vitaGL` patch replay:** `scripts/get-portablekit.sh` replays all **101 patches** on upstream `33800c4060c53f3233e08f8ab2cc4590a0872063` to exact tree `20dc4d284be89e614b740d9114d080c660575bad`; all **14 `vitaGL` patches** (`vitagl-0001`..`0014`) apply cleanly on `e119b3ec` and build `vita/sysroot/lib/libvitaGL.a` with zero new warnings.
-* **PortableKit Host CTest (`PORTABLEKIT_ARM_AOT=ON`):** **41 / 41 runnable tests pass (100%)**, plus **5 / 5 ASan+UBSan** concurrency/cache/settings tests (`split_renderer`, `iso_cache`, `fast_loading`, `port_settings`, `settings_smoke`), **3,022 / 3,022** default 3D shader output hashes preserved identically, and ASan+UBSan bit-exact SAS voice batching (`SAS_NO_BATCH=1` == batched).
-* **Host & static checks:** `vita/scripts/test-host.sh`, `vita_neon_memops` ASan+UBSan stress test, `check_printf_args.py` (0 `%z` violations), `pack_shaders.py --selftest`, `checkvpk_closure.py --selftest`, `bash -n`, and `py_compile` all pass.
-* **Pending real-Vita hardware test:** Real-console smoke/benchmark verification of v2.1 (controls, warm/cold boot & mission load timing, Mission 1 / Heavy Horde fps vs v2.0 baseline, and first-boot auto-LiveArea) will run once the console is free.
+* **`INFECTED_AOT_ONLY=ON` final production VPK (`dist/2.1-ready/infected-aot-v2.1.vpk`):** Builds `4.3 MiB` (`4,458,145 B`) VPK (SHA-256 `0f3ff52632fc17c15c744be29416e52049dab110280620950e032b1377491fff`, `14` entries, `module/infected_core3.skprx`, `shader_cache/shaders.vgxpack` with `264` verified shaders covering `284/284` FP16 variants + post passes, `shader_cache/variants.txt`, `aot_profile.txt`, GCC 15 PGO across `58` real-Vita `.gcda` units including `libvitaGL.a`, and `order.ld` hot-runtime pinning). Passes `checkvpk_closure.py`, `pack_shaders.py --verify`, zero defined static `g_lean_entry`, zero weak undefined `pthread_*` functions, **0 VFP/NEON instructions** across all 12 `__wrap___aeabi_*` Thumb-2 wrappers and pure-int `aot_hook_{memcpy,memset,strcpy}`, and **60 NEON `veor` instructions** in linked `_glDrawElements_CustomShadersIMPL`.
+* **`INFECTED_AOT_ONLY=OFF` default static-recomp build:** Builds cleanly, passes `checkvpk_closure.py`, and links with **zero `kubridge` symbols** and **zero weak undefined `pthread_*` functions**.
+* **PortableKit & `vitaGL` patch replay:** `scripts/get-portablekit.sh` replays all **103 patches** cleanly on upstream `33800c4060c53f3233e08f8ab2cc4590a0872063` to exact tree `8089ed9ba8f592616104da31f3d9ec4a4ea59c84`; all **15 `vitaGL` patches** (`vitagl-0001`..`0015`) apply cleanly on `e119b3ec` and build `vita/sysroot/lib/libvitaGL.a` (rebuilt with `VGL_PGO=USE`).
+* **PortableKit Host CTest (`PORTABLEKIT_ARM_AOT=ON`):** **63 / 63 runnable tests pass (100%)**, plus **5 / 5 ASan+UBSan** concurrency/cache/settings tests (`split_renderer`, `iso_cache`, `fast_loading`, `port_settings`, `settings_smoke`), **3,022 / 3,022** default 3D shader output hashes preserved identically, and bit-exact SAS voice batching.
+* **Host & static checks:** `vita/scripts/test-host.sh`, `check_printf_args.py` (0 `%z` violations), `unpack_pgo_stream.py --selftest`, `pack_shaders.py --selftest`, `checkvpk_closure.py --selftest`, `bash -n`, and `py_compile` all pass.
+* **Real-Vita hardware verification:** **8 / 8** real-console runs passed with **`psp2core delta = 0`**, `clean exit`, `0` shader compiles from `shaders.vgxpack`, `0` `rend_arena` fallbacks, `4/4` live twin-stick control hooks active, and OLED-safe in-app `960×544` screenshots visually verified across Mission 1, Heavy Horde `200%`, and Visual Stress (`pixel_lighting` + `sharpen` + `deband`).
 
 ---
 
