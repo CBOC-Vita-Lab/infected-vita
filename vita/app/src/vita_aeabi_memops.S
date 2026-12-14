@@ -11,9 +11,9 @@
 //   __aeabi_memset{,4,8}(void* dest, size_t n, int c)             -> r0=dest, r1=n, r2=c  (SWAPPED vs C memset!)
 //   __aeabi_memclr{,4,8}(void* dest, size_t n)                    -> r0=dest, r1=n
 //
-// Uncached CDRAM guard: if dst or src lies in [0x60000000, 0x80000000) (SceKernelUserCdram,
-// SceKernelUserCDialogNC, SceKernelUserUncache), use the pure integer aligned-word / byte loop
-// below (never tail-call __real_mem* / sceClibMem*, which could touch VFP/NEON regs).
+// Uncached guard: 1-MiB bitmap (g_infected_uncached_mb) covers [0x60000000, 0x80000000) CDRAM plus
+// USER_RW_UNCACHE, PHYCONT_NC_RW, and DEVICE_RW blocks. On hit or >1 MiB span, use the pure integer
+// aligned-word / byte loop below (never tail-call __real_mem* / sceClibMem*, which could touch VFP/NEON regs).
 // NEVER use ldm/stm/ldrd/strd on unaligned pointers (ARMv7 DFSR 0x801 alignment fault).
 
     .syntax unified
@@ -36,14 +36,37 @@ __wrap___aeabi_memcpy4:
 __wrap___aeabi_memcpy8:
     cmp     r2, #0
     beq     .Ldone
+    cmp     r2, #15
+    bls     .Ltiny_scalar
 
-    // 2-instruction uncached CDRAM check on dst (r0) and src (r1)
-    sub     r3, r0, #0x60000000
-    cmp     r3, #0x20000000
-    blo     .Lcdram_copy
-    sub     r3, r1, #0x60000000
-    cmp     r3, #0x20000000
-    blo     .Lcdram_copy
+    // 1-MiB uncached bitmap check on dst (r0) and src (r1) covering CDRAM, USER_RW_UNCACHE,
+    // PHYCONT_NC_RW, and DEVICE_RW (shared with vita_neon_memops.cpp).
+    // Preserves ALL VFP/NEON registers (q0-q15).
+    push    {r4}
+    movw    r12, #:lower16:g_infected_uncached_mb
+    movt    r12, #:upper16:g_infected_uncached_mb
+    sub     r4, r2, #1
+    add     r3, r0, r4
+    eor     r3, r3, r0
+    cmp     r3, #0x00100000
+    bhs     .Lcdram_copy_pop4
+    add     r3, r1, r4
+    eor     r3, r3, r1
+    cmp     r3, #0x00100000
+    bhs     .Lcdram_copy_pop4
+    lsrs    r3, r0, #25
+    ldr     r3, [r12, r3, lsl #2]
+    ubfx    r4, r0, #20, #5
+    lsrs    r3, r3, r4
+    tst     r3, #1
+    bne     .Lcdram_copy_pop4
+    lsrs    r3, r1, #25
+    ldr     r3, [r12, r3, lsl #2]
+    ubfx    r4, r1, #20, #5
+    lsrs    r3, r3, r4
+    tst     r3, #1
+    bne     .Lcdram_copy_pop4
+    pop     {r4}
 
     cmp     r2, #32
     blo     .Lsmall_check
@@ -55,6 +78,8 @@ __wrap___aeabi_memcpy8:
     // Both dst and src are 4-byte aligned and n >= 32: 32-byte integer ldmia/stmia loop.
     push    {r4-r10, lr}
 .Lloop32:
+    pld     [r1, #64]
+    pld     [r1, #128]
     ldmia   r1!, {r3-r10}
     stmia   r0!, {r3-r10}
     subs    r2, r2, #32
@@ -102,8 +127,15 @@ __wrap___aeabi_memcpy8:
 .Ldone:
     bx      lr
 
+.Lcdram_copy_pop4:
+    pop     {r4}
+.Ltiny_scalar:
+    // Strictly scalar byte/4-byte-aligned fast path (safe on both cached and uncached memory).
+    orr     r3, r0, r1
+    tst     r3, #3
+    beq     .Lsmall_check
 .Lcdram_copy:
-    // Pure Thumb-2 integer copy for uncached CDRAM (ZERO VFP/NEON regs touched).
+    // Pure Thumb-2 integer copy for uncached memory (ZERO VFP/NEON regs touched).
     // Only use 32-bit ldr/str when dst and src share alignment mod 4; otherwise copy bytes.
     eor     r3, r0, r1
     tst     r3, #3
@@ -156,10 +188,26 @@ __wrap___aeabi_memset8:
     orr     r2, r2, r2, lsl #8
     orr     r2, r2, r2, lsl #16
 
-    // Uncached CDRAM check on dest (r0) in [0x60000000, 0x80000000)
-    sub     r3, r0, #0x60000000
-    cmp     r3, #0x20000000
-    blo     .Lset_cdram
+    cmp     r1, #15
+    bls     .Lset_cdram
+
+    // 1-MiB uncached bitmap check on dest (r0) covering CDRAM, USER_RW_UNCACHE,
+    // PHYCONT_NC_RW, and DEVICE_RW (shared with vita_neon_memops.cpp).
+    push    {r4}
+    movw    r12, #:lower16:g_infected_uncached_mb
+    movt    r12, #:upper16:g_infected_uncached_mb
+    sub     r4, r1, #1
+    add     r3, r0, r4
+    eor     r3, r3, r0
+    cmp     r3, #0x00100000
+    bhs     .Lset_cdram_pop4
+    lsrs    r3, r0, #25
+    ldr     r3, [r12, r3, lsl #2]
+    ubfx    r4, r0, #20, #5
+    lsrs    r3, r3, r4
+    tst     r3, #1
+    bne     .Lset_cdram_pop4
+    pop     {r4}
 
     cmp     r1, #32
     blo     .Lset_small_check
@@ -211,8 +259,10 @@ __wrap___aeabi_memset8:
 .Lset_done:
     bx      lr
 
+.Lset_cdram_pop4:
+    pop     {r4}
 .Lset_cdram:
-    // Uncached CDRAM: align dest mod 4 via strb before 32-bit str loop (never unaligned on CDRAM).
+    // Uncached memory: align dest mod 4 via strb before 32-bit str loop (never unaligned on uncached memory).
     tst     r0, #3
     beq     .Lset_small_check
     strb    r2, [r0], #1
@@ -256,12 +306,34 @@ __wrap___aeabi_memmove8:
 
 .Lmove_backward:
     // Overlapping with dest > src && dest < src + n: copy high-to-low.
-    sub     r3, r0, #0x60000000
-    cmp     r3, #0x20000000
-    blo     .Lmove_back_cdram
-    sub     r3, r1, #0x60000000
-    cmp     r3, #0x20000000
-    blo     .Lmove_back_cdram
+    cmp     r2, #15
+    bls     .Lmove_back_cdram
+
+    push    {r4}
+    movw    r12, #:lower16:g_infected_uncached_mb
+    movt    r12, #:upper16:g_infected_uncached_mb
+    sub     r4, r2, #1
+    add     r3, r0, r4
+    eor     r3, r3, r0
+    cmp     r3, #0x00100000
+    bhs     .Lmove_back_cdram_pop4
+    add     r3, r1, r4
+    eor     r3, r3, r1
+    cmp     r3, #0x00100000
+    bhs     .Lmove_back_cdram_pop4
+    lsrs    r3, r0, #25
+    ldr     r3, [r12, r3, lsl #2]
+    ubfx    r4, r0, #20, #5
+    lsrs    r3, r3, r4
+    tst     r3, #1
+    bne     .Lmove_back_cdram_pop4
+    lsrs    r3, r1, #25
+    ldr     r3, [r12, r3, lsl #2]
+    ubfx    r4, r1, #20, #5
+    lsrs    r3, r3, r4
+    tst     r3, #1
+    bne     .Lmove_back_cdram_pop4
+    pop     {r4}
 
     adds    r0, r0, r2
     adds    r1, r1, r2
@@ -325,6 +397,8 @@ __wrap___aeabi_memmove8:
 .Lmove_done:
     bx      lr
 
+.Lmove_back_cdram_pop4:
+    pop     {r4}
 .Lmove_back_cdram:
     adds    r0, r0, r2
     adds    r1, r1, r2

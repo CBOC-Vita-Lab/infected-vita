@@ -52,9 +52,10 @@ static SceUID g_core3_module = -1;        // infected_core3.skprx while this app
 static bool g_core3_wrote_pending = false;
 static int core_mask(int core);
 
-// Starts a thread on the CPU 3 mask and reads back where it ran plus a ~2 ms busy-spin share check to verify Core 3
-// actually executes work rather than getting scheduled once and starved by the system.
+// Starts a thread on the CPU 3 mask and reads back where it ran, its affinity mask (0x80000), plus a ~2 ms
+// busy-spin share check to verify Core 3 actually executes work rather than getting scheduled once and starved.
 static std::atomic<int> g_probe_cpu{-1};
+static std::atomic<int> g_probe_mask{0};
 static std::atomic<uint64_t> g_probe_rate_per_ms{0};
 
 static uint64_t spin_chunk_rate_per_ms(uint32_t duration_us) {
@@ -74,9 +75,12 @@ static uint64_t spin_chunk_rate_per_ms(uint32_t duration_us) {
 static SceUID g_unreaped_probe = -1;
 
 static int core3_probe_main(SceSize, void*) {
+    const SceUID self = sceKernelGetThreadId();
     const int cpu = (int)sceKernelGetCpuId();
+    const int mask = sceKernelGetThreadCpuAffinityMask(self);
     g_probe_cpu.store(cpu, std::memory_order_release);
-    if (cpu == 3) {
+    g_probe_mask.store(mask, std::memory_order_release);
+    if (cpu == 3 && mask == kCpu3Mask) {
         g_probe_rate_per_ms.store(spin_chunk_rate_per_ms(2000), std::memory_order_release);
     }
     return 0;
@@ -89,6 +93,7 @@ static bool core3_probe_once() {
         g_unreaped_probe = -1;
     }
     g_probe_cpu.store(-1, std::memory_order_relaxed);
+    g_probe_mask.store(0, std::memory_order_relaxed);
     g_probe_rate_per_ms.store(0, std::memory_order_relaxed);
     SceUID id = sceKernelCreateThread("core3-probe", core3_probe_main, prio_abs(0), 0x4000, 0, kCpu3Mask, nullptr);
     if (id < 0) {
@@ -103,34 +108,42 @@ static bool core3_probe_once() {
         if (sceKernelWaitThreadEnd(id, &stat, &timeout) >= 0) ok = 1;
     }
     if (rc >= 0 && !ok) {
-        // Let the short-lived worker finish on Core 2 instead of deleting a live thread.
+        // Demote priority to lowest (191) and move off Core 3 to Core 2 before cleanup so it never starves Core 3.
+        sceKernelChangeThreadPriority(id, 191);
         sceKernelChangeThreadCpuAffinityMask(id, SCE_KERNEL_CPU_MASK_USER_2);
-        g_unreaped_probe = id;
+        int stat = 0;
+        SceUInt grace = 50000;
+        if (sceKernelWaitThreadEnd(id, &stat, &grace) >= 0) {
+            sceKernelDeleteThread(id);
+        } else {
+            g_unreaped_probe = id;
+        }
     } else {
         sceKernelDeleteThread(id);
     }
     const int cpu = g_probe_cpu.load(std::memory_order_acquire);
+    const int mask = g_probe_mask.load(std::memory_order_acquire);
     int spin_share_permille = 0;
-    if (ok && cpu == 3) {
+    if (ok && cpu == 3 && mask == kCpu3Mask) {
         const uint64_t base_rate = spin_chunk_rate_per_ms(1000);
         const uint64_t probe_rate = g_probe_rate_per_ms.load(std::memory_order_acquire);
         spin_share_permille = base_rate > 0 ? (int)((probe_rate * 1000ull + base_rate / 2) / base_rate) : 1000;
         if (spin_share_permille > 1000) spin_share_permille = 1000;
     }
-    const bool usable = ok && cpu == 3 && spin_share_permille >= 200;
-    logf("core3: probe thread ran on CPU %d (start rc=0x%08X, spin_share=%d/1000): %s", cpu, (unsigned)rc,
-         spin_share_permille, usable ? "the fourth core is usable" : "not usable, helper threads stay on core 2");
+    const bool usable = ok && cpu == 3 && mask == kCpu3Mask && spin_share_permille >= 200;
+    logf("core3: probe thread ran on CPU %d (mask=0x%X, start rc=0x%08X, spin_share=%d/1000): %s", cpu, (unsigned)mask,
+         (unsigned)rc, spin_share_permille, usable ? "the fourth core is usable" : "not usable, helper threads stay on core 2");
     return usable;
 }
 
-// One probe can miss for a moment (the thread placed elsewhere, a slow start): it is tried up to g_core3_retries times, a few
-// milliseconds apart, and the number of tries is logged.
-static int g_core3_retries = 6;
+// One probe can miss for a moment (the thread placed elsewhere, a slow start): it is tried up to g_core3_retries times,
+// 25 ms apart (up to 500 ms bounded max under heavy boot contention), and the number of tries is logged.
+static int g_core3_retries = 20;
 static int g_core3_tries = 0;
 static bool core3_probe() {
     int tried = 0;
     const int won = retry_probe(g_core3_retries < 1 ? 1 : g_core3_retries, [](int) { return core3_probe_once(); },
-                                [](int n) { logf("core3: probe try %d failed, trying again", n); sceKernelDelayThread(8000); }, &tried);
+                                [](int n) { logf("core3: probe try %d failed, trying again", n); sceKernelDelayThread(25000); }, &tried);
     g_core3_tries = tried;
     if (tried > 1) logf("core3: probe %s after %d tries", won ? "worked" : "did not work", tried);
     return won != 0;
@@ -306,6 +319,10 @@ namespace {
 SceUID g_log_fd = -1;
 bool g_log_sync = false;
 char g_log_path[512] = "";
+// log.txt is capped per run: after kLogCapBytes one line says so and the file stops growing. The run before is kept as log.1.txt (see init()).
+constexpr uint64_t kLogCapBytes = 8u * 1024u * 1024u;
+uint64_t g_log_bytes = 0;
+bool g_log_capped = false;
 SceKernelLwMutexWork g_log_mtx;
 bool g_log_mtx_ok = false;
 uint64_t g_t0 = 0;
@@ -333,6 +350,14 @@ static void log_flush_locked() {
 // for what the writer takes from the queue).
 static void log_write_direct(const char* text, size_t len) {
     log_lock();
+    if (g_log_capped) { log_unlock(); return; }
+    if (g_log_bytes + len > kLogCapBytes) {
+        static const char kCapped[] = "[log] log capped at 8 MiB: later lines are not written to this file (the run before is in log.1.txt)\n";
+        text = kCapped;
+        len = sizeof(kCapped) - 1;
+        g_log_capped = true;
+    }
+    g_log_bytes += len;
     if (g_log_fd < 0 && g_log_path[0]) {
         g_log_fd = sceIoOpen(g_log_path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0777);
     }
@@ -885,43 +910,115 @@ int clock_measure_mhz() {
     return best;
 }
 
-static int g_arm_requested = 0;
+static std::atomic<int> g_arm_requested{0};
 static int g_bus_requested = 0;
 static int g_gpu_requested = 0;
 static int g_xbar_requested = 0;
+static std::atomic<bool> g_arm_manual_set{false};
+static std::atomic<bool> g_arm_defer_started{false};
+static TbSpinLock g_arm_clock_lock;
+
+// Defer boot ARM clock request by 1 s so PSVshellPlus can apply its 500 MHz title profile without racing us.
+// Uses SCE_KERNEL_CPU_MASK_USER_2 directly so it never triggers core3_usable() before config_load().
+static int deferred_arm_clock_thread(SceSize, void*) {
+    const uint64_t elapsed = now_us();
+    if (elapsed < 1000000ull) {
+        sceKernelDelayThread((SceUInt)(1000000ull - elapsed));
+    }
+    if (!g_arm_manual_set.load(std::memory_order_acquire)) {
+        const int measured = clock_measure_mhz();
+        int req = 0, rc = 0, cur = 0;
+        bool set_444 = false;
+        {
+            TbSpinGuard guard(g_arm_clock_lock);
+            if (!g_arm_manual_set.load(std::memory_order_acquire)) {
+                cur = scePowerGetArmClockFrequency();
+                if (measured >= 470) {
+                    g_arm_requested.store(0, std::memory_order_release);   // plugin owns the ARM clock, resume leaves it alone
+                    req = 500;
+                } else if (cur > 444) {
+                    g_arm_requested.store(cur, std::memory_order_release);
+                    req = cur;
+                } else {
+                    req = 444;
+                    rc = scePowerSetArmClockFrequency(444);
+                    g_arm_requested.store(444, std::memory_order_release);
+                    cur = scePowerGetArmClockFrequency();
+                    set_444 = true;
+                }
+            }
+        }
+        if (req > 0) {
+            const int final_mhz = set_444 ? clock_measure_mhz() : measured;
+            logf("clocks: deferred 1s ARM check: %d->%d (rc=0x%08X), measures %d MHz%s",
+                 req, cur, (unsigned)rc, final_mhz, measured >= 470 ? " (profile active)" : "");
+        }
+    }
+    sceKernelExitDeleteThread(0);
+    return 0;
+}
 
 ClockReport clocks_set_max() {
     ClockReport c;
     c.req_arm = 444; c.req_bus = 222; c.req_gpu = 222; c.req_xbar = 166;
-    const int cur_arm = scePowerGetArmClockFrequency();
-    // PSVshellPlus/overclock plugins run the core at 500 MHz while the system still reports 333: measure first and never
-    // lower a faster clock with the 444 request.
-    const int measured_arm = clock_measure_mhz();
-    bool set_arm = false;
-    if (measured_arm >= 470) {
-        c.req_arm = 500;
-        c.rc_arm = 0;
-    } else if (cur_arm > 444) {
-        c.req_arm = cur_arm;
-        c.rc_arm = 0;
-    } else {
-        c.rc_arm = scePowerSetArmClockFrequency(c.req_arm);
-        set_arm = true;
-    }
-    g_arm_requested = measured_arm >= 470 ? 0 : c.req_arm;   // 0: a plugin owns the ARM clock, resume leaves it alone
     g_bus_requested = c.req_bus;
     g_gpu_requested = c.req_gpu;
     g_xbar_requested = c.req_xbar;
     c.rc_bus = scePowerSetBusClockFrequency(c.req_bus);
     c.rc_gpu = scePowerSetGpuClockFrequency(c.req_gpu);
     c.rc_xbar = scePowerSetGpuXbarClockFrequency(c.req_xbar);
+
+    bool deferred = false;
+    bool set_arm = false;
+    int measured_arm = 0;
+    if (!g_arm_manual_set.load(std::memory_order_acquire)) {
+        if (now_us() < 1000000ull && !g_arm_defer_started.exchange(true, std::memory_order_acq_rel)) {
+            const SceUID id = sceKernelCreateThread("plat-armclk", deferred_arm_clock_thread, prio_abs(0), 0x4000, 0,
+                                                    SCE_KERNEL_CPU_MASK_USER_2, nullptr);
+            if (id >= 0) {
+                if (sceKernelStartThread(id, 0, nullptr) >= 0) deferred = true;
+                else sceKernelDeleteThread(id);
+            }
+        }
+        if (!deferred) {
+            measured_arm = clock_measure_mhz();
+            TbSpinGuard guard(g_arm_clock_lock);
+            if (!g_arm_manual_set.load(std::memory_order_acquire)) {
+                const int cur_arm = scePowerGetArmClockFrequency();
+                if (measured_arm >= 470) {
+                    c.req_arm = 500;
+                    c.rc_arm = 0;
+                    g_arm_requested.store(0, std::memory_order_release);
+                } else if (cur_arm > 444) {
+                    c.req_arm = cur_arm;
+                    c.rc_arm = 0;
+                    g_arm_requested.store(cur_arm, std::memory_order_release);
+                } else {
+                    c.rc_arm = scePowerSetArmClockFrequency(c.req_arm);
+                    g_arm_requested.store(c.req_arm, std::memory_order_release);
+                    set_arm = true;
+                }
+            }
+        } else {
+            c.req_arm = 0;
+        }
+    } else {
+        c.req_arm = g_arm_requested.load(std::memory_order_acquire);
+    }
+
     ClockReport r = clocks_read();
     c.arm = r.arm; c.bus = r.bus; c.gpu = r.gpu; c.xbar = r.xbar;
-    const int final_mhz = set_arm ? clock_measure_mhz() : measured_arm;
-    logf("clocks: arm %d->%d (rc=0x%08X) bus %d->%d (rc=0x%08X) gpu %d->%d (rc=0x%08X) xbar %d->%d (rc=0x%08X)",
-         c.req_arm, c.arm, (unsigned)c.rc_arm, c.req_bus, c.bus, (unsigned)c.rc_bus, c.req_gpu, c.gpu, (unsigned)c.rc_gpu,
-         c.req_xbar, c.xbar, (unsigned)c.rc_xbar);
-    logf("clocks: the ARM core measures %d MHz (the system reports %d)", final_mhz, c.arm);
+    if (deferred) {
+        logf("clocks: bus %d->%d (rc=0x%08X) gpu %d->%d (rc=0x%08X) xbar %d->%d (rc=0x%08X); ARM request deferred 1s (reported %d MHz)",
+             c.req_bus, c.bus, (unsigned)c.rc_bus, c.req_gpu, c.gpu, (unsigned)c.rc_gpu,
+             c.req_xbar, c.xbar, (unsigned)c.rc_xbar, c.arm);
+    } else {
+        const int final_mhz = set_arm ? clock_measure_mhz() : (measured_arm > 0 ? measured_arm : clock_measure_mhz());
+        logf("clocks: arm %d->%d (rc=0x%08X) bus %d->%d (rc=0x%08X) gpu %d->%d (rc=0x%08X) xbar %d->%d (rc=0x%08X)",
+             c.req_arm, c.arm, (unsigned)c.rc_arm, c.req_bus, c.bus, (unsigned)c.rc_bus, c.req_gpu, c.gpu, (unsigned)c.rc_gpu,
+             c.req_xbar, c.xbar, (unsigned)c.rc_xbar);
+        logf("clocks: the ARM core measures %d MHz (the system reports %d)", final_mhz, c.arm);
+    }
     return c;
 }
 
@@ -1348,8 +1445,25 @@ bool pad_poll(PadState* out) {
 
     if (g_port_info_ok) {
         // Poll any connected DS3/DS4/VIRT on ports 1..4 alongside port 0 so ds4vita / MiniVitaTV is never starved by idle port 0.
+        // On handheld Vita (!sceKernelIsPSVitaTV()), if port[0] == VIRT (MiniVitaTV), check PHY on ports 1..4 BEFORE DS3/DS4/VIRT
+        // so built-in handheld buttons remain P1 while preserving port-0 VIRT (reVita) handling.
+        const bool is_pstv = (sceKernelIsPSVitaTV() != 0);
+        const bool minivitatv_phy_first = !is_pstv && (g_port_info.port[0] == SCE_CTRL_TYPE_VIRT);
         SceCtrlData polled[5]{};
         bool valid[5]{};
+        if (minivitatv_phy_first) {
+            for (int p = 1; p <= 4; ++p) {
+                if (g_port_info.port[p] == SCE_CTRL_TYPE_PHY && sceCtrlPeekBufferPositive2(p, &polled[p], 1) > 0) {
+                    valid[p] = true;
+                    if (!got && ctrl_has_input(polled[p])) {
+                        d = polled[p];
+                        active_port = p;
+                        g_last_active_port = p;
+                        got = true;
+                    }
+                }
+            }
+        }
         for (int p = 1; p <= 4; ++p) {
             if (g_port_info.port[p] == SCE_CTRL_TYPE_DS3 || g_port_info.port[p] == SCE_CTRL_TYPE_DS4 ||
                 g_port_info.port[p] == SCE_CTRL_TYPE_VIRT) {
@@ -1378,11 +1492,22 @@ bool pad_poll(PadState* out) {
                 }
             }
         }
-        // While idle, stick to g_last_active_port if still responding, otherwise fall back to port 0 or any valid DS3/DS4.
+        // While idle, stick to g_last_active_port if still responding, otherwise prefer MiniVitaTV PHY on 1..4, port 0, or any valid 1..4.
         if (!got && g_last_active_port >= 0 && g_last_active_port <= 4 && valid[g_last_active_port]) {
             d = polled[g_last_active_port];
             active_port = g_last_active_port;
             got = true;
+        }
+        if (!got && minivitatv_phy_first) {
+            for (int p = 1; p <= 4; ++p) {
+                if (g_port_info.port[p] == SCE_CTRL_TYPE_PHY && valid[p]) {
+                    d = polled[p];
+                    active_port = p;
+                    g_last_active_port = p;
+                    got = true;
+                    break;
+                }
+            }
         }
         if (!got && valid[0]) {
             d = polled[0];
@@ -1613,7 +1738,9 @@ int psvshell_profile_set(int mhz) {
 }
 
 int clock_set_arm(int mhz, int* applied_mhz) {
-    g_arm_requested = mhz;
+    TbSpinGuard guard(g_arm_clock_lock);
+    g_arm_manual_set.store(true, std::memory_order_release);
+    g_arm_requested.store(mhz, std::memory_order_release);
     const int rc = scePowerSetArmClockFrequency(mhz);
     const int now = scePowerGetArmClockFrequency();
     if (applied_mhz) *applied_mhz = now;
@@ -1686,16 +1813,20 @@ static const unsigned kPowerResumeBits = SCE_POWER_CB_SYSTEM_RESUME | SCE_POWER_
 
 // What is done once after the console came back (the notification comes in several bits, one after the other: the first one counts).
 static void do_resume() {
-    const uint32_t n = ++g_resumes;
+    const uint32_t n = g_resumes.fetch_add(1, std::memory_order_acq_rel) + 1u;
     sceKernelDelayThread(300000);   // let the system settle: the pad, the card and the audio device wake up
     clock_sync_wide();
     logf("resume %u: the console is back; re-checking the clock, core 3, the audio port and the disc image", (unsigned)n);
-    if (g_arm_requested > 0) {
-        const int before = scePowerGetArmClockFrequency();
-        if (before != g_arm_requested && before <= 444) {
-            const int rc = scePowerSetArmClockFrequency(g_arm_requested);
-            logf("resume %u: the ARM clock was %d MHz, asked for %d again (rc=0x%08X), now %d MHz", (unsigned)n, before,
-                 g_arm_requested, (unsigned)rc, scePowerGetArmClockFrequency());
+    {
+        TbSpinGuard guard(g_arm_clock_lock);
+        const int arm_req = g_arm_requested.load(std::memory_order_acquire);
+        if (arm_req > 0) {
+            const int before = scePowerGetArmClockFrequency();
+            if (before != arm_req && before <= 444) {
+                const int rc = scePowerSetArmClockFrequency(arm_req);
+                logf("resume %u: the ARM clock was %d MHz, asked for %d again (rc=0x%08X), now %d MHz", (unsigned)n, before,
+                     arm_req, (unsigned)rc, scePowerGetArmClockFrequency());
+            }
         }
     }
     if (g_bus_requested > 0 && scePowerGetBusClockFrequency() != g_bus_requested) scePowerSetBusClockFrequency(g_bus_requested);
@@ -1811,6 +1942,17 @@ bool init(const InitParams& p) {
         char full[256];
         path_resolve(Root::Data, p.log_file, full, sizeof(full));
         snprintf(g_log_path, sizeof(g_log_path), "%s", full);
+        g_log_bytes = 0;
+        g_log_capped = false;
+        {   // keep the run before as log.1.txt (one generation); sceIoRename fails when the target exists, so it is removed first
+            char prev[260];
+            const char* dot = strrchr(full, '.');
+            const char* slash = strrchr(full, '/');
+            const size_t stem = (dot && (!slash || dot > slash)) ? (size_t)(dot - full) : strlen(full);
+            snprintf(prev, sizeof(prev), "%.*s.1%s", (int)stem, full, full + stem);
+            sceIoRemove(prev);
+            sceIoRename(full, prev);
+        }
         sceIoRemove(full);   // Vita3K ignores SCE_O_TRUNC: start from a really empty file
         g_log_fd = sceIoOpen(full, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
         g_log_sync = p.log_sync_each_line;
@@ -1838,8 +1980,15 @@ void shutdown() {
     log_unlock();
 }
 
+extern "C" void infected_mark_clean_exit(void) __attribute__((weak));
+extern "C" unsigned infected_resume_generation(void) { return g_resumes.load(std::memory_order_acquire); }
+
 void exit_process(int code) {
     (void)code;
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Waddress"
+    if (infected_mark_clean_exit != nullptr) infected_mark_clean_exit();
+#pragma GCC diagnostic pop
     sceKernelExitProcess(0);
     for (;;) {}
 }

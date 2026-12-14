@@ -52,14 +52,14 @@ static inline float unary_value(uint32_t operation, float value) {
     case 5u: return value < -1.0f ? -1.0f : (value > 1.0f ? 1.0f : value); // vsat1
     case 16u: return 1.0f / value;                                      // vrcp
     case 17u: return 1.0f / std::sqrt(value);                           // vrsq
-    case 18u: return std::sin(value * half_pi);                         // vsin
-    case 19u: return std::cos(value * half_pi);                         // vcos
+    case 18u: return lean_fast_sinf(value * half_pi);                  // vsin
+    case 19u: return lean_fast_cosf(value * half_pi);                  // vcos
     case 20u: return std::exp2(value);                                  // vexp2
     case 21u: return std::log2(value);                                  // vlog2
     case 22u: return std::fabs(std::sqrt(value));                       // vsqrt
     case 23u: return std::asin(value) * two_over_pi;                    // vasin
     case 24u: return -1.0f / value;                                     // vnrcp
-    case 26u: return -std::sin(value * half_pi);                        // vnsin
+    case 26u: return -lean_fast_sinf(value * half_pi);                 // vnsin
     default: return 1.0f / std::exp2(value);                            // vrexp2
     }
 }

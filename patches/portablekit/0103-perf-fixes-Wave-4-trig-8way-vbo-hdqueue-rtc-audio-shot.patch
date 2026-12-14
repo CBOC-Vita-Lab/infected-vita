@@ -1,0 +1,536 @@
+From e9065ef3cb148ffa035337fd609162445af778d8 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 23:55:11 -0500
+Subject: [PATCH] perf+fixes: Wave 4 inline Cephes trig, 8-way static VBO, HD
+ queue, RTC WallClock, audio restart fade, gl_shot_at_s
+
+---
+ host/audio/audio_sink.cpp   | 36 ++++++++++++++--
+ host/gpu/ge_state.hpp       |  4 +-
+ host/gpu/gl/gl_post.inc     | 84 +++++++++++++++++++++++++++++++++++++
+ host/gpu/gl/gl_renderer.cpp | 24 ++++++++++-
+ host/gpu/gl/gl_renderer.hpp |  8 ++++
+ host/hle/hle_system.cpp     | 14 +++----
+ host/kernel/rtc_time.hpp    | 29 +++++++++++++
+ src/arm_aot_hooks.cpp       | 64 ++++++++++++++++++++++++----
+ tests/rtc_tests.cpp         | 24 +++++++++++
+ 9 files changed, 265 insertions(+), 22 deletions(-)
+
+diff --git a/host/audio/audio_sink.cpp b/host/audio/audio_sink.cpp
+index 144e645..1885dfe 100644
+--- a/host/audio/audio_sink.cpp
++++ b/host/audio/audio_sink.cpp
+@@ -140,6 +140,11 @@ struct AudioSink::Impl {
+     UnderrunFader fader;
+     Cushion cushion{static_cast<std::uint32_t>(kPulledPrebufferFrames), 882u, 5632u};
+     bool cushion_on{true};
++    // <prefix>_AUDIO_RESTART_FADE=0 disables; default 64 frames (1.5 ms): the first 64 frames of what a restarted producer writes come in from zero.
++    // A producer that stalled (a load, a long frame) and starts again at the write target begins a chunk mid-wave: a click, which the underrun fade
++    // cannot see when another producer keeps the ring from running dry.
++    std::uint32_t restart_fade{64u};
++    std::uint64_t window_restart_fades{};
+ 
+     // What each producer (a channel's cursor) had queued ahead of the device at its last write, and when (in pulls: the device's own
+     // clock). Eight producers are more than the game has channels.
+@@ -226,18 +231,20 @@ struct AudioSink::Impl {
+         ++seconds;
+         if (dump.active()) dump.flush();
+         if (trace) {
+-            std::printf("[audio] %llus emu=%.3f frames=%llu peak=%d rms=%.1f silent=%llu dropped=%llu writes=%llu restarts=%llu\n",
++            std::printf("[audio] %llus emu=%.3f frames=%llu peak=%d rms=%.1f silent=%llu dropped=%llu writes=%llu restarts=%llu restart_fades=%llu\n",
+                         static_cast<unsigned long long>(seconds),
+                         time_source != nullptr ? static_cast<double>(time_source()) / 1e6 : 0.0,
+                         static_cast<unsigned long long>(window_frames), window_peak, rms,
+                         static_cast<unsigned long long>(window_silent),
+                         static_cast<unsigned long long>(window_dropped),
+                         static_cast<unsigned long long>(window_writes),
+-                        static_cast<unsigned long long>(window_restarts));
++                        static_cast<unsigned long long>(window_restarts),
++                        static_cast<unsigned long long>(window_restart_fades));
+             std::fflush(stdout);
+         }
+         window_writes = 0u;
+         window_restarts = 0u;
++        window_restart_fades = 0u;
+         window_frames = 0u;
+         window_silent = 0u;
+         window_dropped = 0u;
+@@ -293,6 +300,8 @@ void AudioSink::initialize() {
+         std::cout << "Audio: disabled by " << portablekit::env_name("NO_AUDIO") << "\n";
+         return;
+     }
++    const char *restart_fade = portablekit::env("AUDIO_RESTART_FADE");
++    const std::uint32_t want_restart_fade = (restart_fade == nullptr || std::strcmp(restart_fade, "0") != 0) ? 64u : 0u;
+     if (g_output.write != nullptr || g_output.pulls) {
+         // Configure sink state under impl.lock BEFORE g_output.open() starts the device pull thread.
+         const char *fade = portablekit::env("AUDIO_FADE");
+@@ -303,6 +312,7 @@ void AudioSink::initialize() {
+             if (impl.output_pulls) impl.prebuffer = kPulledPrebufferFrames;
+             impl.fader.set_apply(fade == nullptr || std::strcmp(fade, "0") != 0);
+             impl.cushion_on = cushion == nullptr || std::strcmp(cushion, "0") != 0;
++            impl.restart_fade = want_restart_fade;
+         }
+         if (g_output.open != nullptr && !g_output.open()) {
+             std::cerr << "Audio: the platform device did not open; running silent\n";
+@@ -313,11 +323,12 @@ void AudioSink::initialize() {
+             impl.output_open = true;
+         }
+         std::cout << "Audio: underrun fade " << (impl.fader.apply_enabled() ? "on" : "off") << ", adaptive cushion "
+-                  << (impl.cushion_on ? "on" : "off") << "\n";
++                  << (impl.cushion_on ? "on" : "off") << ", restart fade-in " << impl.restart_fade << " frames\n";
+         if (g_output.set_gain != nullptr) g_output.set_gain(impl.gain);
+         std::cout << "Audio: 44100 Hz stereo playback open (platform device, " << (impl.output_pulls ? "pulled" : "pushed") << ")\n";
+         return;
+     }
++    impl.restart_fade = want_restart_fade;
+ #if defined(PORTABLEKIT_HAS_SDL_AUDIO)
+     if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+         std::cerr << "Audio: SDL_InitSubSystem failed (" << SDL_GetError() << "); running silent\n";
+@@ -477,10 +488,12 @@ void AudioSink::mix(std::uint64_t &cursor, const std::int16_t *frames, std::size
+     // at the write target rather than writing frames that already played.
+     ++impl.window_writes;
+     ++impl.total_writes;
++    bool restarted = false;
+     if (cursor < impl.read_position + impl.prebuffer / 4u) {
+         cursor = impl.read_position + impl.prebuffer;
+         ++impl.window_restarts;
+         ++impl.total_restarts;
++        restarted = true;
+     }
+     if (impl.output_pulls) {
+         Impl::ProducerMark *mark = nullptr;
+@@ -525,6 +538,23 @@ void AudioSink::mix(std::uint64_t &cursor, const std::int16_t *frames, std::size
+ 
+     const std::int32_t left_gain = static_cast<std::int32_t>(std::min<std::uint32_t>(left_volume, 0x8000u));
+     const std::int32_t right_gain = static_cast<std::int32_t>(std::min<std::uint32_t>(right_volume, 0x8000u));
++    if (restarted && impl.restart_fade != 0u && count != 0u) {
++        // The first frames of a restarted producer come in from zero: a rising ramp over its own samples only;
++        // the ring's other producers are not touched.
++        const std::size_t n = std::min<std::size_t>(count, impl.restart_fade);
++        for (std::size_t i = 0; i < n; ++i) {
++            const std::int32_t ramp = static_cast<std::int32_t>(i + 1u);
++            const std::size_t slot = static_cast<std::size_t>((cursor + i) % kRingFrames) * kChannels;
++            const std::int32_t left = (((static_cast<std::int32_t>(frames[i * kChannels]) * left_gain) >> 15) * ramp) / static_cast<std::int32_t>(n + 1u);
++            const std::int32_t right = (((static_cast<std::int32_t>(frames[i * kChannels + 1u]) * right_gain) >> 15) * ramp) / static_cast<std::int32_t>(n + 1u);
++            impl.ring[slot] = saturate(impl.ring[slot] + left);
++            impl.ring[slot + 1u] = saturate(impl.ring[slot + 1u] + right);
++        }
++        frames += n * kChannels;
++        cursor += n;
++        count -= n;
++        ++impl.window_restart_fades;
++    }
+     const std::size_t start = static_cast<std::size_t>(cursor % kRingFrames);
+     const std::size_t first = std::min(count, kRingFrames - start);
+     const std::size_t second = count - first;
+diff --git a/host/gpu/ge_state.hpp b/host/gpu/ge_state.hpp
+index 4c0ac46..2f003e0 100644
+--- a/host/gpu/ge_state.hpp
++++ b/host/gpu/ge_state.hpp
+@@ -117,7 +117,7 @@ using CompactVertexBytes = std::vector<std::uint8_t, UninitializedAllocator<std:
+ 
+ struct StaticVboDirectory {
+     static constexpr std::size_t kSets = 512u;
+-    static constexpr std::size_t kWays = 4u;
++    static constexpr std::size_t kWays = 8u;
+     static constexpr std::size_t kSetMask = kSets - 1u;
+     static constexpr std::size_t kSlots = kSets * kWays;
+     static constexpr std::size_t kMask = kSlots - 1u;
+@@ -613,7 +613,7 @@ private:
+     static constexpr std::size_t kStaticVertCacheSlots = 256u;
+     std::array<StaticVertSlot, kStaticVertCacheSlots> static_vert_cache_{};
+ 
+-    // 4-way set-associative metadata-only cache for compact/GPU-skinned static VBOs (512 sets x 4 ways = 2048 slots).
++    // 8-way set-associative metadata-only cache for compact/GPU-skinned static VBOs (512 sets x 8 ways = 4096 slots).
+     // Holds no vertex/index copies on Core 2 (zero walker-arena bloat); on rare GPU eviction, falls through to re-decode once.
+     // One slot of the compact-mesh (static VBO) cache, 96 bytes in three 32-byte lines (a Cortex-A9 line): line 0 is everything the
+     // match test of a lookup reads (address, index address, vertex type, count, vertex count, the layout, the flags), so a lookup
+diff --git a/host/gpu/gl/gl_post.inc b/host/gpu/gl/gl_post.inc
+index 51fb95f..918a32a 100644
+--- a/host/gpu/gl/gl_post.inc
++++ b/host/gpu/gl/gl_post.inc
+@@ -873,7 +873,91 @@
+     // Puts a finished picture where it is seen: on the window if there is one (the Vita) and, for a picture that has
+     // something added to it (the counter, the overlay, a supersampled preview that needs averaging down), in the
+     // final picture that read_presented returns. Without any of those the game's target goes to the window as it is.
++    // gl_shot_at_s: the frame about to be swapped (the window's final picture) read back for the first swap at or after each configured second; a helper
++    // thread writes it. Only the swaps that take a shot pay anything.
++    std::chrono::steady_clock::time_point shot_t0_ = std::chrono::steady_clock::now();
++    std::size_t shot_next_{0};
++
++    // Writes one shot: runs on a helper thread when host threads are enabled (or on the GL thread otherwise). A failed
++    // write is reported and the partial file removed; nothing here may throw.
++    static void write_shot_ppm(const std::string &dir, std::uint32_t at, std::int32_t w, std::int32_t h, bool reversed,
++                               const std::vector<std::uint8_t> &rgba) noexcept {
++#if defined(__cpp_exceptions)
++        try {
++#endif
++            std::error_code ec;
++            std::filesystem::create_directories(dir, ec);
++            const std::string path = dir + "/shot-" + std::to_string(at) + ".ppm";
++            std::FILE *f = std::fopen(path.c_str(), "wb");
++            if (f == nullptr) { std::cerr << "[gl] shot: cannot write " << path << std::endl; return; }
++            bool ok = std::fprintf(f, "P6\n%d %d\n255\n", w, h) > 0;
++            std::vector<std::uint8_t> row(static_cast<std::size_t>(w) * 3u);
++            for (std::int32_t y = 0; ok && y < h; ++y) {
++                const std::int32_t src = reversed ? h - 1 - y : y;
++                const std::uint8_t *p = rgba.data() + static_cast<std::size_t>(src) * static_cast<std::size_t>(w) * 4u;
++                for (std::int32_t x = 0; x < w; ++x) {
++                    const std::size_t dst = static_cast<std::size_t>(x) * 3u;
++                    const std::size_t off = static_cast<std::size_t>(x) * 4u;
++                    row[dst] = p[off];
++                    row[dst + 1u] = p[off + 1u];
++                    row[dst + 2u] = p[off + 2u];
++                }
++                ok = std::fwrite(row.data(), 1, row.size(), f) == row.size();
++            }
++            ok = (std::fclose(f) == 0) && ok;
++            if (!ok) {
++                std::remove(path.c_str());
++                std::cerr << "[gl] shot: writing " << path << " failed (disk full?)" << std::endl;
++                return;
++            }
++            std::cout << "[gl] shot: " << path << " (" << w << "x" << h << ")" << std::endl;
++#if defined(__cpp_exceptions)
++        } catch (...) {
++            std::cerr << "[gl] shot: the write failed" << std::endl;
++        }
++#endif
++    }
++
++    void take_shot() {
++        const double now_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - shot_t0_).count();
++        if (now_s < static_cast<double>(settings.shot_at_s[shot_next_])) return;
++        const std::uint32_t at = settings.shot_at_s[shot_next_++];
++        while (shot_next_ < settings.shot_at_s.size() && now_s >= static_cast<double>(settings.shot_at_s[shot_next_])) ++shot_next_;   // a stall: one shot, not a burst
++        const auto w = static_cast<std::int32_t>(glp::caps().window_width);
++        const auto h = static_cast<std::int32_t>(glp::caps().window_height);
++        if (!glp::has_window() || w <= 0 || h <= 0) return;
++#if defined(__cpp_exceptions)
++        try {   // the GL thread must survive a shot: no data directory (a build without HOME), no memory, no thread
++#endif
++            std::string dir = settings.shot_dir;
++            if (dir.empty()) dir = (install::user_data_directory() / "shots").string();
++            const bool reversed = settings.shot_flip < 0 ? !glp::caps().window_flip_y : settings.shot_flip != 0;
++            auto rgba = std::make_shared<std::vector<std::uint8_t>>(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4u);
++            if (cache.fbo != 0u) { glBindFramebuffer(GL_FRAMEBUFFER, 0u); cache.fbo = 0u; }
++            glPixelStorei(GL_PACK_ALIGNMENT, 1);
++            glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba->data());
++#if !defined(PORTABLEKIT_NO_HOST_THREADS)
++#if defined(__cpp_exceptions)
++            try {
++                std::thread([dir, at, w, h, reversed, rgba]() { write_shot_ppm(dir, at, w, h, reversed, *rgba); }).detach();   // the buffer is the thread's own (shared_ptr)
++            } catch (const std::system_error &) {
++                write_shot_ppm(dir, at, w, h, reversed, *rgba);   // no thread to be had: written here, once
++            }
++#else
++            std::thread([dir, at, w, h, reversed, rgba]() { write_shot_ppm(dir, at, w, h, reversed, *rgba); }).detach();
++#endif
++#else
++            write_shot_ppm(dir, at, w, h, reversed, *rgba);
++#endif
++#if defined(__cpp_exceptions)
++        } catch (const std::exception &e) {
++            std::cerr << "[gl] shot " << at << " skipped: " << e.what() << std::endl;
++        }
++#endif
++    }
++
+     void timed_swap() {
++        if (shot_next_ < settings.shot_at_s.size()) take_shot();
+         client_arrays();   // ensure default VAO 0 is bound so platform overlay compositing never modifies our scratch VAOs
+         if (settings.timing == 0u) {
+             glp::swap_buffers();
+diff --git a/host/gpu/gl/gl_renderer.cpp b/host/gpu/gl/gl_renderer.cpp
+index 4b7e019..d8ce68b 100644
+--- a/host/gpu/gl/gl_renderer.cpp
++++ b/host/gpu/gl/gl_renderer.cpp
+@@ -15,6 +15,7 @@
+ 
+ #include "../../overlay/overlay_menu.hpp"
+ #include "../../settings/port_settings.hpp"
++#include "../../install/user_data.hpp"
+ #include "../../perf/frame_stats.hpp"
+ #include "../../perf/phase_timers.hpp"
+ #include "../../perf/walk_prof.hpp"
+@@ -38,6 +39,7 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <cstdlib>
++#include <filesystem>
+ #include <chrono>
+ #include <cmath>
+ #include <cstddef>
+@@ -2611,7 +2613,12 @@ struct GlRenderer::Impl {
+     // hd_stale_frames (600) go, oldest first, down to 70 %; the textures are made again from the pack when they are drawn again.
+     void release_stale_hd() {
+         const std::uint64_t budget = hd.budget_bytes();
+-        if (budget == 0u || hd.resident_bytes() <= budget / 100u * 85u || frames < hd_release_next) return;
++        if (budget == 0u) return;
++        if (hd.resident_bytes() <= budget / 100u * 85u) {   // back under the line: a queue left over from a batch is stale (new textures went stale since)
++            if (!hd_release_queue_.empty()) { hd_release_queue_.clear(); hd_release_queue_pos_ = 0u; }
++            return;
++        }
++        if (frames < hd_release_next) return;
+         hd_release_next = frames + kHdReleaseInterval;
+         const std::uint64_t goal = budget / 100u * 70u;
+         const std::uint64_t batch = settings.hd_release_batch;   // 0 = all at once, as before
+@@ -6738,6 +6745,18 @@ bool apply_gl_setting(GlSettings &settings, const std::string &name, const std::
+         else if (value == "off" || value == "2") settings.glow_mode = 2u;
+         else settings.glow_mode = std::min(u32, 2u);
+     }
++    else if (name == "shot_at_s") {
++        settings.shot_at_s.clear();
++        std::stringstream list(value);
++        std::string item;
++        while (std::getline(list, item, ',')) {
++            const auto seconds = static_cast<std::uint32_t>(std::strtoul(item.c_str(), nullptr, 10));
++            if (seconds != 0u) settings.shot_at_s.push_back(seconds);
++        }
++        std::sort(settings.shot_at_s.begin(), settings.shot_at_s.end());
++    }
++    else if (name == "shot_dir") settings.shot_dir = value;
++    else if (name == "shot_flip") settings.shot_flip = value.empty() ? -1 : static_cast<int>(std::strtol(value.c_str(), nullptr, 10));
+     else return false;
+     return true;
+ }
+@@ -6748,7 +6767,8 @@ const std::vector<std::string> &gl_setting_names() {
+         "writeback", "texture_budget_mb", "stats_every", "timing", "gpu_timing", "prof", "precomp", "fast_state", "prep_offload", "prep_verify", "prep_stream_chunks", "prep_stream_depth", "prep_stream_on_walker", "prep_stream_idx_align", "scratch_buffers", "texture_always_validate", "merge", "null_draw", "fill_test", "specialize", "alpha_elide", "alpha_elide_range", "blend_elide", "alpha_census", "target_precreate", "geometry_target_extent", "warm_check", "vgl_gc_pause_ms", "scene_depth_trim", "scene_mask_skip", "scene_opt", "fxaa_quality", "aa_auto", "scene_scale", "scene_scale_percent", "scene_scale_retry_s", "scene_scale_need_idle_us", "aa_auto_retry_s", "aa_auto_need_idle_us", "aa_auto_budget_ms", "aa_auto_min_frames", "test_slow_ms", "test_slow_from", "test_slow_frames", "skip_invisible", "ui_upscale", "ui_upscale_budget_us", "ui_upscale_max_us", "prewarm", "variant_dir", "compact_vertices", "gpu_skin", "static_vbo", "static_vbo_budget_mb", "static_upload_budget", "hd_release_batch", "vgl_skip_redundant", "depth_bits", "target_textures",
+         "use_glclear", "clear_sprites", "quad_clear", "rect_clamp", "cull", "lighting", "fog", "alpha_test", "blend", "depth_test", "flip_winding",
+         "trace", "trace_targets", "draw_first", "draw_last", "direct_display", "direct_fbo0", "auto_prefer_msaa", "trilinear", "shader_fp16",
+-        "lod_bias", "msaa_override", "glow_mode", "easu_branch", "auto_msaa_samples", "target_budget_mb"};
++        "lod_bias", "msaa_override", "glow_mode", "easu_branch", "auto_msaa_samples", "target_budget_mb",
++        "shot_at_s", "shot_dir", "shot_flip"};
+     return names;
+ }
+ 
+diff --git a/host/gpu/gl/gl_renderer.hpp b/host/gpu/gl/gl_renderer.hpp
+index c768399..2dbc7f4 100644
+--- a/host/gpu/gl/gl_renderer.hpp
++++ b/host/gpu/gl/gl_renderer.hpp
+@@ -211,6 +211,14 @@ struct GlSettings {
+     // Maximum replacement textures (gfx.hd_textures) freed per present by the stale-release pass, smoothing eviction hitches
+     // across multiple presents. 0 (default) = free all stale textures at once.
+     std::uint32_t hd_release_batch{0u};
++    // gl_shot_at_s=60,120,180: at the first present at or after each of these seconds since the renderer started, the final displayed frame (after the
++    // post passes, as the window gets it) is read back on the GL thread and written by a helper thread as <shot_dir>/shot-<sec>.ppm. For a Vita with the
++    // screen off (OLED safe), where nothing else can capture. Empty: nothing is done, nothing is checked but one size test per swap.
++    //  gl_shot_dir=<dir>    where (default: <the data directory>/shots)
++    //  gl_shot_flip=0|1     rows top-first (0) or the window's rows reversed (1); default -1: reversed unless the platform says its window is flipped
++    std::vector<std::uint32_t> shot_at_s;
++    std::string shot_dir;
++    int shot_flip{-1};
+     // Of ui_upscale: the most time (microseconds) the passes of one frame may take once the first has run; a texture
+     // over it is drawn as the original and done at a later frame. 0 = no limit.
+     std::uint32_t ui_upscale_budget_us{1500};
+diff --git a/host/hle/hle_system.cpp b/host/hle/hle_system.cpp
+index 9f473f3..346f703 100644
+--- a/host/hle/hle_system.cpp
++++ b/host/hle/hle_system.cpp
+@@ -21,16 +21,14 @@ namespace portablekit {
+ void register_rtc_calendar(HleRegistrar &hle);
+ namespace {
+ 
+-// Epoch the virtual PSP clock starts at, so guest wall time advances with it.
+-std::uint64_t boot_unix_us() {
+-    static const std::uint64_t value = static_cast<std::uint64_t>(
+-        std::chrono::duration_cast<std::chrono::microseconds>(
+-            std::chrono::system_clock::now().time_since_epoch()).count());
+-    return value;
++std::uint64_t guest_unix_us() {
++    // Host date in realtime clock mode (rtc::WallClock): emulated time does not run through a pause or a console sleep.
++    static rtc::WallClock wall;
++    const std::uint64_t host = static_cast<std::uint64_t>(
++        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
++    return wall.now(host, kernel().now_us(), kernel().realtime());
+ }
+ 
+-std::uint64_t guest_unix_us() { return boot_unix_us() + kernel().now_us(); }
+-
+ void success(Runtime &, AllegrexContext &ctx) { kernel().finish(ctx, 0u); }
+ 
+ // The console settings a game asks for and tells the system, under
+diff --git a/host/kernel/rtc_time.hpp b/host/kernel/rtc_time.hpp
+index 7f17132..a86c064 100644
+--- a/host/kernel/rtc_time.hpp
++++ b/host/kernel/rtc_time.hpp
+@@ -31,4 +31,33 @@ inline constexpr std::uint64_t kUnixEpochTick = 719'162ull * kTicksPerDay;
+ [[nodiscard]] std::optional<std::uint64_t> to_tick(const DateTime &date) noexcept;
+ [[nodiscard]] DateTime from_tick(std::uint64_t tick) noexcept;
+ 
++// The guest's wall clock (time(), sceRtcGetCurrentTick, sceRtcGetCurrentClock*). It used to be `boot date + the kernel's emulated time`, and
++// the emulated time stands still while the game is paused (the settings menu) and skips the console's sleep on purpose (so that no timer sees a jump),
++// so the wall clock fell behind the real date by every pause and every sleep: after a night's suspend the game's date was eight hours old, and the
++// date a game writes into a save was wrong. A real PSP's RTC keeps running through a sleep. In the realtime clock mode the wall clock is therefore the
++// host's date; it never goes back (a host that steps its date back, a user setting the time, makes the guest clock wait for it to catch up). In the
++// virtual clock mode (tests, unpaced runs) emulated time is all there is: the date of the first read plus emulated time, as before.
++class WallClock {
++public:
++    // host_us: the host's date now (microseconds since 1970); kernel_us: the kernel's emulated time; realtime: the kernel's clock follows the host's.
++    [[nodiscard]] std::uint64_t now(std::uint64_t host_us, std::uint64_t kernel_us, bool realtime) noexcept {
++        if (!started_) {
++            started_ = true;
++            boot_us_ = host_us;
++        }
++        if (!realtime) return boot_us_ + kernel_us;
++        std::uint64_t out = host_us + shift_;
++        if (out < last_) {   // the host's date went back: carry on from where the guest last saw it
++            shift_ += last_ - out;
++            out = last_;
++        }
++        last_ = out;
++        return out;
++    }
++
++private:
++    bool started_{false};
++    std::uint64_t boot_us_{0}, shift_{0}, last_{0};
++};
++
+ } // namespace portablekit::rtc
+diff --git a/src/arm_aot_hooks.cpp b/src/arm_aot_hooks.cpp
+index 79f5bc4..b500032 100644
+--- a/src/arm_aot_hooks.cpp
++++ b/src/arm_aot_hooks.cpp
+@@ -43,6 +43,56 @@ constexpr std::uint32_t kHostMask = 0x05FFFFFFu;
+ constexpr float kHalfPi = 1.57079632679489661923f;
+ constexpr float kTwoOverPi = 0.63661977236758134308f;
+ 
++// Cephes single-precision sin/cos: pure-float Cody-Waite 3-constant reduction + degree-7/6 minimax
++// polynomial for |x| < 8192, falling back to std::sin/std::cos for larger or non-finite inputs.
++[[nodiscard]] inline float pk_fast_sincos_core(float x, bool want_cos) noexcept {
++    constexpr float kDp1 = 0.78515625f;
++    constexpr float kDp2 = 2.4187564849853515625e-4f;
++    constexpr float kDp3 = 3.77489497744594108e-8f;
++    const std::uint32_t u = std::bit_cast<std::uint32_t>(x);
++    bool sign = false;
++    if ((u & 0x80000000u) != 0u) {
++        x = -x;
++        sign = !want_cos;
++    }
++    int j = static_cast<int>(x * 1.27323954473516f);
++    j = (j + 1) & ~1;
++    const float y = static_cast<float>(j);
++    j &= 7;
++    if (j > 3) {
++        j -= 4;
++        sign = !sign;
++    }
++    if (want_cos && j > 1) {
++        sign = !sign;
++    }
++    x = ((x - y * kDp1) - y * kDp2) - y * kDp3;
++    const float z = x * x;
++    float r;
++    if (want_cos ? (j == 0 || j == 3) : (j == 1 || j == 2)) {
++        r = ((2.443315711809948e-5f * z - 1.388731625493765e-3f) * z + 4.166664568298827e-2f) * z * z - 0.5f * z + 1.0f;
++    } else {
++        r = ((-1.9515295891e-4f * z + 8.3321608736e-3f) * z - 1.6666654611e-1f) * z * x + x;
++    }
++    return sign ? -r : r;
++}
++
++[[nodiscard]] inline float pk_fast_sinf(float x) noexcept {
++    const std::uint32_t ax = std::bit_cast<std::uint32_t>(x) & 0x7FFFFFFFu;
++    if (ax >= 0x46000000u) [[unlikely]] {
++        return std::sin(x);
++    }
++    return pk_fast_sincos_core(x, false);
++}
++
++[[nodiscard]] inline float pk_fast_cosf(float x) noexcept {
++    const std::uint32_t ax = std::bit_cast<std::uint32_t>(x) & 0x7FFFFFFFu;
++    if (ax >= 0x46000000u) [[unlikely]] {
++        return std::cos(x);
++    }
++    return pk_fast_sincos_core(x, true);
++}
++
+ [[nodiscard]] inline std::uint8_t *host_ptr(std::uint32_t guest_addr) noexcept {
+     return g_ram + (guest_addr & kHostMask);
+ }
+@@ -130,14 +180,14 @@ inline void host_sw(std::uint32_t addr, std::uint32_t val) noexcept {
+     case 5u: return value < -1.0f ? -1.0f : (value > 1.0f ? 1.0f : value);
+     case 16u: return 1.0f / value;
+     case 17u: return 1.0f / std::sqrt(value);
+-    case 18u: return std::sin(value * kHalfPi);
+-    case 19u: return std::cos(value * kHalfPi);
++    case 18u: return pk_fast_sinf(value * kHalfPi);
++    case 19u: return pk_fast_cosf(value * kHalfPi);
+     case 20u: return std::exp2(value);
+     case 21u: return std::log2(value);
+     case 22u: return std::fabs(std::sqrt(value));
+     case 23u: return std::asin(value) * kTwoOverPi;
+     case 24u: return -1.0f / value;
+-    case 26u: return -std::sin(value * kHalfPi);
++    case 26u: return -pk_fast_sinf(value * kHalfPi);
+     default: return 1.0f / std::exp2(value);
+     }
+ }
+@@ -1181,11 +1231,11 @@ void aot_swr(std::uint32_t addr, std::uint32_t val) {
+ }
+ 
+ float aot_vfpu_sin(float half_pi_units) {
+-    return std::sin(half_pi_units * kHalfPi);
++    return pk_fast_sinf(half_pi_units * kHalfPi);
+ }
+ 
+ float aot_vfpu_cos(float half_pi_units) {
+-    return std::cos(half_pi_units * kHalfPi);
++    return pk_fast_cosf(half_pi_units * kHalfPi);
+ }
+ 
+ float aot_vfpu_exp2(float x) {
+@@ -1411,12 +1461,12 @@ std::int64_t aot_hook_divdi3(std::uint32_t a0, std::uint32_t a1,
+ 
+ float aot_hook_sinf(float x) {
+     const std::uint32_t ax = std::bit_cast<std::uint32_t>(x) & 0x7FFFFFFFu;
+-    return ax >= 0x7F800000u ? 0.0f : std::sin(x);
++    return ax >= 0x7F800000u ? 0.0f : pk_fast_sinf(x);
+ }
+ 
+ float aot_hook_cosf(float x) {
+     const std::uint32_t ax = std::bit_cast<std::uint32_t>(x) & 0x7FFFFFFFu;
+-    return ax >= 0x7F800000u ? 0.0f : std::cos(x);
++    return ax >= 0x7F800000u ? 0.0f : pk_fast_cosf(x);
+ }
+ 
+ float aot_hook_tanf(float x) {
+diff --git a/tests/rtc_tests.cpp b/tests/rtc_tests.cpp
+index 19aa5ac..9e1160d 100644
+--- a/tests/rtc_tests.cpp
++++ b/tests/rtc_tests.cpp
+@@ -35,6 +35,30 @@ int main() {
+           "February in leap and non-leap centuries");
+     const DateTime far = from_tick(*to_tick({9999, 12, 31, 12, 0, 0, 0}));
+     check(far.year == 9999 && far.month == 12 && far.day == 31 && far.hour == 12, "the last year the PSP allows");
++    // The guest's wall clock (WallClock). Realtime mode: the host's date, through pauses and sleeps; never backwards. Virtual: boot + emulated.
++    {
++        WallClock w;
++        const std::uint64_t t0 = 1'800'000'000ull * 1'000'000ull;
++        check(w.now(t0, 0u, false) == t0 && w.now(t0 + 5, 7u, false) == t0 + 7u && w.now(t0 + 99, 1'000'000u, false) == t0 + 1'000'000u,
++              "virtual clock mode: the date of the first read plus emulated time");
++        WallClock r;
++        const std::uint64_t eight_hours = 8ull * 3600ull * 1'000'000ull;
++        check(r.now(t0, 1000u, true) == t0, "realtime clock mode: the host's date");
++        // the console sleeps for eight hours: emulated time does not move (kernel_us the same), the host's date does
++        check(r.now(t0 + eight_hours, 1000u, true) == t0 + eight_hours, "a night's sleep is in the guest's wall clock (emulated time stood still)");
++        // a paused game: 10 minutes of host time, none of emulated time
++        check(r.now(t0 + eight_hours + 600'000'000ull, 1000u, true) == t0 + eight_hours + 600'000'000ull, "a pause is in the guest's wall clock");
++        // the host steps its date back two hours: the guest clock waits, then carries on at the host's pace
++        const std::uint64_t seen = t0 + eight_hours + 600'000'000ull;
++        const std::uint64_t back = seen - 2ull * 3600ull * 1'000'000ull;
++        check(r.now(back, 1000u, true) == seen, "a host date that went back does not move the guest's clock back");
++        check(r.now(back + 1'000'000ull, 1000u, true) == seen + 1'000'000ull, "and the guest's clock goes on from there at the host's pace");
++        // many sleeps: no drift, one wall clock for the whole session
++        WallClock s;
++        std::uint64_t host = t0, slept = 0, emu = 0;
++        for (int i = 0; i < 1000; ++i) { host += 60'000'000ull; emu += 60'000'000ull; (void)s.now(host, emu, true); host += 3'600'000'000ull; slept += 3'600'000'000ull; }
++        check(s.now(host, emu, true) == host && host - t0 == emu + slept, "1000 sleeps of an hour: the guest's date is the host's date");
++    }
+     if (g_failures != 0) std::printf("%d failed\n", g_failures);
+     return g_failures == 0 ? 0 : 1;
+ }
+-- 
+2.54.0
+

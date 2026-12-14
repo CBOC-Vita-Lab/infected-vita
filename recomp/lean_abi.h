@@ -603,17 +603,59 @@ static inline uint64_t lean_hook_divdi3(uint32_t a0, uint32_t a1, uint32_t a2, u
     return (uint64_t)(a / b);
 }
 
+// Inline Cephes single-precision sin/cos: Cody-Waite 3-constant reduction + degree-7/6 minimax for |x| < 8192
+// (pure float mul/add, deterministic under -ffp-contract=off), with exact libm fallback for |x| >= 8192, NaN, and Inf.
+static LEAN_INLINE float lean_fast_sincos_core(float x, bool want_cos) {
+    constexpr float DP1 = 0.78515625f;
+    constexpr float DP2 = 2.4187564849853515625e-4f;
+    constexpr float DP3 = 3.77489497744594108e-8f;
+    const uint32_t u = lean_f2u(x);
+    bool sign = false;
+    if (u & 0x80000000u) {
+        x = -x;
+        sign = !want_cos;  // cos is even
+    }
+    int j = (int)(x * 1.27323954473516f);  // x * 4/pi, truncated (x >= 0)
+    j = (j + 1) & ~1;                      // round to an even octant
+    const float y = (float)j;
+    j &= 7;
+    if (j > 3) {
+        j -= 4;
+        sign = !sign;
+    }
+    if (want_cos && j > 1) sign = !sign;
+    x = ((x - y * DP1) - y * DP2) - y * DP3;
+    const float z = x * x;
+    float r;
+    if (want_cos ? (j == 0 || j == 3) : (j == 1 || j == 2)) {
+        r = ((2.443315711809948e-5f * z - 1.388731625493765e-3f) * z + 4.166664568298827e-2f) * z * z - 0.5f * z + 1.0f;
+    } else {
+        r = ((-1.9515295891e-4f * z + 8.3321608736e-3f) * z - 1.6666654611e-1f) * z * x + x;
+    }
+    return sign ? -r : r;
+}
+static LEAN_INLINE float lean_fast_sinf(float x) {
+    const uint32_t ax = lean_f2u(x) & 0x7FFFFFFFu;
+    if (LEAN_LIKELY(ax < 0x46000000u)) return lean_fast_sincos_core(x, false);
+    return sinf(x);
+}
+static LEAN_INLINE float lean_fast_cosf(float x) {
+    const uint32_t ax = lean_f2u(x) & 0x7FFFFFFFu;
+    if (LEAN_LIKELY(ax < 0x46000000u)) return lean_fast_sincos_core(x, true);
+    return cosf(x);
+}
+
 // Native libm hooks (LEAN_HOOK_LIBM)
 static inline uint64_t lean_hook_sqrtf_pk(float x) {
     return lean_pk2(0u, lean_f2u(sqrtf(x)));
 }
 static inline uint64_t lean_hook_cosf_pk(float x) {
     const uint32_t ax = lean_f2u(x) & 0x7FFFFFFFu;
-    return lean_pk2(0u, lean_f2u(LEAN_UNLIKELY(ax >= 0x7F800000u) ? 0.0f : cosf(x)));
+    return lean_pk2(0u, lean_f2u(LEAN_UNLIKELY(ax >= 0x7F800000u) ? 0.0f : lean_fast_cosf(x)));
 }
 static inline float lean_hook_sinf(float x) {
     const uint32_t ax = lean_f2u(x) & 0x7FFFFFFFu;
-    return LEAN_UNLIKELY(ax >= 0x7F800000u) ? 0.0f : sinf(x);
+    return LEAN_UNLIKELY(ax >= 0x7F800000u) ? 0.0f : lean_fast_sinf(x);
 }
 static inline float lean_hook_tanf(float x) {
     const uint32_t ax = lean_f2u(x) & 0x7FFFFFFFu;

@@ -1,8 +1,9 @@
 // vita_neon_memops.cpp: ARMv7 Cortex-A9 NEON wrappers for memcpy/memmove/memset.
 //
-// Replacing memcpy/memmove/memset with branchless overlapping NEON 1..64 B fast paths (zero callee-saved pushes),
-// out-of-line big paths with A32 :256 aligned streaming NEON stores (avoiding Cortex-A9 write-allocate RFOs), and an
-// uncached/GPU partition guard speeds up vertex/state/texture/CRT copies across Core 0, Core 1, and Core 2.
+// Replacing memcpy/memmove/memset with branchless overlapping NEON 1..128 B fast paths (zero callee-saved pushes),
+// out-of-line big paths with A32 :256 aligned streaming NEON stores (avoiding Cortex-A9 write-allocate RFOs), and a
+// 2-level uncached/GPU partition guard (1-MiB bitmap + 64-entry seqlock range table) speeds up vertex/state/texture/CRT
+// copies across Core 0, Core 1, and Core 2.
 //
 // Per ARM RTABI §5.3.4, __aeabi_memcpy{,4,8}, __aeabi_memmove{,4,8}, __aeabi_memset{,4,8}, and __aeabi_memclr{,4,8}
 // MUST preserve all VFP/NEON registers (q0..q15). On Vita, all 12 __wrap___aeabi_* symbols live in pure-integer Thumb-2
@@ -14,10 +15,34 @@
 #include <cstdint>
 
 #if defined(__vita__) && !defined(INFECTED_NEON_MEMOPS_HOST_TEST)
+#include <atomic>
+#include <psp2/kernel/sysmem.h>
+#endif
+
+#if defined(__vita__) && !defined(INFECTED_NEON_MEMOPS_HOST_TEST)
 extern "C" {
 void* __real_memcpy(void* dst, const void* src, size_t n);
 void* __real_memmove(void* dst, const void* src, size_t n);
 void* __real_memset(void* dst, int c, size_t n);
+SceUID __real_sceKernelAllocMemBlock(const char* name, SceKernelMemBlockType type, SceSize size,
+                                     SceKernelAllocMemBlockOpt* opt);
+int __real_sceKernelFreeMemBlock(SceUID uid);
+
+// Exported 512-byte 1-MiB uncached bitmap shared with vita_aeabi_memops.S.
+// Words 48..63 cover [0x60000000, 0x80000000) (CDRAM / CDialogNC / Uncache) from instruction 0.
+alignas(64) uint32_t g_infected_uncached_mb[128] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+    0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+    0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+    0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+};
 }
 #endif
 
@@ -37,11 +62,160 @@ void* __real_memset(void* dst, int c, size_t n);
 namespace {
 
 #if defined(__vita__) && !defined(INFECTED_NEON_MEMOPS_HOST_TEST)
-// PS Vita TTBR0 uncached/GPU partitions: SceKernelUserCdram (0x60000000..0x67FFFFFF),
-// SceKernelUserCDialogNC (0x68000000..0x6FFFFFFF), SceKernelUserUncache (0x70000000..0x7FFFFFFF).
-// Normal cached RAM lives at >= 0x81000000. Delegate uncached GPU memory to newlib/sceClib.
+// 2-level uncached memory guard:
+//   * Level 1 (fast path): 512-byte 1-MiB bitmap (g_infected_uncached_mb[128]) pre-seeded with
+//     [0x60000000, 0x80000000) and updated by __wrap_sceKernelAllocMemBlock / __wrap_sceKernelFreeMemBlock
+//     for USER_RW_UNCACHE, PHYCONT_NC_RW, DEVICE_RW, etc.
+//   * Level 2 (slow path on bitmap hit or >1 MiB span): lock-free seqlock check against exact [base, end)
+//     entries so cached pages sharing a 1-MiB region with an uncached block never false-positive.
+constexpr unsigned kMaxUncachedBlocks = 64u;
+
+struct UncachedBlock {
+    SceUID uid;
+    uintptr_t base;
+    uintptr_t end;  // exclusive
+};
+
+std::atomic<int> g_uncached_lock{0};
+std::atomic<uint32_t> g_uncached_seq{0};
+std::atomic<uint32_t> g_uncached_count{0};
+std::atomic<uint32_t> g_uncached_overflow{0};
+UncachedBlock g_uncached_blocks[kMaxUncachedBlocks]{};
+
+inline bool is_cached_memblock_type(SceKernelMemBlockType type) noexcept {
+    // Cacheable user memblocks encode 0xD0 in bits [15:8] (USER_RW, USER_MAIN_PHYCONT_RW, USER_MAIN_GAME_RW).
+    // CDRAM, USER_RW_UNCACHE, PHYCONT_NC_RW, and DEVICE_RW do not.
+    return ((static_cast<uint32_t>(type) >> 8) & 0xFFu) == 0xD0u;
+}
+
+void uncached_lock() noexcept {
+    while (g_uncached_lock.exchange(1, std::memory_order_acquire) != 0) {
+    }
+}
+
+void uncached_unlock() noexcept {
+    g_uncached_lock.store(0, std::memory_order_release);
+}
+
+void rebuild_uncached_bitmap_locked() noexcept {
+    uint32_t bits[128];
+    for (unsigned i = 0; i < 128u; ++i) {
+        bits[i] = (i >= 48u && i < 64u) ? 0xFFFFFFFFu : 0u;
+    }
+    const uint32_t count = g_uncached_count.load(std::memory_order_relaxed);
+    for (uint32_t i = 0; i < count; ++i) {
+        const uintptr_t base = g_uncached_blocks[i].base;
+        const uintptr_t end = g_uncached_blocks[i].end;
+        if (end <= base) continue;
+        const uint32_t lo_mb = static_cast<uint32_t>(base >> 20);
+        const uint32_t hi_mb = static_cast<uint32_t>((end - 1u) >> 20);
+        for (uint32_t mb = lo_mb; mb <= hi_mb && mb < 4096u; ++mb) {
+            bits[mb >> 5] |= (1u << (mb & 31u));
+        }
+    }
+    if (g_uncached_overflow.load(std::memory_order_relaxed) != 0u) {
+        for (unsigned i = 0; i < 128u; ++i) bits[i] = 0xFFFFFFFFu;
+    }
+    for (unsigned i = 0; i < 128u; ++i) {
+        __atomic_store_n(&g_infected_uncached_mb[i], bits[i], __ATOMIC_RELEASE);
+    }
+}
+
+void track_uncached_block(SceUID uid, void* base_ptr, size_t size) noexcept {
+    if (uid < 0 || !base_ptr || size == 0u) return;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(base_ptr);
+    const uintptr_t end = base + size;
+    if (end <= base) return;
+    uncached_lock();
+    g_uncached_seq.fetch_add(1u, std::memory_order_acq_rel);
+    const uint32_t count = g_uncached_count.load(std::memory_order_relaxed);
+    bool updated = false;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (g_uncached_blocks[i].uid == uid) {
+            g_uncached_blocks[i].base = base;
+            g_uncached_blocks[i].end = end;
+            updated = true;
+            break;
+        }
+    }
+    if (!updated) {
+        if (count < kMaxUncachedBlocks) {
+            g_uncached_blocks[count].uid = uid;
+            g_uncached_blocks[count].base = base;
+            g_uncached_blocks[count].end = end;
+            g_uncached_count.store(count + 1u, std::memory_order_relaxed);
+        } else {
+            g_uncached_overflow.store(1u, std::memory_order_relaxed);
+        }
+    }
+    rebuild_uncached_bitmap_locked();
+    g_uncached_seq.fetch_add(1u, std::memory_order_release);
+    uncached_unlock();
+}
+
+void untrack_uncached_block(SceUID uid) noexcept {
+    if (uid < 0) return;
+    if (g_uncached_count.load(std::memory_order_acquire) == 0u) return;
+    uncached_lock();
+    const uint32_t count = g_uncached_count.load(std::memory_order_relaxed);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (g_uncached_blocks[i].uid == uid) {
+            g_uncached_seq.fetch_add(1u, std::memory_order_acq_rel);
+            g_uncached_blocks[i] = g_uncached_blocks[count - 1u];
+            g_uncached_count.store(count - 1u, std::memory_order_relaxed);
+            rebuild_uncached_bitmap_locked();
+            g_uncached_seq.fetch_add(1u, std::memory_order_release);
+            break;
+        }
+    }
+    uncached_unlock();
+}
+
+inline __attribute__((always_inline)) bool maybe_uncached_mb(uintptr_t a) noexcept {
+    const uint32_t mb = static_cast<uint32_t>(a >> 20);
+    return ((__atomic_load_n(&g_infected_uncached_mb[mb >> 5], __ATOMIC_RELAXED) >> (mb & 31u)) & 1u) != 0u;
+}
+
+__attribute__((noinline)) bool is_uncached_range_slow(uintptr_t a, uintptr_t last) noexcept {
+    if (last < a) return true;  // wraparound: conservative
+    if (a < static_cast<uintptr_t>(0x80000000u) && last >= static_cast<uintptr_t>(0x60000000u)) {
+        return true;
+    }
+    if (g_uncached_overflow.load(std::memory_order_acquire) != 0u) {
+        return true;
+    }
+    for (unsigned attempt = 0; attempt < 3u; ++attempt) {
+        const uint32_t seq0 = g_uncached_seq.load(std::memory_order_acquire);
+        if (seq0 & 1u) continue;
+        const uint32_t count = g_uncached_count.load(std::memory_order_relaxed);
+        bool hit = false;
+        for (uint32_t i = 0; i < count && i < kMaxUncachedBlocks; ++i) {
+            const uintptr_t base = g_uncached_blocks[i].base;
+            const uintptr_t end = g_uncached_blocks[i].end;
+            if (a < end && last >= base) {
+                hit = true;
+                break;
+            }
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (g_uncached_seq.load(std::memory_order_relaxed) == seq0) {
+            return hit;
+        }
+    }
+    return true;
+}
+
+inline __attribute__((always_inline)) bool is_uncached_vita_range(const void* p, size_t n) noexcept {
+    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+    const uintptr_t last = a + (n ? (n - 1u) : 0u);
+    if (__builtin_expect(!maybe_uncached_mb(a) && ((a ^ last) < static_cast<uintptr_t>(1u << 20)), 1)) {
+        return false;
+    }
+    return is_uncached_range_slow(a, last);
+}
+
 inline __attribute__((always_inline)) bool is_uncached_vita_addr(const void* p) noexcept {
-    return (reinterpret_cast<uintptr_t>(p) - 0x60000000u) < 0x20000000u;
+    return is_uncached_vita_range(p, 1u);
 }
 #endif
 
@@ -100,31 +274,10 @@ inline __attribute__((always_inline)) void fill64_dst_aligned(uint8_t* d, uint8x
 
 }  // namespace
 
-// Large-copy path kept out of line so the <=64 B fast paths need no callee-saved register pushes.
+// Large-copy path kept out of line so the <=128 B fast paths need no callee-saved register pushes.
 static __attribute__((noinline)) INF_MEMOPS_NO_BUILTIN void* memcpy_big(void* dst, const void* src, size_t n) {
     auto* d = static_cast<uint8_t*>(dst);
     const auto* s = static_cast<const uint8_t*>(src);
-
-    if (n <= 128u) {
-        // 65..128: first 64 B + last 64 B (overlapping), all loaded before any store, no loop.
-        const uint8x16_t a0 = vld1q_u8(s);
-        const uint8x16_t a1 = vld1q_u8(s + 16);
-        const uint8x16_t a2 = vld1q_u8(s + 32);
-        const uint8x16_t a3 = vld1q_u8(s + 48);
-        const uint8x16_t b0 = vld1q_u8(s + n - 64u);
-        const uint8x16_t b1 = vld1q_u8(s + n - 48u);
-        const uint8x16_t b2 = vld1q_u8(s + n - 32u);
-        const uint8x16_t b3 = vld1q_u8(s + n - 16u);
-        vst1q_u8(d, a0);
-        vst1q_u8(d + 16, a1);
-        vst1q_u8(d + 32, a2);
-        vst1q_u8(d + 48, a3);
-        vst1q_u8(d + n - 64u, b0);
-        vst1q_u8(d + n - 48u, b1);
-        vst1q_u8(d + n - 32u, b2);
-        vst1q_u8(d + n - 16u, b3);
-        return dst;
-    }
 
     if (n < 160u) {
         // 129..159: first 64 B + middle 32 B + last 64 B (overlapping), all loaded before any store, no loop.
@@ -226,10 +379,33 @@ static __attribute__((noinline)) INF_MEMOPS_NO_BUILTIN void* memcpy_big(void* ds
     return dst;
 }
 
+#if defined(__vita__) && !defined(INFECTED_NEON_MEMOPS_HOST_TEST)
+extern "C" SceUID __wrap_sceKernelAllocMemBlock(const char* name, SceKernelMemBlockType type, SceSize size,
+                                                SceKernelAllocMemBlockOpt* opt) {
+    const SceUID uid = __real_sceKernelAllocMemBlock(name, type, size, opt);
+    if (uid >= 0 && !is_cached_memblock_type(type)) {
+        void* base = nullptr;
+        if (sceKernelGetMemBlockBase(uid, &base) >= 0 && base != nullptr) {
+            track_uncached_block(uid, base, static_cast<size_t>(size));
+        }
+    }
+    return uid;
+}
+
+extern "C" int __wrap_sceKernelFreeMemBlock(SceUID uid) {
+    const int rc = __real_sceKernelFreeMemBlock(uid);
+    if (rc >= 0) {
+        untrack_uncached_block(uid);
+    }
+    return rc;
+}
+#endif
+
 extern "C" __attribute__((noinline)) INF_MEMOPS_NO_BUILTIN void* __wrap_memcpy(
     void* dst, const void* src, size_t n) {
+    if (__builtin_expect(n == 0u, 0)) return dst;
 #if defined(__vita__) && !defined(INFECTED_NEON_MEMOPS_HOST_TEST)
-    if (__builtin_expect(is_uncached_vita_addr(dst) || is_uncached_vita_addr(src), 0)) {
+    if (__builtin_expect(is_uncached_vita_range(dst, n) || is_uncached_vita_range(src, n), 0)) {
         return __real_memcpy(dst, src, n);
     }
 #endif
@@ -237,7 +413,7 @@ extern "C" __attribute__((noinline)) INF_MEMOPS_NO_BUILTIN void* __wrap_memcpy(
     auto* d = static_cast<uint8_t*>(dst);
     const auto* s = static_cast<const uint8_t*>(src);
 
-    if (n > 64u) return memcpy_big(dst, src, n);
+    if (n > 128u) return memcpy_big(dst, src, n);
 
     if (n < 16u) {
         if (n >= 8u) {
@@ -255,7 +431,7 @@ extern "C" __attribute__((noinline)) INF_MEMOPS_NO_BUILTIN void* __wrap_memcpy(
             const uint16_t b = load_u16(s + n - 2u);
             store_u16(d, a);
             store_u16(d + n - 2u, b);
-        } else if (n) {
+        } else {
             d[0] = s[0];
         }
         return dst;
@@ -279,14 +455,54 @@ extern "C" __attribute__((noinline)) INF_MEMOPS_NO_BUILTIN void* __wrap_memcpy(
         return dst;
     }
 
-    const uint8x16_t q0 = vld1q_u8(s);
-    const uint8x16_t q1 = vld1q_u8(s + 16u);
-    const uint8x16_t q2 = vld1q_u8(s + n - 32u);
-    const uint8x16_t q3 = vld1q_u8(s + n - 16u);
-    vst1q_u8(d, q0);
-    vst1q_u8(d + 16u, q1);
-    vst1q_u8(d + n - 32u, q2);
-    vst1q_u8(d + n - 16u, q3);
+    if (n <= 64u) {
+        const uint8x16_t q0 = vld1q_u8(s);
+        const uint8x16_t q1 = vld1q_u8(s + 16u);
+        const uint8x16_t q2 = vld1q_u8(s + n - 32u);
+        const uint8x16_t q3 = vld1q_u8(s + n - 16u);
+        vst1q_u8(d, q0);
+        vst1q_u8(d + 16u, q1);
+        vst1q_u8(d + n - 32u, q2);
+        vst1q_u8(d + n - 16u, q3);
+        return dst;
+    }
+
+    // 65..128: first 64 B + last 64 B (overlapping), all loaded before any store, no callee-saved pushes.
+#if defined(__arm__) && !defined(__aarch64__)
+    const uint8_t* sp = s;
+    const uint8_t* sp_tail = s + n - 64u;
+    uint8_t* dp = d;
+    uint8_t* dp_tail = d + n - 64u;
+    __asm__ volatile(
+        "vld1.8 {d16, d17, d18, d19}, [%[sp]]!\n\t"
+        "vld1.8 {d20, d21, d22, d23}, [%[sp]]\n\t"
+        "vld1.8 {d24, d25, d26, d27}, [%[spt]]!\n\t"
+        "vld1.8 {d28, d29, d30, d31}, [%[spt]]\n\t"
+        "vst1.8 {d16, d17, d18, d19}, [%[dp]]!\n\t"
+        "vst1.8 {d20, d21, d22, d23}, [%[dp]]\n\t"
+        "vst1.8 {d24, d25, d26, d27}, [%[dpt]]!\n\t"
+        "vst1.8 {d28, d29, d30, d31}, [%[dpt]]\n\t"
+        : [sp] "+r"(sp), [spt] "+r"(sp_tail), [dp] "+r"(dp), [dpt] "+r"(dp_tail)
+        :
+        : "q8", "q9", "q10", "q11", "q12", "q13", "q14", "q15", "memory");
+#else
+    const uint8x16_t a0 = vld1q_u8(s);
+    const uint8x16_t a1 = vld1q_u8(s + 16);
+    const uint8x16_t a2 = vld1q_u8(s + 32);
+    const uint8x16_t a3 = vld1q_u8(s + 48);
+    const uint8x16_t b0 = vld1q_u8(s + n - 64u);
+    const uint8x16_t b1 = vld1q_u8(s + n - 48u);
+    const uint8x16_t b2 = vld1q_u8(s + n - 32u);
+    const uint8x16_t b3 = vld1q_u8(s + n - 16u);
+    vst1q_u8(d, a0);
+    vst1q_u8(d + 16, a1);
+    vst1q_u8(d + 32, a2);
+    vst1q_u8(d + 48, a3);
+    vst1q_u8(d + n - 64u, b0);
+    vst1q_u8(d + n - 48u, b1);
+    vst1q_u8(d + n - 32u, b2);
+    vst1q_u8(d + n - 16u, b3);
+#endif
     return dst;
 }
 
@@ -295,7 +511,7 @@ extern "C" __attribute__((noinline)) INF_MEMOPS_NO_BUILTIN void* __wrap_memmove(
     if (__builtin_expect(n == 0u || dst == src, 0)) return dst;
 
 #if defined(__vita__) && !defined(INFECTED_NEON_MEMOPS_HOST_TEST)
-    if (__builtin_expect(is_uncached_vita_addr(dst) || is_uncached_vita_addr(src), 0)) {
+    if (__builtin_expect(is_uncached_vita_range(dst, n) || is_uncached_vita_range(src, n), 0)) {
         return __real_memmove(dst, src, n);
     }
 #endif
@@ -386,12 +602,6 @@ static __attribute__((noinline)) INF_MEMOPS_NO_BUILTIN void* memset_big(void* ds
     auto* d = static_cast<uint8_t*>(dst);
     const uint8x16_t v = vdupq_n_u8(static_cast<uint8_t>(byte));
 
-    if (n <= 128u) {
-        fill64_unaligned(d, v);
-        fill64_unaligned(d + n - 64u, v);
-        return dst;
-    }
-
     uint8_t* const dtail = d + n - 64u;
 #if defined(__arm__) && !defined(__aarch64__)
     uint8_t* const dhead = d;
@@ -430,8 +640,9 @@ static __attribute__((noinline)) INF_MEMOPS_NO_BUILTIN void* memset_big(void* ds
 }
 
 extern "C" __attribute__((noinline)) INF_MEMOPS_NO_BUILTIN void* __wrap_memset(void* dst, int c, size_t n) {
+    if (__builtin_expect(n == 0u, 0)) return dst;
 #if defined(__vita__) && !defined(INFECTED_NEON_MEMOPS_HOST_TEST)
-    if (__builtin_expect(is_uncached_vita_addr(dst), 0)) {
+    if (__builtin_expect(is_uncached_vita_range(dst, n), 0)) {
         return __real_memset(dst, c, n);
     }
 #endif
@@ -448,7 +659,7 @@ extern "C" __attribute__((noinline)) INF_MEMOPS_NO_BUILTIN void* __wrap_memset(v
         } else if (n >= 4u) {
             store_u32(d, v32);
             store_u32(d + n - 4u, v32);
-        } else if (n) {
+        } else {
             d[0] = static_cast<uint8_t>(byte);
             d[n >> 1] = static_cast<uint8_t>(byte);
             d[n - 1u] = static_cast<uint8_t>(byte);
@@ -456,7 +667,7 @@ extern "C" __attribute__((noinline)) INF_MEMOPS_NO_BUILTIN void* __wrap_memset(v
         return dst;
     }
 
-    if (n > 64u) return memset_big(dst, byte, n);
+    if (n > 128u) return memset_big(dst, byte, n);
 
     const uint8x16_t v = vdupq_n_u8(static_cast<uint8_t>(byte));
 
@@ -473,10 +684,17 @@ extern "C" __attribute__((noinline)) INF_MEMOPS_NO_BUILTIN void* __wrap_memset(v
         return dst;
     }
 
-    vst1q_u8(d, v);
-    vst1q_u8(d + 16u, v);
-    vst1q_u8(d + n - 32u, v);
-    vst1q_u8(d + n - 16u, v);
+    if (n <= 64u) {
+        vst1q_u8(d, v);
+        vst1q_u8(d + 16u, v);
+        vst1q_u8(d + n - 32u, v);
+        vst1q_u8(d + n - 16u, v);
+        return dst;
+    }
+
+    // 65..128: first 64 B + last 64 B (overlapping), no out-of-line call.
+    fill64_unaligned(d, v);
+    fill64_unaligned(d + n - 64u, v);
     return dst;
 }
 

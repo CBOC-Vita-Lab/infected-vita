@@ -39,6 +39,51 @@ CRT0_FIRST = (
     "_free_vita_newlib",
 )
 
+# Pinned hot unprofiled runtime / vitaGL draw / NEON+AEABI memops / rend_arena / fast_tls routines
+# packed right after CRT0 so the draw-loop working set stays resident in Cortex-A9's 32 KiB L1I / iTLB.
+HOT_RUNTIME_PINS = (
+    # libvitaGL.a hot draw / uniform / swap routines
+    "vglDrawElementsDirect",
+    "vglUniformShadowWritten",
+    "_glDrawElements_CustomShadersIMPL",
+    "glUseProgram",
+    "glUniform4fv",
+    "glUniformMatrix4fv",
+    "vglSwapBuffers",
+    "vglDrawObjects",
+    "vgl_flush_uniform_buffers",
+    # vita_neon_memops.cpp / vita_aeabi_memops.S
+    "__wrap_memcpy",
+    "__wrap_memset",
+    "__wrap_memmove",
+    "__wrap___aeabi_memcpy",
+    "__wrap___aeabi_memcpy4",
+    "__wrap___aeabi_memcpy8",
+    "__wrap___aeabi_memmove",
+    "__wrap___aeabi_memmove4",
+    "__wrap___aeabi_memmove8",
+    "__wrap___aeabi_memset",
+    "__wrap___aeabi_memset4",
+    "__wrap___aeabi_memset8",
+    "__wrap___aeabi_memclr",
+    "__wrap___aeabi_memclr4",
+    "__wrap___aeabi_memclr8",
+    # vita_rend_arena.cpp hot allocators
+    "__wrap_malloc",
+    "__wrap_free",
+    "__wrap_realloc",
+    "__wrap_calloc",
+    "__wrap__free_r",
+    "__wrap__realloc_r",
+    "__wrap_malloc_usable_size",
+    # vita_fasttls.c hot TLS accessors
+    "__wrap___getreent",
+    "__wrap_pte_osTlsGetValue",
+    "__wrap___emutls_get_address",
+    # vita_runtime_fixes.cpp hot semaphore wait
+    "__wrap_pte_osSemaphoreCancellablePend",
+)
+
 # BinHeader layout shared by IFSAMP01 / NHSAMP01:
 #   char magic[8]
 #   16 x uint32 (version, index, periodUs, intervalMs, windowMs, textBase, textSize,
@@ -433,6 +478,11 @@ def emit_order_ld(
         "  *(.text._free_vita_newlib)",
     ]
     seen = set(CRT0_FIRST)
+    lines.append("  /* Hot vitaGL draw, NEON/AEABI memops, rend_arena & fast_tls pinned near front */")
+    for sym in HOT_RUNTIME_PINS:
+        if sym not in seen and RE_SAFE_SYM.match(sym):
+            seen.add(sym)
+            lines.append(f"  *(.text.hot.{sym} .text.{sym} .text.unlikely.{sym})")
     eligible: List[Tuple[str, float]] = []
     for sym, weight in ranked_syms:
         if weight < min_count:

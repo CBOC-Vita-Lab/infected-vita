@@ -178,7 +178,8 @@ bool gl_init(const GlParams& p) {
     vglUseCachedMem(p.use_cached_mem ? GL_TRUE : GL_FALSE);
     vglSetupScratchMemory(p.scratch_for_dynamic ? GL_TRUE : GL_FALSE, p.scratch_for_stream ? GL_TRUE : GL_FALSE);   // no-op unless libvitaGL_fast.a
     vglSetCircularPoolSize((uint32_t)p.circular_pool_mib * 1024 * 1024);
-    vglSetWriteCopy(1);
+    vglSetWriteCopyFallback(1);
+    vglSetWriteCopy(p.wrcopy_mode);
     vglSetTextureCopyDma(1);
     vglSetDrawCaches(VGL_DRAWCACHE_UNIREUSE | (p.unihist ? VGL_DRAWCACHE_UNIHIST : 0u));
     vglSetUniHistCap(2048);

@@ -55,6 +55,9 @@ struct Audio {
     int16_t* stg = nullptr;          // staging for the resampler (source frames; frame 0 is the history frame), capacity stg_cap
     uint32_t stg_cap = 0, stg_n = 0;
     uint32_t phase = 0;              // 16.16 position measured from stg frame 1
+    int last_src_rate = 0;           // tracks source rate switches to reset resampler history cleanly
+    uint32_t vol_cur = 65536;        // current volume_q16 in use (for smooth 21 ms ramp)
+    bool vol_init = false;
     uint32_t fade_q16 = 0;           // 16.16 gain (0..65536) for bidirectional fade-in on open/resume/reopen/post-gap
     int16_t last_l = 0, last_r = 0;  // last pre-volume emitted sample across period boundaries
     bool was_paused = false;
@@ -198,6 +201,18 @@ void pump_main(void*) {
                     missing = grain - produced;
                 }
             } else {
+                if (g.src_rate != g.last_src_rate) {
+                    if (g.last_src_rate != 0) {
+                        g.stg_n = 1;
+                        g.phase = 0;
+                        if (g.stg && g.stg_cap >= 1) {
+                            g.stg[0] = 0;
+                            g.stg[1] = 0;
+                        }
+                        g.rate = RateControl{};
+                    }
+                    g.last_src_rate = g.src_rate;
+                }
                 uint32_t step = (uint32_t)(((uint64_t)g.src_rate << 16) / (uint32_t)g.dst_rate);   // source frames per output frame, 16.16
                 if (g.target_fn) {
                     const int64_t t = g.target_fn();
@@ -271,7 +286,21 @@ void pump_main(void*) {
             }
         }
         const uint32_t vol = g.volume_q16.load(std::memory_order_relaxed);
-        if (vol != 65536) {
+        if (!g.vol_init) {
+            g.vol_cur = vol;
+            g.vol_init = true;
+        }
+        if (g.vol_cur != vol) {
+            // Ramp linearly across this period (~21 ms) from the previous gain to avoid clicks on volume/mute changes.
+            // When volume is steady nothing here runs and output stays identical.
+            const int64_t from = g.vol_cur, to = vol;
+            for (uint32_t k = 0; k < grain; k++) {
+                const int64_t gain = from + (to - from) * (int64_t)(k + 1) / (int64_t)grain;
+                out[2 * k]     = (int16_t)(((int64_t)out[2 * k]     * gain) >> 16);
+                out[2 * k + 1] = (int16_t)(((int64_t)out[2 * k + 1] * gain) >> 16);
+            }
+            g.vol_cur = vol;
+        } else if (vol != 65536) {
             uint32_t k = 0;
 #if defined(__ARM_NEON)
             const int32x4_t v_vol = vdupq_n_s32((int32_t)vol);
@@ -407,6 +436,9 @@ bool audio_open(const AudioParams& p) {
     memset(g.stg, 0, (size_t)g.stg_cap * 4);
     g.buf_idx = 0;
     g.head = 0; g.tail = 0; g.stg_n = 1; g.phase = 0;   // stg frame 0 is the (silent) history frame of the cubic
+    g.last_src_rate = g.src_rate;
+    g.vol_init = false;
+    g.rate = RateControl{};
     g.fade_q16 = 0; g.last_l = 0; g.last_r = 0; g.was_paused = false;
     g.reopens = 0; g.reopen_failures = 0; g.late_periods = 0; g.fades = 0; g.resumed = false;
     g.periods = 0; g.frames_in = 0; g.frames_out = 0; g.underruns = 0; g.underrun_frames = 0; g.overruns = 0; g.out_errors = 0; g.max_out_us = 0;

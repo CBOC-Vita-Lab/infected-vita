@@ -53,10 +53,14 @@ case $TARGET in
       USE|use)
         PGO_DIR=${LEAN_PGO_DIR:-}
         if [ -n "$PGO_DIR" ] && [ -d "$PGO_DIR" ]; then PGO_DIR=$(cd "$PGO_DIR" && pwd); fi
+        PGO_PREFIX=${LEAN_PGO_PREFIX:-$OUT}
+        [ "${LEAN_LTO:-0}" = 1 ] && [ -z "${LEAN_PGO_PREFIX:-}" ] && PGO_PREFIX=$PGO_PREFIX/lto
+        mkdir -p "$PGO_PREFIX"
+        PGO_PREFIX=$(cd "$PGO_PREFIX" && pwd)
         if [ -n "$PGO_DIR" ]; then
-          FLAGS="$FLAGS -fprofile-use=$PGO_DIR -fno-profile-values -fprofile-partial-training -fprofile-correction -Wno-missing-profile"
+          FLAGS="$FLAGS -fprofile-use=$PGO_DIR -fprofile-prefix-path=$PGO_PREFIX -fno-profile-values -fprofile-partial-training -fprofile-correction -Wno-missing-profile"
         else
-          FLAGS="$FLAGS -fprofile-use -fno-profile-values -fprofile-partial-training -fprofile-correction -Wno-missing-profile"
+          FLAGS="$FLAGS -fprofile-use -fprofile-prefix-path=$PGO_PREFIX -fno-profile-values -fprofile-partial-training -fprofile-correction -Wno-missing-profile"
         fi
         ;;
       "") ;;

@@ -141,8 +141,8 @@ set(_pk_hot_single_owner
   "${PK}/host/gpu/split_renderer.cpp"
   "${PK}/host/audio/sas_core.cpp"
   "${PK}/host/audio/audio_sink.cpp")
-set_property(SOURCE ${_pk_hot_general} TARGET_DIRECTORY pk_runtime APPEND PROPERTY COMPILE_OPTIONS "-O3;-funroll-loops")
-set_property(SOURCE ${_pk_hot_single_owner} TARGET_DIRECTORY pk_runtime APPEND PROPERTY COMPILE_OPTIONS "-O3;-funroll-loops;-fno-threadsafe-statics")
+set_property(SOURCE ${_pk_hot_general} TARGET_DIRECTORY pk_runtime APPEND PROPERTY COMPILE_OPTIONS "-O3;-funroll-loops;-fno-trapping-math;-fno-signed-zeros;-freciprocal-math")
+set_property(SOURCE ${_pk_hot_single_owner} TARGET_DIRECTORY pk_runtime APPEND PROPERTY COMPILE_OPTIONS "-O3;-funroll-loops;-fno-threadsafe-statics;-fno-trapping-math;-fno-signed-zeros;-freciprocal-math")
 set_property(SOURCE
   "${PK}/host/hle/hle_io.cpp"
   "${PK}/host/kernel/iso_read_cache.cpp"
@@ -167,9 +167,9 @@ if(INFECTED_PGO STREQUAL "GEN")
   set_property(SOURCE ${_pk_pgo_sources} TARGET_DIRECTORY pk_runtime APPEND PROPERTY COMPILE_OPTIONS "${_pk_pgo_flags}")
 elseif(INFECTED_PGO STREQUAL "USE")
   if(INFECTED_PGO_DIR)
-    set(_pk_pgo_flags "-fprofile-use=${INFECTED_PGO_DIR};-fno-profile-values;-fprofile-partial-training;-fprofile-correction;-Wno-missing-profile")
+    set(_pk_pgo_flags "-fprofile-use=${INFECTED_PGO_DIR};-fprofile-prefix-path=${CMAKE_BINARY_DIR};-fno-profile-values;-fprofile-partial-training;-fprofile-correction;-Wno-missing-profile")
   else()
-    set(_pk_pgo_flags "-fprofile-use;-fno-profile-values;-fprofile-partial-training;-fprofile-correction;-Wno-missing-profile")
+    set(_pk_pgo_flags "-fprofile-use;-fprofile-prefix-path=${CMAKE_BINARY_DIR};-fno-profile-values;-fprofile-partial-training;-fprofile-correction;-Wno-missing-profile")
   endif()
   set_property(SOURCE ${_pk_pgo_sources} TARGET_DIRECTORY pk_runtime APPEND PROPERTY COMPILE_OPTIONS "${_pk_pgo_flags}")
 endif()
@@ -227,6 +227,7 @@ set(APP_SOURCES
   src/vita_runtime_fixes.cpp
   src/vita_diag_tstat.cpp
   src/vita_pgo_rt.cpp
+  src/vita_exit_trace.cpp
   src/text_pad.cpp)
 set_source_files_properties(
   src/vita_aeabi_memops.S
@@ -239,6 +240,7 @@ set_source_files_properties(
   src/vita_runtime_fixes.cpp
   src/vita_diag_tstat.cpp
   src/vita_pgo_rt.cpp
+  src/vita_exit_trace.cpp
   PROPERTIES COMPILE_OPTIONS "-fno-exceptions;-fno-unwind-tables;-fno-asynchronous-unwind-tables")
 set_source_files_properties(
   src/vita_neon_memops.cpp
@@ -257,14 +259,14 @@ if(INFECTED_PGO STREQUAL "GEN")
   set(_app_pgo_opts "-fprofile-generate;-fno-profile-values;-fprofile-update=atomic;-fprofile-info-section=gcov_info")
 elseif(INFECTED_PGO STREQUAL "USE")
   if(INFECTED_PGO_DIR)
-    set(_app_pgo_opts "-fprofile-use=${INFECTED_PGO_DIR};-fno-profile-values;-fprofile-partial-training;-fprofile-correction;-Wno-missing-profile")
+    set(_app_pgo_opts "-fprofile-use=${INFECTED_PGO_DIR};-fprofile-prefix-path=${CMAKE_BINARY_DIR};-fno-profile-values;-fprofile-partial-training;-fprofile-correction;-Wno-missing-profile")
   else()
-    set(_app_pgo_opts "-fprofile-use;-fno-profile-values;-fprofile-partial-training;-fprofile-correction;-Wno-missing-profile")
+    set(_app_pgo_opts "-fprofile-use;-fprofile-prefix-path=${CMAKE_BINARY_DIR};-fno-profile-values;-fprofile-partial-training;-fprofile-correction;-Wno-missing-profile")
   endif()
 endif()
 set_property(SOURCE src/vita_rend_arena.cpp APPEND PROPERTY COMPILE_OPTIONS "-O3;-funroll-loops;-fno-threadsafe-statics")
 if(_app_pgo_opts)
-  set_property(SOURCE src/vita_rend_arena.cpp APPEND PROPERTY COMPILE_OPTIONS "${_app_pgo_opts}")
+  set_property(SOURCE src/vita_rend_arena.cpp src/vita_neon_memops.cpp src/vita_fasttls.c APPEND PROPERTY COMPILE_OPTIONS "${_app_pgo_opts}")
 endif()
 
 set(GL_SOURCES)
@@ -295,7 +297,7 @@ if(NOT INFECTED_NO_GL)
     src/gl_platform_vita.cpp
     PROPERTIES COMPILE_OPTIONS "${_gl_hot_opts}")
   set_source_files_properties("${PK}/host/gpu/hd_upscale.cpp" TARGET_DIRECTORY pk_runtime PROPERTIES COMPILE_OPTIONS "${_gl_hot_opts};-fno-exceptions;-fno-unwind-tables;-fno-asynchronous-unwind-tables")
-  set_property(SOURCE ${GL_SOURCES} APPEND PROPERTY COMPILE_OPTIONS "-fno-exceptions;-fno-unwind-tables;-fno-asynchronous-unwind-tables")
+  set_property(SOURCE ${GL_SOURCES} APPEND PROPERTY COMPILE_OPTIONS "-fno-exceptions;-fno-unwind-tables;-fno-asynchronous-unwind-tables;-fno-trapping-math;-fno-signed-zeros;-freciprocal-math")
 endif()
 
 # renderer.cpp's default_window_title() reads this generated header (portablekit_add_game makes it for the desktop port)
@@ -354,7 +356,7 @@ add_library(infected_platform_vita STATIC
   "${VITA_TREE}/platform/vita/audio_vita.cpp"
   "${VITA_TREE}/platform/vita/gl_vita.cpp")
 target_include_directories(infected_platform_vita PUBLIC "${VITA_TREE}/platform" "${VITA_SYSROOT}/include")
-target_compile_options(infected_platform_vita PRIVATE -Wall -fno-exceptions -fno-rtti -fno-unwind-tables -fno-asynchronous-unwind-tables -Wno-unused-parameter)
+target_compile_options(infected_platform_vita PRIVATE -Wall -fno-exceptions -fno-rtti -fno-unwind-tables -fno-asynchronous-unwind-tables -Wno-unused-parameter -fno-trapping-math -fno-signed-zeros -freciprocal-math)
 set_property(SOURCE "${VITA_TREE}/platform/vita/platform_vita.cpp" APPEND PROPERTY COMPILE_OPTIONS "-O3;-funroll-loops")
 set_property(SOURCE "${VITA_TREE}/platform/vita/audio_vita.cpp" "${VITA_TREE}/platform/vita/gl_vita.cpp" APPEND PROPERTY COMPILE_OPTIONS "-O3;-funroll-loops;-fno-threadsafe-statics")
 if(_app_pgo_opts)
@@ -391,7 +393,7 @@ if(INFECTED_ORDER_LD AND EXISTS "${INFECTED_ORDER_LD}")
   target_link_options(infected PRIVATE "LINKER:--section-ordering-file,${INFECTED_ORDER_LD}")
 endif()
 if(INFECTED_PGO STREQUAL "GEN")
-  target_compile_definitions(infected PRIVATE INFECTED_PGO_GEN=1)
+  target_compile_definitions(infected PRIVATE INFECTED_PGO_GEN=1 INFECTED_PGO_BUILD_DIR="${CMAKE_BINARY_DIR}")
 endif()
 # INFECTED_LEAN_LTO: LEAN_LIB is the link-time-optimisation archive (build_lib.sh with LEAN_LTO=1). The link then compiles the
 # game's code as one program, with the lean flags (no fused multiply-add: the guest has none) and two jobs. Only the lean
@@ -407,9 +409,9 @@ if(INFECTED_LEAN_LTO AND NOT INFECTED_AOT_ONLY)
     target_link_options(infected PRIVATE -fprofile-generate -fno-profile-values -fprofile-update=atomic -fprofile-info-section=gcov_info)
   elseif(INFECTED_PGO STREQUAL "USE")
     if(INFECTED_PGO_DIR)
-      target_link_options(infected PRIVATE "-fprofile-use=${INFECTED_PGO_DIR}" -fno-profile-values -fprofile-partial-training -fprofile-correction -Wno-missing-profile)
+      target_link_options(infected PRIVATE "-fprofile-use=${INFECTED_PGO_DIR}" "-fprofile-prefix-path=${CMAKE_BINARY_DIR}" -fno-profile-values -fprofile-partial-training -fprofile-correction -Wno-missing-profile)
     else()
-      target_link_options(infected PRIVATE -fprofile-use -fno-profile-values -fprofile-partial-training -fprofile-correction -Wno-missing-profile)
+      target_link_options(infected PRIVATE -fprofile-use "-fprofile-prefix-path=${CMAKE_BINARY_DIR}" -fno-profile-values -fprofile-partial-training -fprofile-correction -Wno-missing-profile)
     endif()
   endif()
 endif()
@@ -444,7 +446,9 @@ target_link_options(infected PRIVATE
   "LINKER:--wrap,__aeabi_memclr" "LINKER:--wrap,__aeabi_memclr4" "LINKER:--wrap,__aeabi_memclr8"
   "LINKER:--wrap,pte_osSemaphoreCancellablePend"
   "LINKER:--wrap,__sfp" "LINKER:--wrap,__sfp_lock_acquire" "LINKER:--wrap,__sfp_lock_release"
-  "LINKER:--wrap,remove" "LINKER:--wrap,_lseek_r" "LINKER:--wrap,pthread_create" "LINKER:--wrap,shark_compile_shader_extended")
+  "LINKER:--wrap,remove" "LINKER:--wrap,_lseek_r" "LINKER:--wrap,pthread_create" "LINKER:--wrap,shark_compile_shader_extended"
+  "LINKER:--wrap,sceKernelAllocMemBlock" "LINKER:--wrap,sceKernelFreeMemBlock"
+  "LINKER:--wrap,sceKernelExitProcess" "LINKER:--wrap,abort" "LINKER:--wrap,__assert_func" "LINKER:--wrap,exit")
 add_custom_command(TARGET infected POST_BUILD
   COMMAND sh -c "if \"$1\" \"$2\" | grep -E '^ +w (pthread_|sched_)'; then echo 'error: pthread functions above are weak and undefined: add them to the -u list (vita/app/CMakeLists.txt)'; exit 1; fi" sh "${CMAKE_NM}" "$<TARGET_FILE:infected>"
   VERBATIM)
@@ -567,13 +571,17 @@ set(VITA_MKSFOEX_FLAGS "${sfo_flags}" CACHE STRING "vita-mksfoex flags" FORCE)
 set(SHADER_CACHE_FILES "")
 set(_shader_pack_target "")
 if(INFECTED_SHADER_CACHE_DIR AND IS_DIRECTORY "${INFECTED_SHADER_CACHE_DIR}")
-  file(GLOB_RECURSE _gxp RELATIVE "${INFECTED_SHADER_CACHE_DIR}" "${INFECTED_SHADER_CACHE_DIR}/*.gxp")
+  file(GLOB_RECURSE _gxp CONFIGURE_DEPENDS RELATIVE "${INFECTED_SHADER_CACHE_DIR}" "${INFECTED_SHADER_CACHE_DIR}/*.gxp")
   list(LENGTH _gxp _gxp_count)
   if(INFECTED_PACK_SHADERS AND _gxp_count GREATER 0)
+    set(_gxp_deps "")
+    foreach(f ${_gxp})
+      list(APPEND _gxp_deps "${INFECTED_SHADER_CACHE_DIR}/${f}")
+    endforeach()
     set(SHADER_PACK_FILE "${CMAKE_CURRENT_BINARY_DIR}/shaders.vgxpack")
     add_custom_command(OUTPUT "${SHADER_PACK_FILE}"
       COMMAND python3 "${VITA_TREE}/scripts/pack_shaders.py" "${INFECTED_SHADER_CACHE_DIR}" "${SHADER_PACK_FILE}"
-      DEPENDS "${VITA_TREE}/scripts/pack_shaders.py"
+      DEPENDS "${VITA_TREE}/scripts/pack_shaders.py" ${_gxp_deps}
       COMMENT "Packing ${_gxp_count} shaders into VGXPACK1 (${SHADER_PACK_FILE})"
       VERBATIM)
     add_custom_target(shader_pack DEPENDS "${SHADER_PACK_FILE}")
@@ -590,11 +598,17 @@ endif()
 # The list of shader programs the game draws with (renderer flags, one per line; gl_renderer's prepare_variants()). Shipped as
 # shader_cache/variants.txt, it lets a first start compile and link every program while the game boots instead of at the
 # first draw that needs it, which was a 40-90 ms stall each, a dozen of them in the first seconds of a mission.
-set(INFECTED_SHADER_VARIANTS "${CMAKE_CURRENT_SOURCE_DIR}/shader_variants.txt" CACHE FILEPATH "the shader program list to ship (empty: none)")
-if(INFECTED_SHADER_VARIANTS AND EXISTS "${INFECTED_SHADER_VARIANTS}")
-  configure_file("${INFECTED_SHADER_VARIANTS}" "${CMAKE_CURRENT_BINARY_DIR}/shader_variants.txt" COPYONLY)
+set(_default_shader_variants "${CMAKE_CURRENT_SOURCE_DIR}/shader_variants.txt")
+set(INFECTED_SHADER_VARIANTS "${_default_shader_variants}" CACHE FILEPATH "the shader program list to ship (empty: none)")
+set(_effective_shader_variants "${INFECTED_SHADER_VARIANTS}")
+if(INFECTED_SHADER_CACHE_DIR AND EXISTS "${INFECTED_SHADER_CACHE_DIR}/variants.txt"
+   AND INFECTED_SHADER_VARIANTS STREQUAL "${_default_shader_variants}")
+  set(_effective_shader_variants "${INFECTED_SHADER_CACHE_DIR}/variants.txt")
+endif()
+if(_effective_shader_variants AND EXISTS "${_effective_shader_variants}")
+  configure_file("${_effective_shader_variants}" "${CMAKE_CURRENT_BINARY_DIR}/shader_variants.txt" COPYONLY)
   list(APPEND SHADER_CACHE_FILES FILE "${CMAKE_CURRENT_BINARY_DIR}/shader_variants.txt" "shader_cache/variants.txt")
-  message(STATUS "shader variants: ${INFECTED_SHADER_VARIANTS} goes into the VPK as shader_cache/variants.txt")
+  message(STATUS "shader variants: ${_effective_shader_variants} goes into the VPK as shader_cache/variants.txt")
 endif()
 set(AOT_PROFILE_FILES "")
 set(INFECTED_AOT_PROFILE "${CMAKE_CURRENT_SOURCE_DIR}/aot_profile.txt" CACHE FILEPATH "hot-function ordering profile (guest_pc heat; no game code) for INFECTED_AOT_ONLY")

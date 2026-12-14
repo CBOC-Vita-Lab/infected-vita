@@ -175,7 +175,6 @@ plat::GlParams gl_params_from_config(bool safe_mode) {
     p.display_buffers = (int)app::cfg_int("gl_buffers", 3);
     p.ram_pool_mib = (int)app::cfg_int("gl_ram_pool_mib", 32);
     p.cdram_pool_mib = (int)app::cfg_int("gl_cdram_pool_mib", -1);
-    p.circular_pool_mib = (int)app::cfg_int("gl_circular_pool_mib", 16);
     p.vdm_ring_kib = (int)app::cfg_int("gl_vdm_kib", 256);
     p.vertex_ring_kib = (int)app::cfg_int("gl_vertex_kib", 2048);
     p.fragment_ring_kib = (int)app::cfg_int("gl_fragment_kib", 1024);
@@ -186,6 +185,9 @@ plat::GlParams gl_params_from_config(bool safe_mode) {
         const int stream_kib = (int)app::cfg_int("gl_cached_stream_kib", 3072);
         p.cached_stream_kib = stream_kib > 0 ? (uint32_t)stream_kib : 0u;
     }
+    p.circular_pool_mib = (int)app::cfg_int("gl_circular_pool_mib",
+                                            (p.scratch_for_stream && p.cached_stream_kib > 0) ? 8 : 16);
+    p.wrcopy_mode = (int)app::cfg_int("gl_wrcopy", 3);
     p.shark_opt_level = safe_mode ? 1 : (int)app::cfg_int("gl_shark_opt", 3);
     p.shark_fastmath = app::cfg_bool("gl_shark_fastmath", true);
     p.shark_fastprecision = app::cfg_bool("gl_shark_fastprecision", true);
@@ -302,7 +304,7 @@ int main(int, char**) {
     app::settings::init();   // settings.txt (the in-game menu's file) before vitaGL: the multisampling is read from it
     // The fourth core, when a plugin lets the application have it: the helper threads (audio pump, movie decoder, GC thread of vitaGL,
     // watchdog) go there and leave core 2 to the display-list walker. config.txt core3=0 keeps them where they were.
-    plat::core3_retry_set((int)app::cfg_int("core3_retries", 6));   // tries of the core-3 probe
+    plat::core3_retry_set((int)app::cfg_int("core3_retries", 20));   // tries of the core-3 probe
     plat::core3_watch_set(app::cfg_bool("core3_watchdog", true));
     plat::power_tick_set(app::cfg_bool("power_tick", true));
     plat::audio_policy_set(app::cfg_bool("audio_fade", true), app::cfg_bool("audio_retry", true));
@@ -321,7 +323,7 @@ int main(int, char**) {
     if (app::adhoc::enabled()) app::adhoc::init();
     plat::logf("power: sceKernelPowerTick %s (config.txt power_tick); audio fade %s, port retry %s (audio_fade, audio_retry); core-3 watchdog %s, %d probe tries",
                app::cfg_bool("power_tick", true) ? "keeps the screen awake" : "off", app::cfg_bool("audio_fade", true) ? "on" : "off",
-               app::cfg_bool("audio_retry", true) ? "on" : "off", app::cfg_bool("core3_watchdog", true) ? "on" : "off", (int)app::cfg_int("core3_retries", 6));
+               app::cfg_bool("audio_retry", true) ? "on" : "off", app::cfg_bool("core3_watchdog", true) ? "on" : "off", (int)app::cfg_int("core3_retries", 20));
 
     if (!ip.set_max_clocks && app::cfg_bool("clocks", true)) plat::clocks_set_max();
     if (app::cfg_bool("cost_probe", false)) log_platform_costs();

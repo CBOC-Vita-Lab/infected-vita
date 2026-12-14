@@ -29,14 +29,16 @@ case "$variant" in
   *) echo "unknown variant $variant"; exit 2;;
 esac
 # debug: route sceClibPrintf (vgl_log + shark log) into our file logger (symbol vgl_hook_printf is in the platform layer)
-OPT_CFLAGS="-O3 -fno-semantic-interposition -fno-unwind-tables -fno-asynchronous-unwind-tables -fomit-frame-pointer -munaligned-access -ffunction-sections -fdata-sections"
+dir="$VITA_WS/build/vitagl-$variant"
+OPT_CFLAGS="-mcpu=cortex-a9 -mtune=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb -mfp16-format=ieee -O3 -fno-math-errno -fno-trapping-math -fno-signed-zeros -freciprocal-math -fno-semantic-interposition -fno-unwind-tables -fno-asynchronous-unwind-tables -fomit-frame-pointer -munaligned-access -ffunction-sections -fdata-sections"
 if [ "${VGL_PGO:-}" = "GEN" ]; then
   OPT_CFLAGS="$OPT_CFLAGS -fprofile-generate -fno-profile-values -fprofile-update=atomic -fprofile-info-section=gcov_info"
 elif [ "${VGL_PGO:-}" = "USE" ]; then
+  PGO_PREFIX="${VGL_PGO_PREFIX:-$dir}"
   if [ -n "${VGL_PGO_DIR:-}" ]; then
-    OPT_CFLAGS="$OPT_CFLAGS -fprofile-use=${VGL_PGO_DIR} -fno-profile-values -fprofile-partial-training -fprofile-correction -Wno-missing-profile"
+    OPT_CFLAGS="$OPT_CFLAGS -fprofile-use=\"${VGL_PGO_DIR}\" -fprofile-prefix-path=\"${PGO_PREFIX}\" -fno-profile-values -fprofile-partial-training -fprofile-correction -Wno-missing-profile"
   else
-    OPT_CFLAGS="$OPT_CFLAGS -fprofile-use -fno-profile-values -fprofile-partial-training -fprofile-correction -Wno-missing-profile"
+    OPT_CFLAGS="$OPT_CFLAGS -fprofile-use -fprofile-prefix-path=\"${PGO_PREFIX}\" -fno-profile-values -fprofile-partial-training -fprofile-correction -Wno-missing-profile"
   fi
 fi
 if [ -n "${VGL_EXTRA_CFLAGS:-}" ]; then
@@ -46,7 +48,6 @@ CCX="arm-vita-eabi-gcc -std=gnu17 -I\"$VITA_SYSROOT/include\" $OPT_CFLAGS"
 CXXX="arm-vita-eabi-g++ -I\"$VITA_SYSROOT/include\" $OPT_CFLAGS"
 if [ "$variant" = debug ] || [ "$variant" = profile ]; then CCX="$CCX -DsceClibPrintf=vgl_hook_printf"; CXXX="$CXXX -DsceClibPrintf=vgl_hook_printf"; fi
 
-dir="$VITA_WS/build/vitagl-$variant"
 rm -rf "$dir"; cp -r "$VITA_WS/third_party/vitaGL" "$dir"
 cd "$dir"
 nice -n 10 make -j${VGL_JOBS:-2} CC="$CCX" CXX="$CXXX" $FLAGS 2>&1 | tail -25

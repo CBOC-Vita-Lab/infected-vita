@@ -419,6 +419,7 @@ struct GlParams {
     int phycont_pool_mib = 0;                  // USER_MAIN_PHYCONT_NC pool (only SceAvPlayer/SceVideodec need it): 0 = none
     int cdlg_pool_mib = 0;                     // CDIALOG pool (common dialog support) - the port has no dialogs: 0
     int circular_pool_mib = 16;                // vglSetCircularPoolSize: per-frame transient vertex data (client arrays, uniforms-by-copy); vitaGL default is 32 MiB. T8 logs the peak use
+    int wrcopy_mode = 3;                       // vglSetWriteCopy mode (0..3, 3 = DMAC >= 8 KiB with NEON fallback when vglSetWriteCopyFallback(1) is set)
     const char* shader_cache_dir = nullptr;    // data-root relative, e.g. "shader_cache"; nullptr = vitaGL default (ux0:data/shader_cache/<TITLE>)
     bool use_cached_mem = false;               // vglUseCachedMem: cached ARM view of vitaGL's RAM pool (needs explicit cache maintenance; leave off)
     bool gc_on_core2 = true;                   // vglSetupGarbageCollector: run the vitaGL GC thread on core 2 at a low priority

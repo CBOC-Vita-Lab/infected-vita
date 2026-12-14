@@ -33,6 +33,8 @@ void infected_rend_arena_register_decode(void);
 void infected_rend_arena_unregister_decode(void);
 void infected_rend_arena_register_gl(void);
 void infected_rend_arena_unregister_gl(void);
+void infected_rend_arena_bypass_push(void);
+void infected_rend_arena_bypass_pop(void);
 void infected_rend_arena_stats(struct InfectedArenaStats* out);
 
 #ifdef __cplusplus

@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <new>
 
 extern "C" {
@@ -353,6 +354,18 @@ void infected_rend_arena_unregister_gl(void) {
     g_owner_tp[1].store(0, std::memory_order_release);
 }
 
+void infected_rend_arena_bypass_push(void) {
+    if (SlabArena* a = current_owner_arena()) {
+        ++a->bypass_depth;
+    }
+}
+
+void infected_rend_arena_bypass_pop(void) {
+    if (SlabArena* a = current_owner_arena()) {
+        if (a->bypass_depth > 0) --a->bypass_depth;
+    }
+}
+
 void infected_rend_arena_stats(struct InfectedArenaStats* out) {
     if (!out) return;
     out->walker_allocs = g_walker_arena.allocs;
@@ -474,3 +487,87 @@ int __wrap_setvbuf(FILE* stream, char* buf, int mode, size_t size) {
 }
 
 }  // extern "C"
+
+#if defined(__cpp_aligned_new)
+namespace {
+
+inline void* aligned_alloc_arena(std::size_t n, std::size_t alignment) noexcept {
+    if (alignment == 0u || (alignment & (alignment - 1u)) != 0u) return nullptr;
+    if (n == 0u) n = 1u;
+    if (alignment < sizeof(void*)) alignment = sizeof(void*);
+    if (alignment - 1u > SIZE_MAX - sizeof(void*) ||
+        n > SIZE_MAX - sizeof(void*) - (alignment - 1u)) {
+        return nullptr;
+    }
+    std::size_t space = n + (alignment - 1u);
+    void* raw = __wrap_malloc(space + sizeof(void*));
+    if (!raw) return nullptr;
+    void* p = static_cast<uint8_t*>(raw) + sizeof(void*);
+    if (!std::align(alignment, n, p, space)) {
+        __wrap_free(raw);
+        return nullptr;
+    }
+    std::memcpy(static_cast<uint8_t*>(p) - sizeof(void*), &raw, sizeof(raw));
+    return p;
+}
+
+inline void aligned_free_arena(void* p) noexcept {
+    if (!p) return;
+    void* raw = nullptr;
+    std::memcpy(&raw, static_cast<const uint8_t*>(p) - sizeof(raw), sizeof(raw));
+    __wrap_free(raw);
+}
+
+}  // namespace
+
+void* operator new(std::size_t n, std::align_val_t a) {
+    for (;;) {
+        if (void* p = aligned_alloc_arena(n, static_cast<std::size_t>(a))) return p;
+        std::new_handler h = std::get_new_handler();
+        if (!h) {
+#if __cpp_exceptions
+            throw std::bad_alloc();
+#else
+            std::abort();
+#endif
+        }
+        h();
+    }
+}
+
+void* operator new[](std::size_t n, std::align_val_t a) {
+    return ::operator new(n, a);
+}
+
+void* operator new(std::size_t n, std::align_val_t a, const std::nothrow_t&) noexcept {
+    return aligned_alloc_arena(n, static_cast<std::size_t>(a));
+}
+
+void* operator new[](std::size_t n, std::align_val_t a, const std::nothrow_t&) noexcept {
+    return aligned_alloc_arena(n, static_cast<std::size_t>(a));
+}
+
+void operator delete(void* p, std::align_val_t) noexcept {
+    aligned_free_arena(p);
+}
+
+void operator delete[](void* p, std::align_val_t a) noexcept {
+    ::operator delete(p, a);
+}
+
+void operator delete(void* p, std::size_t, std::align_val_t a) noexcept {
+    ::operator delete(p, a);
+}
+
+void operator delete[](void* p, std::size_t, std::align_val_t a) noexcept {
+    ::operator delete(p, a);
+}
+
+void operator delete(void* p, std::align_val_t a, const std::nothrow_t&) noexcept {
+    ::operator delete(p, a);
+}
+
+void operator delete[](void* p, std::align_val_t a, const std::nothrow_t&) noexcept {
+    ::operator delete(p, a);
+}
+#endif  // __cpp_aligned_new

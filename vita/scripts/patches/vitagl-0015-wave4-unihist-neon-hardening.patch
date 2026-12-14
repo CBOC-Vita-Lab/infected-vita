@@ -1,0 +1,252 @@
+diff --git a/source/buffers.c b/source/buffers.c
+index 5f6d50e..94932f6 100644
+--- a/source/buffers.c
++++ b/source/buffers.c
+@@ -358,17 +358,18 @@ void glDeleteBuffers(GLsizei n, const GLuint *gl_buffers) {
+ 				} else {
+ 					vgl_free(gpu_buf->ptr);
+ 				}
+-				if ((vbo *)vertex_array_unit == gpu_buf) {
+-					vertex_array_unit = 0;
+-				}
+-				if ((vbo *)uniform_array_unit == gpu_buf) {
+-					uniform_array_unit = 0;
+-				}
+-				if ((vbo *)cur_vao->index_array_unit == gpu_buf) {
+-					cur_vao->index_array_unit = 0;
+-				}
++				// Setting back to NULL just to prevent double free crashes
+ 				gpu_buf->ptr = NULL;
+ 			}
++			if ((vbo *)vertex_array_unit == gpu_buf) {
++				vertex_array_unit = 0;
++			}
++			if ((vbo *)uniform_array_unit == gpu_buf) {
++				uniform_array_unit = 0;
++			}
++			if ((vbo *)cur_vao->index_array_unit == gpu_buf) {
++				cur_vao->index_array_unit = 0;
++			}
+ 			vgl_free(gpu_buf);
+ 		}
+ 	}
+diff --git a/source/custom_shaders.c b/source/custom_shaders.c
+index 65c2125..d396cdc 100644
+--- a/source/custom_shaders.c
++++ b/source/custom_shaders.c
+@@ -24,6 +24,9 @@
+ #define _GNU_SOURCE
+ #include <string.h>
+ #include "shared.h"
++#if defined(__ARM_NEON) || defined(__ARM_NEON__)
++#include <arm_neon.h>
++#endif
+ #include "utils/glsl_utils.h"
+ #include "utils/shacccg_paramquery.h"
+ #if defined(HAVE_SHADER_CACHE) || defined(HAVE_TEX_CACHE)
+@@ -849,6 +852,29 @@ void vglGetDrawCacheStats(uint32_t *stats) {
+ static inline __attribute__((always_inline)) int uni_hist_eq(const void *a, const void *b, uint32_t n) {
+ 	const uint32_t *x = (const uint32_t *)a, *y = (const uint32_t *)b;
+ 	uint32_t w = n >> 2;
++#if defined(__ARM_NEON) || defined(__ARM_NEON__)
++	// 64-byte and 16-byte NEON comparison before scalar tail; bitwise identical to word-by-word equality.
++	while (w >= 16) {
++		const uint32x4_t d0 = veorq_u32(vld1q_u32(x), vld1q_u32(y)), d1 = veorq_u32(vld1q_u32(x + 4), vld1q_u32(y + 4));
++		const uint32x4_t d2 = veorq_u32(vld1q_u32(x + 8), vld1q_u32(y + 8)), d3 = veorq_u32(vld1q_u32(x + 12), vld1q_u32(y + 12));
++		const uint32x4_t d = vorrq_u32(vorrq_u32(d0, d1), vorrq_u32(d2, d3));
++		const uint32x2_t m = vorr_u32(vget_low_u32(d), vget_high_u32(d));
++		if (vget_lane_u32(m, 0) | vget_lane_u32(m, 1))
++			return 0;
++		x += 16;
++		y += 16;
++		w -= 16;
++	}
++	while (w >= 4) {
++		const uint32x4_t d = veorq_u32(vld1q_u32(x), vld1q_u32(y));
++		const uint32x2_t m = vorr_u32(vget_low_u32(d), vget_high_u32(d));
++		if (vget_lane_u32(m, 0) | vget_lane_u32(m, 1))
++			return 0;
++		x += 4;
++		y += 4;
++		w -= 4;
++	}
++#endif
+ 	while (w >= 8) {
+ 		if ((x[0] ^ y[0]) | (x[1] ^ y[1]) | (x[2] ^ y[2]) | (x[3] ^ y[3]) | (x[4] ^ y[4]) | (x[5] ^ y[5]) | (x[6] ^ y[6]) | (x[7] ^ y[7]))
+ 			return 0;
+@@ -3175,6 +3201,9 @@ void glGetProgramiv(GLuint progr, GLenum pname, GLint *params) {
+ 	}
+ }
+ 
++// Dummy sampler record for texture unit gaps when SAMPLERS_SPEEDHACK skips null checks.
++static uniform vgl_dummy_texunit = { .type = UNIFORM_SAMPLER, .sampler_index = 0 };
++
+ void glLinkProgram(GLuint progr) {
+ 	THREAD_SAFE()
+ 	if (!progr || progr > MAX_CUSTOM_PROGRAMS)
+@@ -3527,6 +3556,15 @@ void glLinkProgram(GLuint progr) {
+ 			}
+ 		}
+ 	}
++#ifdef SAMPLERS_SPEEDHACK
++	// Fill any gap in texture unit arrays (e.g. stripped samplers) so unchecked sampler loops never dereference NULL.
++	for (i = 0; i < p->max_frag_texunit_idx; i++)
++		if (!p->frag_texunits[i])
++			p->frag_texunits[i] = &vgl_dummy_texunit;
++	for (i = 0; i < p->max_vert_texunit_idx; i++)
++		if (!p->vert_texunits[i])
++			p->vert_texunits[i] = &vgl_dummy_texunit;
++#endif
+ 	p->status = PROG_LINKED;
+ 	return;
+ link_failed:
+diff --git a/source/framebuffers.c b/source/framebuffers.c
+index 5f8468b..1488535 100644
+--- a/source/framebuffers.c
++++ b/source/framebuffers.c
+@@ -312,7 +312,7 @@ void glDeleteFramebuffers(GLsizei n, const GLuint *ids) {
+ #endif
+ 	while (n > 0) {
+ 		framebuffer *fb = (framebuffer *)ids[--n];
+-		if (fb) {
++		if (fb && fb->active) {
+ 			// Check if the framebuffer is currently bound
+ 			if (fb == active_read_fb) {
+ 				active_read_fb = NULL;
+@@ -339,6 +339,9 @@ void glDeleteFramebuffers(GLsizei n, const GLuint *ids) {
+ 				fb->depth_tiled = GL_FALSE;
+ 			}
+ #endif
++			fb->target = NULL;
++			fb->depthbuffer_ptr = NULL;
++			fb->depthbuffer_state = DEPTHBUFFER_MISSING;
+ 		}
+ 	}
+ }
+diff --git a/source/gxm.c b/source/gxm.c
+index ab349f4..119b608 100644
+--- a/source/gxm.c
++++ b/source/gxm.c
+@@ -519,15 +519,27 @@ GLboolean start_shader_compiler(void) {
+ 	return online;
+ }
+ 
++extern void infected_rend_arena_bypass_push(void) __attribute__((weak));
++extern void infected_rend_arena_bypass_pop(void) __attribute__((weak));
++
+ GLboolean vgl_ensure_shader_compiler(void) {
+ 	if (__atomic_load_n(&is_shark_online, __ATOMIC_ACQUIRE))
+ 		return GL_TRUE;
+ 	if (__atomic_load_n(&vgl_compiler_init_failed, __ATOMIC_ACQUIRE))
+ 		return GL_FALSE;
+ 	vgl_compiler_lock();
+-	GLboolean ok = __atomic_load_n(&is_shark_online, __ATOMIC_ACQUIRE)
+-		? GL_TRUE
+-		: (__atomic_load_n(&vgl_compiler_init_failed, __ATOMIC_ACQUIRE) ? GL_FALSE : start_shader_compiler());
++	GLboolean ok = GL_TRUE;
++	if (__atomic_load_n(&is_shark_online, __ATOMIC_ACQUIRE)) {
++		ok = GL_TRUE;
++	} else if (__atomic_load_n(&vgl_compiler_init_failed, __ATOMIC_ACQUIRE)) {
++		ok = GL_FALSE;
++	} else {
++		if (infected_rend_arena_bypass_push)
++			infected_rend_arena_bypass_push();
++		ok = start_shader_compiler();
++		if (infected_rend_arena_bypass_pop)
++			infected_rend_arena_bypass_pop();
++	}
+ 	vgl_compiler_unlock();
+ 	return ok;
+ }
+@@ -1014,6 +1026,8 @@ void scene_reset(void) {
+ 					vgl_log("%s:%d Failed to create a rendertarget of size %dx%d for framebuffer 0x%08X (%s).\n", __FILE__, __LINE__, active_write_fb->width, active_write_fb->height, active_write_fb, get_gxm_error_literal(r));
+ 				}
+ #endif
++				if (r)
++					active_write_fb->target = NULL;
+ #endif
+ 			}
+ #ifdef RECYCLE_RENDERTARGETS
+diff --git a/source/misc.c b/source/misc.c
+index 7453bf9..eb17d01 100644
+--- a/source/misc.c
++++ b/source/misc.c
+@@ -664,9 +664,8 @@ void glClear(GLbitfield mask) {
+ 	const GLfloat clear_depth_value = depth_value * 2 - 1;
+ 
+ 	invalidate_depth_test();
+-	// Enable depth write if both depth mask is true and the depth buffer bit is active.
+-	if (depth_mask_state && (mask & GL_DEPTH_BUFFER_BIT))
+-		change_depth_write(SCE_GXM_DEPTH_WRITE_ENABLED);
++	// Depth write only if both depth mask is true and the depth buffer bit is active; otherwise disable it for this clear.
++	change_depth_write((depth_mask_state && (mask & GL_DEPTH_BUFFER_BIT)) ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED);
+ 
+ 	sceGxmSetFrontDepthBias(gxm_context, 0, 0);
+ 	sceGxmSetBackDepthBias(gxm_context, 0, 0);
+diff --git a/source/textures.c b/source/textures.c
+index 7d9efd9..b65e100 100644
+--- a/source/textures.c
++++ b/source/textures.c
+@@ -956,29 +956,46 @@ static inline __attribute__((always_inline)) void _glTexSubImage2D(texture *tex,
+ 	uint32_t po2_w = 0;
+ 	uint32_t po2_h;
+ 
++	const int max_mips = tex->mip_count > 0 ? tex->mip_count : 1;
++	const GLboolean is_2d_target =
++#ifdef HAVE_UNPURE_TEXTURES
++		(target == GL_TEXTURE_2D || target == GL_TEXTURE_1D);
++#else
++		(target == GL_TEXTURE_2D);
++#endif
++	if (tex->status != TEX_VALID) {
+ #ifndef SKIP_ERROR_HANDLING
+-	if (xoffset + width > orig_w) {
+-		SET_GL_ERROR(GL_INVALID_VALUE)
+-	} else if (yoffset + height > orig_h) {
+-		SET_GL_ERROR(GL_INVALID_VALUE)
+-	} else if (level < 0) {
+-		SET_GL_ERROR_WITH_VALUE(GL_INVALID_VALUE, level)
+-	} else if (xoffset < 0) {
+-		SET_GL_ERROR_WITH_VALUE(GL_INVALID_VALUE, xoffset)
+-	} else if (yoffset < 0) {
+-		SET_GL_ERROR_WITH_VALUE(GL_INVALID_VALUE, yoffset)
+-	} else if (width < 0) {
+-		SET_GL_ERROR_WITH_VALUE(GL_INVALID_VALUE, width)
+-	} else if (height < 0) {
+-		SET_GL_ERROR_WITH_VALUE(GL_INVALID_VALUE, height)
+-	} else if (tex->status != TEX_VALID) {
+ 		SET_GL_ERROR(GL_INVALID_OPERATION)
++#else
++		return;
++#endif
++	}
++	if (level < 0 || (is_2d_target && level >= max_mips)) {
++#ifndef SKIP_ERROR_HANDLING
++		SET_GL_ERROR_WITH_VALUE(GL_INVALID_VALUE, level)
++#else
++		return;
++#endif
++	}
++	const uint32_t level_w = (level > 0) ? ((level < 31 && (orig_w >> level)) ? (orig_w >> level) : 1u) : orig_w;
++	const uint32_t level_h = (level > 0) ? ((level < 31 && (orig_h >> level)) ? (orig_h >> level) : 1u) : orig_h;
++	if (xoffset < 0 || yoffset < 0 || width < 0 || height < 0 ||
++		(uint32_t)xoffset > level_w || (uint32_t)width > level_w - (uint32_t)xoffset ||
++		(uint32_t)yoffset > level_h || (uint32_t)height > level_h - (uint32_t)yoffset) {
++#ifndef SKIP_ERROR_HANDLING
++		SET_GL_ERROR(GL_INVALID_VALUE)
++#else
++		return;
++#endif
+ 	}
+-#endif	
++	if (width == 0 || height == 0)
++		return;
+ 
+ #ifdef HAVE_TEX_CACHE
+ 	restore_tex_cache(tex);
+ #endif
++	if (!tex->data)
++		return;
+ 
+ #ifndef TEXTURES_SPEEDHACK
+ 	// Copying the texture in a new mem location and dirtying old one
