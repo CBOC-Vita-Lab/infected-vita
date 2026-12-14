@@ -13,6 +13,7 @@ void frame(psprecomp::Runtime &runtime);
 [[nodiscard]] bool hooks_installed() noexcept;
 [[nodiscard]] bool hook_drive_fresh() noexcept;
 [[nodiscard]] bool hook_tick_fresh() noexcept;
-void set_live_input(float lx, float ly, float rx, float ry, bool fire_held) noexcept;
+[[nodiscard]] bool is_active_weapon_full_auto() noexcept;
+void set_live_input(float lx, float ly, float rx, float ry) noexcept;
 
 } // namespace infected::controls

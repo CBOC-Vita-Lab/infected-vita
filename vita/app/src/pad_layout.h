@@ -25,7 +25,7 @@ constexpr uint32_t kR2       = 0x00040000u;
 constexpr uint32_t kL3       = 0x00080000u;
 constexpr uint32_t kR3       = 0x00100000u;
 
-constexpr uint64_t kAutoFireHalfPeriodUs = 33333;   // ~15 Hz fallback pulse (33.3 ms down, 33.3 ms up), synced to 30 Hz game loop
+constexpr uint64_t kAutoFireHalfPeriodUs = 50000;   // 10 Hz semi-auto pulse (50 ms down, 50 ms up): clean down+up edges at 20-60 fps
 constexpr uint64_t kSelectTapMaxUs       = 500000;  // SELECT pressed & released < 500 ms (without START) -> Map pulse
 constexpr uint64_t kMapPulseUs           = 120000;  // 120 ms Map pulse so the 30 Hz game reliably samples it
 constexpr uint8_t  kStickLow             = 40;      // fallback right stick y flick thresholds (when twin_stick_hooks == false)
@@ -80,7 +80,7 @@ struct Options {
     bool modern = true;             // ControlLayout::Modern
     bool in_gameplay = true;        // true during live gameplay; false in menus / pause / overlay
     bool auto_fire = true;          // hold-to-fire enabled
-    bool native_auto_fire = false;  // true when engine hook clears ctrl+0x1E4 -> solid kCross (no pulsing)
+    bool native_auto_fire = false;  // true ONLY for full-auto weapons (MP5/Chainsaw) -> solid kCross; false for semi-auto -> 10 Hz pulse
     bool twin_stick_hooks = false;  // true when twin-stick camera hooks are active (do not map right_y -> Map)
     bool rear_touch = true;         // enable Vita rear touchpad Viral Gun / Speed Boost
     bool swap_triggers = false;     // on DS3/DS4: swap L1/R1 <-> L2/R2

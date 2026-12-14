@@ -1,4 +1,4 @@
-# Infected for PS Vita (v2.1)
+# Infected for PS Vita (v2.1.1)
 
 **The 2005 PSP zombie shooter — transformed into a native PS Vita showcase running at full `960×544`, Direct `2× Hardware MSAA`, up to `60 FPS`, HD `2×` textures, live GPU cutscene upscaling, `2.63 s` warm boots, zero shader stutters, and true 360° Modern Twin-Stick shooter controls.**
 
@@ -37,7 +37,7 @@ Version 1.x topped out at a `30 fps` cap (hitting a `36 fps` CPU ceiling even wi
 - **`264` Harvested Shaders Packed in `VGXPACK1` (`0` Runtime Compiles):** Covers `284 / 284` FP16 shader variants (vertex-lit, `2.5–3×` faster FP16 per-pixel lighting, `skin4`/`skin8`, bicubic `sharp` & edge-adaptive `edge` movie/image scaling) plus `fxaa`, `sharpen`, `deband`, and `overlay` — letting `vitaGL`'s lazy shader compiler stay completely asleep on warm boots.
 - **Direct FBO 0 `2× Hardware MSAA` Default (`~60 fps` Balance Out of the Box):** Brand-new installs (and untouched upgrades) default to `960×544`, **`60 fps` cap**, **Direct FBO 0 `2× HW MSAA`** (1 GXM scene, zero offscreen FBO resolve), **HD `2×` auto**, **Split 4-core renderer**, **`500 MHz`** (clean automatic fallback to `444 MHz` without PSVshellPlus), and **Modern Twin-Stick** controls.
 - **`44%` Faster Warm Boots (`4.72 s → 2.63 s`) & Snappier Mission Loads:** Direct `USER_RW` AOT cache reload (`696 ms`), pre-baked `boot_plate.bin`, lazy `SceShaccCg`, Realtime `fast_loading`, coalesced multi-block `IsoReadCache` + `PKTR` predictive trace, native ARMv7 `fastinflate` hooks, and optional `general.intro_movies=skip`.
-- **Rock-Solid Shooting & Twin-Stick Controls Everywhere:** Fixed handheld `R` shooting routing when virtual-pad plugins (`reVita`/`MiniVitaTV`) report `SCE_CTRL_TYPE_VIRT`, gated native auto-fire on live hook ticks with automatic `15 Hz` fallback, fixed 10-step aim sensitivity (`95–405 deg/s`), fixed paired DS3/DS4 priority, and removed accidental Quick-Menu exits.
+- **Rock-Solid Shooting & Twin-Stick Controls Everywhere (v2.1.1 Verified on Hardware):** Weapon-aware **R** auto-fire (clean `10 Hz` pulse for semi-auto Pistol/Shotgun, uninterrupted solid fire for full-auto MP5/Chainsaw, untouched direct **Cross**), fixed Right Stick Y vertical camera pitch & yaw-lag tightening (`CCameraLookAtPoint` vtable `0x08ACDF4C`), fixed handheld/virtual-pad (`reVita`/`MiniVitaTV`) & paired DS3/DS4 port priority and button masking, 10-step aim sensitivity (`95–405 deg/s`), and no accidental Quick-Menu exits.
 - **Zero-Crash Memory & Stock-Vita Hardening:** Fixed the `VGL_MEM_EXTERNAL` out-of-bounds crash/leak (eliminating v2.0's `34,109` Core 1 arena fallbacks down to **`0` across `450k+` allocations**), upgraded static VBO caching to **8-way (`0` evictions across `1.0M+` hits)**, raised steady-state `USER_RW` free RAM to **`66 MiB`**, added 1 s deferred boot clocks (zero PSVshellPlus races), automatic on-Vita LiveArea & bubble branding from your ISO, and verified **Stock Vita (`444 MHz`, `core3=0`)** + **update-install Safe Mode recovery** with **`0` crashes**.
 
 ---
@@ -95,7 +95,7 @@ Measured directly on a retail PS Vita (`960×544` native, **`2× Hardware MSAA`*
 Everything happens **directly on your PS Vita** — zero PC compilation, zero game code in the VPK:
 
 1. **Install [`kubridge.skprx`](https://github.com/TheOfficialFloW/kubridge/releases)** to `ur0:tai/kubridge.skprx`, add `ur0:tai/kubridge.skprx` under `*KERNEL` in `ur0:tai/config.txt`, and reboot your Vita.
-2. **Install the v2.1 AOT VPK** (`infected-aot-v2.1.vpk`, `4.3 MiB`) in VitaShell.
+2. **Install the v2.1.1 AOT VPK** (`infected-aot-v2.1.1.vpk`, `4.3 MiB`, with all `264` precompiled shaders built in) in VitaShell.
 3. **Copy your `Infected.iso`** into `ux0:data/infected/Infected.iso`.
 4. **Launch the Infected bubble.** First boot compiles all `9,577` MIPS functions directly on the Vita, saves `ux0:data/infected/aot_cache_v1.bin`, and automatically sets up Home-screen & LiveArea art from your ISO. Every launch after warm-boots in **`2.63 seconds`** (`0.70 s` AOT reload) with **`0` shader compiles** and **Direct `2× Hardware MSAA`** enabled out of the box!
 

@@ -132,21 +132,22 @@ bool pad_read(portablekit::PadSample& out) {
     popt.modern = modern;
     popt.in_gameplay = in_gameplay && !menu_open;
     popt.auto_fire = port::auto_fire();
+    // Hold solid kCross ONLY when the active weapon is confirmed full-auto (MP5, Chainsaw); semi-auto weapons
+    // (Pistol, Shotgun) prime on press (f_088A0904) and fire on release (f_088A0BDC), so they pulse cleanly.
     popt.native_auto_fire = hooks && popt.modern && popt.in_gameplay && popt.auto_fire &&
-                            infected::controls::hook_tick_fresh();
+                            infected::controls::hook_tick_fresh() &&
+                            infected::controls::is_active_weapon_full_auto();
     popt.twin_stick_hooks = hooks;
     popt.rear_touch = port::rear_touch();
     popt.swap_triggers = port::swap_triggers();
 
     out.buttons = padlayout::apply(g_layout, pin, popt, now);
 
-    const bool fire_held = !menu_open && padlayout::is_fire_held(pin, popt);
     infected::controls::set_live_input(
         menu_open ? 0.0f : left.x,
         menu_open ? 0.0f : left.y,
         menu_open ? 0.0f : right.x,
-        menu_open ? 0.0f : right.y,
-        fire_held);
+        menu_open ? 0.0f : right.y);
 
     // In unlocked Modern twin-stick gameplay, zero the PSP analog stick so CPSPStndController does not tank-turn
     // Officer Stevens from Left Stick X while the engine hook drives true 360-degree strafe + movement.

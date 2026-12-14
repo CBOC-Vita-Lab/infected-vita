@@ -27,7 +27,7 @@ constexpr std::uint32_t kPausedMode = 0x08AACAFCu;
 constexpr std::uint32_t kPlayerCtrlSingleton = 0x08ACE57Cu;
 constexpr std::uint32_t kPlayerCtrlVtable = 0x08AD16E0u;
 constexpr std::uint32_t kPlayerVtable = 0x08ACE3CCu;
-constexpr std::uint32_t kCamLookAtVtable = 0x08ACDF20u;
+constexpr std::uint32_t kCamLookAtVtable = 0x08ACDF4Cu;
 constexpr std::uint32_t kMsgDoTickIdAddr = 0x08B2C560u;
 
 constexpr std::uint32_t kPlayerCtrlHandleEvents = 0x088A45B8u;
@@ -84,10 +84,10 @@ std::atomic<float> g_lx{0.0f};
 std::atomic<float> g_ly{0.0f};
 std::atomic<float> g_rx{0.0f};
 std::atomic<float> g_ry{0.0f};
-std::atomic<bool> g_fire_held{false};
+std::atomic<bool> g_active_weapon_full_auto{false};
 // Last time/frame the twin-stick hook really drove the player (unlocked) or ticked (any live gameplay, including lock-on).
-// The PSP stick is only zeroed while drive is fresh, and native auto-fire (solid Cross + ctrl+0x1E4 clear) is only used
-// while tick is fresh — otherwise pad_layout falls back to 15 Hz fire pulsing so holding R always shoots.
+// The PSP stick is only zeroed while drive is fresh; pad_layout uses solid Cross only when the active weapon is confirmed
+// full-auto (e.g. MP5/Chainsaw) and otherwise pulses Cross cleanly so semi-auto weapons (Pistol/Shotgun) fire on release.
 std::atomic<bool> g_drive_ever{false};
 std::atomic<std::uint32_t> g_drive_ms{0u};
 std::atomic<std::uint32_t> g_frame_seq{1u};
@@ -144,6 +144,26 @@ inline bool is_ctrl_unlocked(std::uint32_t ctrl) noexcept {
     return (lock_state == 0u || lock_state == 3u) && flip_state == 0u;
 }
 
+// Read-only mirror of f_08812B68(player, slot) + f_088A0904's *(weapon + 0x68) check.
+// Returns true ONLY for full-auto/continuous weapons (MP5, Chainsaw) where *(weapon + 0x68) == 0.
+// Semi-auto weapons (Pistol, Shotgun) have *(weapon + 0x68) != 0 and prime on press (f_088A0904)
+// then fire on trigger release (f_088A0BDC), so they must receive clean down/up pulses on R hold.
+bool query_weapon_full_auto(std::uint32_t ctrl, std::uint32_t player, std::int32_t *out_slot = nullptr) noexcept {
+    const std::int32_t slot = static_cast<std::int32_t>(rd32(ctrl + 0x1ECu));
+    if (out_slot != nullptr) *out_slot = slot;
+    if (slot < 0) return false;
+    const std::uint32_t begin = rd32(player + 0x5Cu);
+    const std::uint32_t end = rd32(player + 0x60u);
+    if (!in_ram_word(begin) || end < begin) return false;
+    const std::int32_t count = static_cast<std::int32_t>(end - begin) / 4;
+    if (slot >= count) return false;
+    const std::uint32_t entry_addr = begin + static_cast<std::uint32_t>(slot) * 4u;
+    if (!in_ram_word(entry_addr)) return false;
+    const std::uint32_t weapon = rd32(entry_addr);
+    if (weapon == 0u || !in_ram_word(weapon + 0x68u)) return false;
+    return rd32(weapon + 0x68u) == 0u;
+}
+
 bool live_gate() noexcept {
     return !bot_or_script_active() &&
            portablekit::port::control_layout() == portablekit::port::ControlLayout::Modern &&
@@ -178,9 +198,6 @@ void player_ctrl_wrapper(psprecomp::CorpusRuntime &, psprecomp::AllegrexContext 
         const std::uint32_t seq = g_frame_seq.load(std::memory_order_relaxed);
         g_tick_frame.store(seq > 0u ? seq : 1u, std::memory_order_relaxed);
         g_tick_ever.store(true, std::memory_order_release);
-        if (portablekit::port::auto_fire() && g_fire_held.load(std::memory_order_relaxed)) {
-            wr32(ctrl + 0x1E4u, 0u);
-        }
     }
 
     call_guest_fast_or_dispatch(g_orig_ctrl, kPlayerCtrlHandleEvents);
@@ -188,6 +205,7 @@ void player_ctrl_wrapper(psprecomp::CorpusRuntime &, psprecomp::AllegrexContext 
     if (active) {
         const std::uint32_t player = rd32(ctrl + 0x258u);
         if (in_ram(player) && rd32(player + 0x14u) == kPlayerVtable) {
+            g_active_weapon_full_auto.store(query_weapon_full_auto(ctrl, player), std::memory_order_relaxed);
             const std::uint32_t lock_state = rd32(ctrl + 0x1F4u);
             const std::uint32_t flip_state = rd32(ctrl + 0x120u);
             const bool unlocked = (lock_state == 0u || lock_state == 3u) && flip_state == 0u;
@@ -245,12 +263,12 @@ void player_ctrl_wrapper(psprecomp::CorpusRuntime &, psprecomp::AllegrexContext 
                         wrf(player + 0x460u, dx);
                         wrf(player + 0x464u, 0.0f);
                         wrf(player + 0x468u, dz);
-                        wrf(player + 0x46Cu, -1.0f);
 
                         const float boost_speed = rdf(ctrl + 0xCCu);
                         if (boost_speed > 0.0f) {
                             wrf(player + 0x34Cu, boost_speed);
                         } else {
+                            wrf(player + 0x46Cu, -1.0f);
                             const float base_speed = rdf(ctrl + 0xD4u);
                             const float max_speed = rdf(player + 0x474u);
                             const float clamped_mag = std::min(1.0f, mag);
@@ -294,7 +312,15 @@ void camera_handle_events_wrapper(psprecomp::CorpusRuntime &, psprecomp::Allegre
                              rd32(cam + 4u) == kCamLookAtVtable &&
                              in_ram(msg) &&
                              rd32(msg) == rd32(kMsgDoTickIdAddr);
-    if (is_cam_tick) g_last_cam.store(cam, std::memory_order_relaxed);
+    if (is_cam_tick) {
+        g_last_cam.store(cam, std::memory_order_relaxed);
+        static bool said_cam = false;
+        if (!said_cam) {
+            said_cam = true;
+            std::fprintf(stderr, "[controls] cam hook: first tick cam=0x%08X min=%.1f max=%.1f pitch=%.1f\n",
+                         cam, rdf(cam + 0x170u), rdf(cam + 0x174u), rdf(cam + 0x104u));
+        }
+    }
 
     if (is_cam_tick && live_gate()) {
         const std::uint32_t ctrl = rd32(kPlayerCtrlSingleton);
@@ -350,6 +376,7 @@ void install(psprecomp::Runtime &runtime) {
     g_tick_frame.store(0u, std::memory_order_relaxed);
     g_live_gameplay.store(false, std::memory_order_release);
     g_unlocked_gameplay.store(false, std::memory_order_release);
+    g_active_weapon_full_auto.store(false, std::memory_order_relaxed);
     g_pitch_bias_deg.store(0.0f, std::memory_order_relaxed);
     g_last_cam.store(0u, std::memory_order_relaxed);
     g_last_unlocked.store(false, std::memory_order_relaxed);
@@ -416,12 +443,27 @@ void frame(psprecomp::Runtime &) {
 
     const bool modern = portablekit::port::control_layout() == portablekit::port::ControlLayout::Modern;
     bool unlocked = false;
+    bool full_auto = false;
+    std::int32_t weapon_slot = -1;
     if (live) {
         unlocked = is_ctrl_unlocked(ctrl);
+        full_auto = query_weapon_full_auto(ctrl, player, &weapon_slot);
         g_last_unlocked.store(unlocked, std::memory_order_relaxed);
+        g_active_weapon_full_auto.store(full_auto, std::memory_order_relaxed);
     } else {
         g_last_unlocked.store(false, std::memory_order_relaxed);
+        g_active_weapon_full_auto.store(false, std::memory_order_relaxed);
         g_pitch_bias_deg.store(0.0f, std::memory_order_relaxed);
+    }
+
+    if (live) {
+        static std::int32_t last_slot = -2;
+        static int last_fa = -1;
+        if (weapon_slot != last_slot || static_cast<int>(full_auto) != last_fa) {
+            last_slot = weapon_slot;
+            last_fa = full_auto ? 1 : 0;
+            std::fprintf(stderr, "[controls] weapon: slot=%d mode=%s\n", weapon_slot, full_auto ? "full-auto" : "semi-auto");
+        }
     }
 
     if (!live || !modern) {
@@ -489,12 +531,15 @@ bool hooks_installed() noexcept {
     return g_hooks_installed.load(std::memory_order_acquire);
 }
 
-void set_live_input(float lx, float ly, float rx, float ry, bool fire_held) noexcept {
+bool is_active_weapon_full_auto() noexcept {
+    return g_active_weapon_full_auto.load(std::memory_order_relaxed);
+}
+
+void set_live_input(float lx, float ly, float rx, float ry) noexcept {
     g_lx.store(lx, std::memory_order_relaxed);
     g_ly.store(ly, std::memory_order_relaxed);
     g_rx.store(rx, std::memory_order_relaxed);
     g_ry.store(ry, std::memory_order_relaxed);
-    g_fire_held.store(fire_held, std::memory_order_relaxed);
 }
 
 } // namespace infected::controls

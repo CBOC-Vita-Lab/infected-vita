@@ -1355,16 +1355,25 @@ namespace {
 constexpr uint64_t kHwPollCacheUs = 2000ull;      // 2 ms cache for sceCtrlPeekBufferPositive2 & sceTouchPeek
 constexpr uint64_t kPortInfoCacheUs = 500000ull;  // 500 ms TTL for sceCtrlGetControllerPortInfo
 
+constexpr uint32_t kGamepadButtonMask = 0x0000FFFFu;  // SELECT, L3, R3, START, D-pad, L/R/L1/R1/L2/R2, face buttons
+
 TbSpinLock g_pad_lock;
 SceCtrlPortInfo g_port_info{};
 uint64_t g_port_info_us = 0;
 bool g_port_info_ok = false;
 int g_last_active_port = -1;
+bool g_virt_ext_triggers = false;
+int g_logged_active_port = -2;
+uint8_t g_logged_port_type = 0xFFu;
+int g_logged_ext_triggers = -1;
 
 bool ctrl_has_input(const SceCtrlData& d) {
+    if ((d.buttons & kGamepadButtonMask) != 0u) return true;
+    if (d.lt >= 32 || d.rt >= 32) return true;
+    // Ignore all-zero uninitialized/digital-only samples where sticks read 0 instead of center 128.
+    if (d.lx == 0 && d.ly == 0 && d.rx == 0 && d.ry == 0) return false;
     auto stick_moved = [](uint8_t v) { return v > 148 || v < 108; };  // |v - 128| > 20
-    return d.buttons != 0 || stick_moved(d.lx) || stick_moved(d.ly) ||
-           stick_moved(d.rx) || stick_moved(d.ry) || d.lt >= 32 || d.rt >= 32;
+    return stick_moved(d.lx) || stick_moved(d.ly) || stick_moved(d.rx) || stick_moved(d.ry);
 }
 
 struct HwPadCache {
@@ -1443,64 +1452,54 @@ bool pad_poll(PadState* out) {
     bool got = false;
     int active_port = -1;
 
+    const bool is_pstv = (sceKernelIsPSVitaTV() != 0);
+
     if (g_port_info_ok) {
-        // Poll any connected DS3/DS4/VIRT on ports 1..4 alongside port 0 so ds4vita / MiniVitaTV is never starved by idle port 0.
-        // On handheld Vita (!sceKernelIsPSVitaTV()), if port[0] == VIRT (MiniVitaTV), check PHY on ports 1..4 BEFORE DS3/DS4/VIRT
-        // so built-in handheld buttons remain P1 while preserving port-0 VIRT (reVita) handling.
-        const bool is_pstv = (sceKernelIsPSVitaTV() != 0);
-        const bool minivitatv_phy_first = !is_pstv && (g_port_info.port[0] == SCE_CTRL_TYPE_VIRT);
+        // Build a deduplicated list of real controller ports (handheld PHY + paired wireless controllers).
+        // Never poll SCE_CTRL_TYPE_VIRT on ports 1..4 ahead of handheld port 0 (PHY): VitaOS and virtual-pad
+        // plugins expose virtual mirrors on port 1/0 that must not steal input or force 4-trigger DS3/DS4 mode.
+        int real_ports[5] = {0, 0, 0, 0, 0};
+        int real_count = 0;
+        auto push_real = [&](int port) {
+            for (int i = 0; i < real_count; ++i)
+                if (real_ports[i] == port) return;
+            if (real_count < 5) real_ports[real_count++] = port;
+        };
+        if (!is_pstv) {
+            if (g_port_info.port[0] == SCE_CTRL_TYPE_PHY) push_real(0);
+            if (g_port_info.port[0] == SCE_CTRL_TYPE_VIRT) {
+                // MiniVitaTV on handheld Vita: built-in controls move to PHY on ports 1..4.
+                for (int p = 1; p <= 4; ++p)
+                    if (g_port_info.port[p] == SCE_CTRL_TYPE_PHY) push_real(p);
+            }
+        }
+        for (int p = 1; p <= 4; ++p)
+            if (g_port_info.port[p] == SCE_CTRL_TYPE_DS3 || g_port_info.port[p] == SCE_CTRL_TYPE_DS4) push_real(p);
+        if (g_port_info.port[0] == SCE_CTRL_TYPE_DS3 || g_port_info.port[0] == SCE_CTRL_TYPE_DS4) push_real(0);
+        for (int p = 1; p <= 4; ++p)
+            if (g_port_info.port[p] == SCE_CTRL_TYPE_PHY) push_real(p);
+        for (int p = 1; p <= 4; ++p)
+            if (g_port_info.port[p] != SCE_CTRL_TYPE_UNPAIRED && g_port_info.port[p] != SCE_CTRL_TYPE_VIRT) push_real(p);
+
         SceCtrlData polled[5]{};
         bool valid[5]{};
-        if (minivitatv_phy_first) {
-            for (int p = 1; p <= 4; ++p) {
-                if (g_port_info.port[p] == SCE_CTRL_TYPE_PHY && sceCtrlPeekBufferPositive2(p, &polled[p], 1) > 0) {
-                    valid[p] = true;
-                    if (!got && ctrl_has_input(polled[p])) {
-                        d = polled[p];
-                        active_port = p;
-                        g_last_active_port = p;
-                        got = true;
-                    }
-                }
+        for (int i = 0; i < real_count; ++i) {
+            const int p = real_ports[i];
+            if (sceCtrlPeekBufferPositive2(p, &polled[p], 1) > 0) {
+                valid[p] = true;
             }
         }
-        for (int p = 1; p <= 4; ++p) {
-            if (g_port_info.port[p] == SCE_CTRL_TYPE_DS3 || g_port_info.port[p] == SCE_CTRL_TYPE_DS4 ||
-                g_port_info.port[p] == SCE_CTRL_TYPE_VIRT) {
-                if (sceCtrlPeekBufferPositive2(p, &polled[p], 1) > 0) {
-                    valid[p] = true;
-                    if (!got && ctrl_has_input(polled[p])) {
-                        d = polled[p];
-                        active_port = p;
-                        g_last_active_port = p;
-                        got = true;
-                    }
-                }
-            }
-        }
-        if (!got && (g_port_info.port[0] == SCE_CTRL_TYPE_PHY ||
-                     g_port_info.port[0] == SCE_CTRL_TYPE_DS3 ||
-                     g_port_info.port[0] == SCE_CTRL_TYPE_DS4 ||
-                     g_port_info.port[0] == SCE_CTRL_TYPE_VIRT)) {
-            if (sceCtrlPeekBufferPositive2(0, &polled[0], 1) > 0) {
-                valid[0] = true;
-                if (ctrl_has_input(polled[0])) {
-                    d = polled[0];
-                    active_port = 0;
-                    g_last_active_port = 0;
-                    got = true;
-                }
-            }
-        }
-        // While idle, stick to g_last_active_port if still responding, otherwise prefer MiniVitaTV PHY on 1..4, port 0, or any valid 1..4.
-        if (!got && g_last_active_port >= 0 && g_last_active_port <= 4 && valid[g_last_active_port]) {
+        // Keep the current active real port if it is receiving input; otherwise switch to any real port with input.
+        if (g_last_active_port >= 0 && g_last_active_port <= 4 && valid[g_last_active_port] &&
+            ctrl_has_input(polled[g_last_active_port])) {
             d = polled[g_last_active_port];
             active_port = g_last_active_port;
             got = true;
         }
-        if (!got && minivitatv_phy_first) {
-            for (int p = 1; p <= 4; ++p) {
-                if (g_port_info.port[p] == SCE_CTRL_TYPE_PHY && valid[p]) {
+        if (!got) {
+            for (int i = 0; i < real_count; ++i) {
+                const int p = real_ports[i];
+                if (valid[p] && ctrl_has_input(polled[p])) {
                     d = polled[p];
                     active_port = p;
                     g_last_active_port = p;
@@ -1509,14 +1508,15 @@ bool pad_poll(PadState* out) {
                 }
             }
         }
-        if (!got && valid[0]) {
-            d = polled[0];
-            active_port = 0;
-            g_last_active_port = 0;
+        // While idle, stick to g_last_active_port if still a valid real port, otherwise pick the highest-priority real port.
+        if (!got && g_last_active_port >= 0 && g_last_active_port <= 4 && valid[g_last_active_port]) {
+            d = polled[g_last_active_port];
+            active_port = g_last_active_port;
             got = true;
         }
         if (!got) {
-            for (int p = 1; p <= 4; ++p) {
+            for (int i = 0; i < real_count; ++i) {
+                const int p = real_ports[i];
                 if (valid[p]) {
                     d = polled[p];
                     active_port = p;
@@ -1526,7 +1526,7 @@ bool pad_poll(PadState* out) {
                 }
             }
         }
-        // Fallback candidates: other PHY/paired ports, then SCE_CTRL_TYPE_VIRT (reVita/MiniVitaTV), then port 0.
+        // Fallback ONLY when no real PHY/DS3/DS4 port responded (e.g. reVita spoofing port 0 as VIRT or PSTV virtual port).
         if (!got) {
             int cands[5] = {0, 0, 0, 0, 0};
             int cand_count = 0;
@@ -1535,12 +1535,11 @@ bool pad_poll(PadState* out) {
                     if (cands[i] == port) return;
                 if (cand_count < 5) cands[cand_count++] = port;
             };
-            for (int i = 1; i <= 4; ++i)
-                if (g_port_info.port[i] == SCE_CTRL_TYPE_PHY) push_cand(i);
-            for (int i = 1; i <= 4; ++i)
-                if (g_port_info.port[i] != SCE_CTRL_TYPE_UNPAIRED && g_port_info.port[i] != SCE_CTRL_TYPE_VIRT) push_cand(i);
-            for (int i = 0; i <= 4; ++i)
-                if (g_port_info.port[i] == SCE_CTRL_TYPE_VIRT) push_cand(i);
+            if (g_port_info.port[0] == SCE_CTRL_TYPE_VIRT) push_cand(0);
+            if (is_pstv) {
+                for (int p = 1; p <= 4; ++p)
+                    if (g_port_info.port[p] == SCE_CTRL_TYPE_VIRT) push_cand(p);
+            }
             push_cand(0);
             for (int i = 0; i < cand_count; ++i) {
                 if (sceCtrlPeekBufferPositive2(cands[i], &d, 1) > 0) {
@@ -1560,7 +1559,10 @@ bool pad_poll(PadState* out) {
     if (!got) {
         g_port_info_ok = false;  // refresh port table next poll in case a controller connected/disconnected
         memset(&d, 0, sizeof(d));
-        if (sceCtrlPeekBufferPositive(0, &d, 1) > 0) got = true;
+        if (sceCtrlPeekBufferPositive(0, &d, 1) > 0) {
+            active_port = 0;
+            got = true;
+        }
     }
 
     const uint64_t poll_us = now_us();
@@ -1574,10 +1576,30 @@ bool pad_poll(PadState* out) {
     if (g_port_info_ok && active_port >= 0 && active_port <= 4) {
         port_type = g_port_info.port[active_port];
     }
-    // Never treat port 0 SCE_CTRL_TYPE_VIRT (reVita on handheld Vita) as 4-trigger DS3/DS4:
-    // handheld L/R share SCE_CTRL_L1/R1, so ext_triggers is only true for real DS3/DS4 or external ports 1..4 VIRT.
+    if (port_type == SCE_CTRL_TYPE_VIRT) {
+        if (d.lt >= 64 || d.rt >= 64) g_virt_ext_triggers = true;
+    } else {
+        g_virt_ext_triggers = false;
+    }
+    // Never blindly treat SCE_CTRL_TYPE_VIRT on a handheld Vita as a 4-trigger DS3/DS4:
+    // sceCtrlPeekBufferPositive2 maps handheld L/R to SCE_CTRL_L1/R1, so ext_triggers is only true
+    // for real DS3/DS4, PSTV virtual pads, or a VIRT pad that actually reports analog lt/rt >= 64.
     const bool ext_triggers = (port_type == SCE_CTRL_TYPE_DS3 || port_type == SCE_CTRL_TYPE_DS4 ||
-                               (port_type == SCE_CTRL_TYPE_VIRT && active_port >= 1 && active_port <= 4));
+                               (port_type == SCE_CTRL_TYPE_VIRT && (is_pstv || g_virt_ext_triggers)));
+    if (active_port != g_logged_active_port || port_type != g_logged_port_type ||
+        (ext_triggers ? 1 : 0) != g_logged_ext_triggers) {
+        g_logged_active_port = active_port;
+        g_logged_port_type = port_type;
+        g_logged_ext_triggers = ext_triggers ? 1 : 0;
+        logf("pad: is_pstv=%d ports=[%u,%u,%u,%u,%u] active=%d type=%u ext_triggers=%d",
+             is_pstv ? 1 : 0,
+             g_port_info_ok ? (unsigned)g_port_info.port[0] : 255u,
+             g_port_info_ok ? (unsigned)g_port_info.port[1] : 255u,
+             g_port_info_ok ? (unsigned)g_port_info.port[2] : 255u,
+             g_port_info_ok ? (unsigned)g_port_info.port[3] : 255u,
+             g_port_info_ok ? (unsigned)g_port_info.port[4] : 255u,
+             active_port, (unsigned)port_type, ext_triggers ? 1 : 0);
+    }
     out->has_ext_triggers = ext_triggers;
     out->lt = d.lt;
     out->rt = d.rt;

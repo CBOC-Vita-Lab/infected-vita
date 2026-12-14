@@ -1,5 +1,23 @@
 # What's New
 
+## Version 2.1.1 — Controls, Shooting & Camera Pitch Hotfix (December 2026)
+
+**Fixes semi-auto shooting on `R` and `Cross`, fixes Right Stick vertical camera pitch & yaw-lag tightening, and hardens PS Vita handheld/virtual-pad port selection — hardware-verified in live Mission 1 gameplay on PS Vita with all `264` pre-compiled shaders (`0` runtime compiles).**
+
+- **Semi-Auto & Full-Auto Weapon Shooting Fix (`infected_controls`, `pad_layout`, `app_platform_hooks`):**
+  - Removed the `ctrl + 0x1E4` trigger-latch overwrite and replaced solid-`Cross` `native_auto_fire` with read-only active-weapon detection (`*(weapon + 0x68) == 0`).
+  - Full-auto weapons (**MP5**, **Chainsaw**) hold solid `Cross` while holding **R** (`R2` on DS3/DS4) for uninterrupted continuous fire.
+  - Semi-auto weapons (**Pistol**, **Shotgun**) pulse `Cross` cleanly at `10 Hz` (`50 ms` on / `50 ms` off — edge-safe at both 30 fps and 60 fps) when **Hold to fire** is enabled, firing at the weapon's full native fire rate while also letting quick single taps shoot immediately on release; direct **Cross** presses pass through unmodified.
+- **Right Stick Camera Pitch & Yaw-Lag Tightening Fix (`infected_controls`):**
+  - Fixed `kCamLookAtVtable` (`0x08ACDF20` -> `0x08ACDF4C`, the actual `CCameraLookAtPoint` vtable word at `cam + 4`), activating smooth **Right Stick Y** camera pitch (with native wall collision intact) and tight **Right Stick X** camera yaw follow (`cam + 0xF8` / `cam + 0x108`).
+  - Preserved active Speed Boost acceleration (`player + 0x46C`) when strafing during boost.
+- **Handheld / Virtual-Pad (`SCE_CTRL_TYPE_VIRT`) & Input Masking Hardening (`platform_vita`):**
+  - Stopped polling `SCE_CTRL_TYPE_VIRT` on ports `1..4` ahead of handheld `port[0]` (`PHY`) and stopped forcing `ext_triggers = true` for virtual ports on handheld Vitas (only latching `ext_triggers` on real DS3/DS4, PSTV, or virtual pads reporting actual analog `lt`/`rt >= 64`).
+  - Masked `ctrl_has_input()` to real gamepad buttons (`0x0000FFFF`, ignoring `SCE_CTRL_HEADPHONE` / `SCE_CTRL_INTERCEPTED` / volume / power bits) and ignored all-zero uninitialized stick samples; added one-shot `[pad]` port diagnostic logging.
+- **Tests & Packaging:** Expanded `vita/selftest/t_pad_layout_host.cpp` (full-auto solid vs. semi-auto 10 Hz pulse edge safety at 30/60 fps, single-tap release, direct `Cross` passthrough, and hold-to-fire off); bumped `VITA_VERSION` to `02.11` with full real-Vita PGO, `order.ld`, and all `264` packed shaders (`shaders.vgxpack`).
+
+---
+
 ## Version 2.1 — Hardware-Verified (December 2026)
 
 **Controls reliability fixes, 44% faster warm boots, zero-fallback arena & crash elimination, full real-Vita GCC 15 PGO across the app/PortableKit/`vitaGL`, 264 harvested shaders (`0` runtime compiles), and verified Stock-Vita (`444 MHz`, no Core 3) & Heavy Horde `200%` stability (`9/9` hardware runs, `psp2core delta = 0`).**
