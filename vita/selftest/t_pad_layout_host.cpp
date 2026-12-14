@@ -298,12 +298,12 @@ int main() {
         CHECK(pack_stick_u8(-1.5f) == 0 && pack_stick_u8(1.5f) == 255);
     }
 
-    // 6. Native solid auto-fire vs fallback 15 Hz auto-fire.
+    // 6. Full-auto solid kCross vs semi-auto 10 Hz pulse (30 fps & 60 fps edge-safe) + direct Cross passthrough.
     {
         Input in;
         in.buttons = kRTrigger;
 
-        // Native auto-fire: solid kCross (zero gaps!).
+        // Full-auto weapon (native_auto_fire == true): solid kCross (zero gaps!).
         State nat;
         Options nopt;
         nopt.modern = true;
@@ -314,7 +314,7 @@ int main() {
             CHECK((apply(nat, in, nopt, t) & kCross) != 0);
         }
 
-        // Fallback auto-fire: ~15 Hz (33333 us half-period -> 15 shots in 1 second).
+        // Semi-auto weapon (native_auto_fire == false): 10 Hz (50000 us half-period -> 10 down+up cycles in 1 second).
         State fb;
         Options fopt;
         fopt.modern = true;
@@ -332,13 +332,56 @@ int main() {
             last = down;
             CHECK((out & kRTrigger) == 0);
         }
-        CHECK(edges == 15);
+        CHECK(edges == 10);
+
+        // Verify clean down+up edges (required by f_088A0904 + f_088A0BDC!) at BOTH 30 fps and 60 fps ticks!
+        const uint64_t kFrameDts[2] = {16667ull, 33333ull};
+        for (int fi = 0; fi < 2; ++fi) {
+            const uint64_t dt = kFrameDts[fi];
+            State st_fps;
+            int rises = 0, falls = 0;
+            bool prev = false;
+            for (uint64_t t = t0; t < t0 + 1000000; t += dt) {
+                const bool down = (apply(st_fps, in, fopt, t) & kCross) != 0;
+                if (down && !prev) rises++;
+                if (!down && prev) falls++;
+                prev = down;
+            }
+            CHECK(rises >= 9 && rises <= 11);
+            CHECK(falls >= 9 && falls <= 11);
+        }
+
+        // Quick single tap of R (< 50 ms) emits HIGH then immediately LOW on release so release-fire shoots instantaneously.
+        State tap;
+        in.buttons = kRTrigger;
+        CHECK(apply(tap, in, fopt, t0) == kCross);
+        CHECK(apply(tap, in, fopt, t0 + 20000) == kCross);
+        in.buttons = 0;
+        CHECK(apply(tap, in, fopt, t0 + 30000) == 0);
 
         // Releasing resets phase; next press fires immediately.
         in.buttons = 0;
         CHECK(apply(fb, in, fopt, t0 + 1234567) == 0);
         in.buttons = kRTrigger;
         CHECK(apply(fb, in, fopt, t0 + 1234567 + 15000) == kCross);
+
+        // Direct Cross button passes straight through unmodified (never pulsed, never dropped).
+        State direct;
+        in.buttons = kCross;
+        for (uint64_t t = t0; t < t0 + 250000; t += 10000) {
+            CHECK(apply(direct, in, fopt, t) == kCross);
+        }
+        in.buttons = 0;
+        CHECK(apply(direct, in, fopt, t0 + 260000) == 0);
+
+        // Hold-to-fire OFF: holding R holds solid kCross (no pulsing).
+        State noaf;
+        Options noaf_opt = fopt;
+        noaf_opt.auto_fire = false;
+        in.buttons = kRTrigger;
+        for (uint64_t t = t0; t < t0 + 250000; t += 10000) {
+            CHECK(apply(noaf, in, noaf_opt, t) == kCross);
+        }
 
         // Legacy 6-arg overload still works cleanly.
         State leg;
