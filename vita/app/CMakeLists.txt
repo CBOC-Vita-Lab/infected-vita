@@ -45,7 +45,7 @@ set(VITA_APP_NAME "Infected" CACHE STRING "bubble name")
 set(VITA_VERSION "01.00" CACHE STRING "version ##.##")
 set(LIVEAREA_DIR "${CMAKE_BINARY_DIR}/livearea" CACHE PATH "generated LiveArea tree (contains sce_sys/)")
 set(RETROFLOW_DIR "${CMAKE_BINARY_DIR}/retroflow" CACHE PATH "RetroFlow pictures (COVERS/Homebrew/<id>.png, BACKGROUNDS/Homebrew/<id>.png); the app copies them to ux0:data/RetroFlow/ on its first start when RetroFlow is installed")
-set(NEWLIB_HEAP_MIB "128" CACHE STRING "_newlib_heap_size_user in MiB (see src/app_memory.cpp for the budget)")
+set(NEWLIB_HEAP_MIB "144" CACHE STRING "_newlib_heap_size_user in MiB (includes 22 MiB rend_arena carved inside VGL_MEM_EXTERNAL; see src/app_memory.cpp)")
 set(INFECTED_TEXT_PAD 0 CACHE STRING "bytes of padding in .text (build.sh sets it so vita-elf-create finds room after the code segment)")
 set(INFECTED_SHADER_CACHE_DIR "" CACHE PATH "a vitaGL shader cache (the shader_cache folder of a run: v3/v/XX/*.gxp, v3/f/XX/*.gxp; a 1.0 cache with v2/ goes through vita/scripts/shader-cache-to-v3.sh first) to ship in the VPK; packed into shaders.vgxpack when INFECTED_PACK_SHADERS=ON")
 option(INFECTED_PACK_SHADERS "Pack shipped shader cache into single-file VGXPACK1 (shaders.vgxpack) for <0.2s RAM warm-up" ON)
@@ -436,7 +436,7 @@ target_link_options(infected PRIVATE
   "LINKER:--wrap,vfprintf" "LINKER:--wrap,fputs" "LINKER:--wrap,fputc" "LINKER:--wrap,putc" "LINKER:--wrap,fwrite"
   "LINKER:--wrap,fflush" "LINKER:--wrap,fopen" "LINKER:--wrap,freopen" "LINKER:--wrap,fdopen" "LINKER:--wrap,fclose"
   "LINKER:--wrap,__getreent" "LINKER:--wrap,pte_osTlsGetValue" "LINKER:--wrap,__emutls_get_address"
-  "LINKER:--wrap,malloc" "LINKER:--wrap,free" "LINKER:--wrap,_free_r" "LINKER:--wrap,realloc" "LINKER:--wrap,calloc" "LINKER:--wrap,malloc_usable_size" "LINKER:--wrap,setvbuf"
+  "LINKER:--wrap,malloc" "LINKER:--wrap,free" "LINKER:--wrap,_free_r" "LINKER:--wrap,realloc" "LINKER:--wrap,_realloc_r" "LINKER:--wrap,calloc" "LINKER:--wrap,malloc_usable_size" "LINKER:--wrap,setvbuf"
   "LINKER:--wrap,memcpy" "LINKER:--wrap,memmove" "LINKER:--wrap,memset"
   "LINKER:--wrap,__aeabi_memcpy" "LINKER:--wrap,__aeabi_memcpy4" "LINKER:--wrap,__aeabi_memcpy8"
   "LINKER:--wrap,__aeabi_memmove" "LINKER:--wrap,__aeabi_memmove4" "LINKER:--wrap,__aeabi_memmove8"

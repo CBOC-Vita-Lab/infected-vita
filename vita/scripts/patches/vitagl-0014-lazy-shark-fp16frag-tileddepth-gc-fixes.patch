@@ -1790,6 +1790,64 @@ index 8abf57b..3bccec6 100644
 +void gpu_alloc_mipmaps_ex(int level, texture *tex, GLboolean generate);
  
  #endif
+diff --git a/source/utils/mem_utils.c b/source/utils/mem_utils.c
+index d280929..4a05e71 100644
+--- a/source/utils/mem_utils.c
++++ b/source/utils/mem_utils.c
+@@ -805,7 +805,7 @@ size_t vgl_mem_get_total_space(vglMemType type) {
+ 
+ size_t vgl_malloc_usable_size(void *ptr) {
+ 	vglMemType type = vgl_mem_get_type_by_addr(ptr);
+-	if (type == VGL_MEM_EXTERNAL)
++	if ((unsigned)type >= VGL_MEM_EXTERNAL)
+ 		return malloc_usable_size(ptr);
+ #ifdef PHYCONT_ON_DEMAND
+ 	else if (type == VGL_MEM_PHYCONT) {
+@@ -829,7 +829,7 @@ void vgl_free(void *ptr) {
+ 		return;
+ 
+ 	vglMemType type = vgl_mem_get_type_by_addr(ptr);
+-	if (type == VGL_MEM_EXTERNAL)
++	if ((unsigned)type >= VGL_MEM_EXTERNAL)
+ #ifdef HAVE_WRAPPED_ALLOCATORS
+ 		__real_free(ptr);
+ #else
+@@ -871,7 +871,7 @@ void *vgl_malloc(size_t size, vglMemType type) {
+ 	else if (size <= tm_max_failed_alloc[type])
+ 		return heap_alloc(type, size, MEM_ALIGNMENT);
+ #else
+-	else if (mempool_mspace[type]) {
++	else if ((unsigned)type < VGL_MEM_EXTERNAL && mempool_mspace[type]) {
+ 		const GLboolean tr = vgl_mf_begin(type);
+ 		return vgl_mf_took(type, tr, sceClibMspaceMalloc(mempool_mspace[type], size));
+ 	}
+@@ -904,7 +904,7 @@ void *vgl_calloc(size_t num, size_t size, vglMemType type) {
+ 		return ret;
+ 	}
+ #else
+-	else if (mempool_mspace[type]) {
++	else if ((unsigned)type < VGL_MEM_EXTERNAL && mempool_mspace[type]) {
+ 		const GLboolean tr = vgl_mf_begin(type);
+ 		return vgl_mf_took(type, tr, sceClibMspaceCalloc(mempool_mspace[type], num, size));
+ 	}
+@@ -927,7 +927,7 @@ void *vgl_memalign(size_t alignment, size_t size, vglMemType type) {
+ 	else if (size <= tm_max_failed_alloc[type])
+ 		return heap_alloc(type, size, alignment);
+ #else
+-	else if (mempool_mspace[type]) {
++	else if ((unsigned)type < VGL_MEM_EXTERNAL && mempool_mspace[type]) {
+ 		const GLboolean tr = vgl_mf_begin(type);
+ 		return vgl_mf_took(type, tr, sceClibMspaceMemalign(mempool_mspace[type], alignment, size));
+ 	}
+@@ -944,7 +944,7 @@ void *vgl_realloc(void *ptr, size_t size) {
+ #endif
+ 	}
+ 	vglMemType type = vgl_mem_get_type_by_addr(ptr);
+-	if (type == VGL_MEM_EXTERNAL) {
++	if ((unsigned)type >= VGL_MEM_EXTERNAL) {
+ #ifdef HAVE_WRAPPED_ALLOCATORS
+ 		return __real_realloc(ptr, size);
+ #else
 diff --git a/source/utils/shader_cache_io.h b/source/utils/shader_cache_io.h
 index 89e0b94..642d7c5 100644
 --- a/source/utils/shader_cache_io.h

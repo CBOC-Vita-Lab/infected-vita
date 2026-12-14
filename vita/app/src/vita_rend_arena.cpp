@@ -3,14 +3,14 @@
 // VitaSDK newlib's malloc uses one process-wide SceKernelLwMutex without priority inheritance: lower-priority
 // Core 3 helpers (iso-readahead, hdtex, vitaGL GC) inside malloc stall high-priority Core 2 / Core 1 frames.
 // All 3 owner slabs (16 B .. 256 KiB, 28 classes, 8 B header) are sliced from a single contiguous
-// sceKernelAllocMemBlock (USER_RW, 4 KiB-aligned) so is_arena_ptr() is a 2-instruction range check and
-// arena memory does not pressure _newlib_heap_size_user.
+// slab carved out of newlib's heap (__real_malloc) so is_arena_ptr() is a 2-instruction range check and
+// every arena pointer automatically falls within vitaGL's VGL_MEM_EXTERNAL / sceGxmMapMemory range.
 //
 // Hardening:
 //   * Atomic kMagic (0xA7E4) -> kFreed (0xDEAD) CAS double-free guard in free(), validated in realloc() & malloc_usable_size().
 //   * Per-class lock-free MPSC intrusive remote_free[kClasses] Treiber stacks drained per class on owner alloc().
 //   * <= 4x block splitting before falling back to __real_malloc.
-//   * __wrap_setvbuf bypass + __wrap__free_r + __wrap_malloc_usable_size for complete newlib FILE* / CRT safety.
+//   * __wrap_setvbuf bypass + __wrap__free_r + __wrap__realloc_r + __wrap_malloc_usable_size for complete newlib FILE* / CRT safety.
 //   * std::set_new_handler emergency 512 KiB reserve that releases and logs cleanly before aborting on OOM.
 
 #include "vita_rend_arena.h"
@@ -18,7 +18,6 @@
 
 #if defined(__vita__)
 #include <psp2/kernel/clib.h>
-#include <psp2/kernel/sysmem.h>
 #endif
 
 #include <atomic>
@@ -37,6 +36,7 @@ void* __real_calloc(size_t nmemb, size_t size);
 size_t __real_malloc_usable_size(void* ptr);
 int __real_setvbuf(FILE* stream, char* buf, int mode, size_t size);
 void __real__free_r(struct _reent* r, void* ptr);
+void* __real__realloc_r(struct _reent* r, void* ptr, size_t size);
 }
 
 namespace {
@@ -211,9 +211,6 @@ uintptr_t g_slab_base = 0;
 uintptr_t g_slab_size = 0;
 std::atomic<int> g_enabled{0};
 std::atomic<int> g_init_done{0};
-#if defined(__vita__)
-SceUID g_slab_uid = -1;
-#endif
 void* g_oom_reserve = nullptr;
 std::atomic<int> g_oom_installed{0};
 
@@ -287,36 +284,15 @@ int infected_rend_arena_init3(size_t walker_bytes, size_t decode_bytes, size_t g
     const size_t total_bytes = w_bytes + d_bytes + g_bytes;
     if (total_bytes == 0u) return 0;
 
-    uint8_t* slab_ptr = nullptr;
-    size_t slab_span = total_bytes;
-    bool from_memblock = false;
-
-#if defined(__vita__)
-    const size_t aligned_bytes = (total_bytes + 4095u) & ~size_t(4095u);
-    const SceUID uid = sceKernelAllocMemBlock("infected_rend_arena", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW,
-                                              static_cast<SceSize>(aligned_bytes), nullptr);
-    if (uid >= 0) {
-        void* base = nullptr;
-        if (sceKernelGetMemBlockBase(uid, &base) >= 0 && base != nullptr) {
-            g_slab_uid = uid;
-            slab_ptr = static_cast<uint8_t*>(base);
-            slab_span = aligned_bytes;
-            from_memblock = true;
-        } else {
-            sceKernelFreeMemBlock(uid);
-        }
-    }
+    // Carve the contiguous slab from newlib's heap so every arena pointer automatically falls
+    // inside vitaGL's VGL_MEM_EXTERNAL address range and sceGxmMapMemory() mapping.
+    uint8_t* slab_ptr = static_cast<uint8_t*>(__real_malloc(total_bytes));
     if (slab_ptr == nullptr) {
-        plat::logf("rend_arena: sceKernelAllocMemBlock(%u KiB) failed (0x%08x), falling back to newlib heap",
-                   static_cast<unsigned>(aligned_bytes >> 10), static_cast<unsigned>(uid));
+        plat::logf("rend_arena: __real_malloc(%u KiB) failed; arena disabled",
+                   static_cast<unsigned>(total_bytes >> 10));
+        return 0;
     }
-#endif
-
-    if (slab_ptr == nullptr) {
-        slab_ptr = static_cast<uint8_t*>(__real_malloc(total_bytes));
-        slab_span = total_bytes;
-        if (slab_ptr == nullptr) return 0;
-    }
+    const size_t slab_span = total_bytes;
 
     uint8_t* cur = slab_ptr;
     if (w_bytes > 0u) {
@@ -336,10 +312,9 @@ int infected_rend_arena_init3(size_t walker_bytes, size_t decode_bytes, size_t g
     __atomic_store_n(&g_slab_size, static_cast<uintptr_t>(slab_span), __ATOMIC_RELEASE);
     g_enabled.store(1, std::memory_order_release);
 
-    plat::logf("rend_arena: contiguous %u KiB slab at 0x%08x (%s)",
+    plat::logf("rend_arena: contiguous %u KiB slab at 0x%08x (newlib heap / VGL_MEM_EXTERNAL)",
                static_cast<unsigned>(slab_span >> 10),
-               static_cast<unsigned>(reinterpret_cast<uintptr_t>(slab_ptr)),
-               from_memblock ? "sceKernelAllocMemBlock USER_RW" : "__real_malloc fallback");
+               static_cast<unsigned>(reinterpret_cast<uintptr_t>(slab_ptr)));
     return 1;
 }
 
@@ -467,6 +442,13 @@ void* __wrap_realloc(void* ptr, size_t size) {
         return q;
     }
     return __real_realloc(ptr, size);
+}
+
+void* __wrap__realloc_r(struct _reent* r, void* ptr, size_t size) {
+    if (ptr != nullptr && is_arena_ptr(ptr)) {
+        return __wrap_realloc(ptr, size);
+    }
+    return __real__realloc_r(r, ptr, size);
 }
 
 size_t __wrap_malloc_usable_size(void* ptr) {
