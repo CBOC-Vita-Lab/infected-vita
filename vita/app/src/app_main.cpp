@@ -31,6 +31,7 @@
 #include "app_memory.h"
 #include "app_pad_script.h"
 #include "app_platform_hooks.h"
+#include "app_prof.h"
 #include "app_settings.h"
 #include "app_stdio_lock.h"
 #include "app_status.h"
@@ -467,6 +468,7 @@ int main(int, char**) {
                 aot_opts.cache_path = "ux0:data/infected/aot_cache_v1.bin";
             }
         }
+        app::prof::aot_options(aot_opts);   // aot_prof=1: function marks, in a cache file of their own
         const std::string elf_hex =
             !iso.boot_sha256.empty() ? iso.boot_sha256 : psprecomp::sha256_bytes(iso.boot_bin);
         (void)psprecomp::arm_aot::parse_sha256_hex(elf_hex, aot_opts.elf_sha256);
@@ -592,6 +594,7 @@ int main(int, char**) {
         portablekit::install_system(runtime, elf, paths);
         app::status::set_runtime(&runtime);
         app::status::install();
+        app::prof::install(runtime);   // core0_stats, hle_prof, the profiler's timed dump (all off by default)
         if (mode == "play") app::bench_play_start();
         {
             static bool first_flip_seen = false;
@@ -649,6 +652,9 @@ int main(int, char**) {
         }
 
         if (!shader_harvest_early_exit) {
+#if defined(INFECTED_AOT_ONLY)
+            app::prof::sampler_start(g_aot_program);
+#endif
             // ---- run: the guest on core 0, the GE list walk + GL submission on core 1 (this thread owns the GL context);
             // perf.threaded_renderer=off (settings.txt) or threaded_renderer=0 (config.txt) runs everything on this thread as before.
             const bool want_threaded = portablekit::gpu::ge_worker_setting_enabled() && mode != "ge_replay";
@@ -669,6 +675,7 @@ int main(int, char**) {
                 plat::logf("threaded renderer: off");
             }
             if (!ran_threaded) portablekit::kernel().run_main();
+            app::prof::finish();
             const std::string reason = runtime.stop_reason();
             plat::logf("runtime stopped: %s", reason.empty() ? "(no reason)" : reason.c_str());
             app::status::report("final");

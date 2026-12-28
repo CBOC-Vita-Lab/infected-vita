@@ -19,6 +19,7 @@
 #include "platform.h"
 #include "progress_beat.h"
 #include "vita_rend_arena.h"
+#include "app_prof.h"
 
 #include "psprecomp/allegrex_context.hpp"
 #include "psprecomp/exec.hpp"
@@ -742,9 +743,10 @@ void set_runtime(void* runtime) {
         g_trace_left = (uint32_t)cfg_int("trace_hle", 0);
         g_hle_top = (int)cfg_int("hle_top", 0);
         // The pre-import hook is the watchdog's source of "last call" too, so it is always installed (three relaxed stores per import).
-        psprecomp::set_runtime_pre_import_hook(on_import);
+        if (!app::prof::install_hle_hooks(on_import)) psprecomp::set_runtime_pre_import_hook(on_import);
     } else {
         psprecomp::set_runtime_pre_import_hook(nullptr);
+        app::prof::remove_hle_hooks();
     }
 }
 

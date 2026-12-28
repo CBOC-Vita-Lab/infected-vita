@@ -203,6 +203,7 @@ set(APP_SOURCES
   src/app_memory.cpp
   src/app_ui.cpp
   src/app_status.cpp
+  src/app_prof.cpp
   src/app_pad_script.cpp
   src/app_fatal.cpp
   src/app_platform_hooks.cpp
