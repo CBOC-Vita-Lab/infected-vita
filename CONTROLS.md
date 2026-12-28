@@ -11,16 +11,26 @@ Both shoulders fire your two guns directly — weaken zombies with your Primary 
 | Input | Default | With **Swap triggers** On |
 | --- | --- | --- |
 | Left stick | Move and strafe (360° twin-stick movement; circular radial deadzone) | Move and strafe |
-| Right stick | Aim camera (smooth yaw & pitch); flick left/right while locked on to switch targets | Aim camera |
+| Right stick | Aim the camera; flick left or right while locked on to switch targets | Same |
 | **R** (R1) | Primary gun (Cross). Hold for continuous fire when **Hold to fire** is on | Viral gun (Square). Hold for continuous fire when **Hold to fire** is on |
 | **L** (L1) | Viral gun (Square). Hold for continuous fire when **Hold to fire** is on | Primary gun (Cross). Hold for continuous fire when **Hold to fire** is on |
-| **Rear touchpad (upper-right)** | Lock on and strafe (PSP R) when **Rear touch** is on | Lock on and strafe (PSP R) when **Rear touch** is on |
-| **Rear touchpad (upper-left)** | Speed boost (Circle) when **Rear touch** is on | Speed boost (Circle) when **Rear touch** is on |
+| **Rear touchpad (upper-right)** | Lock on and strafe (PSP R) when **Rear touch actions** is on | Lock on and strafe (PSP R) when **Rear touch actions** is on |
+| **Rear touchpad (upper-left)** | Speed boost (Circle) when **Rear touch actions** is on | Speed boost (Circle) when **Rear touch actions** is on |
 | Tap **SELECT** | Open the map (PSP L; quick tap without START) | Open the map (PSP L; quick tap without START) |
 | Cross, Square, Circle, Triangle, D-pad | Original actions still work directly (unmodified) | Original actions still work directly (unmodified) |
 | START | The game's pause menu | The game's pause menu |
 
-> **Note:** If **Rear touch** is turned **Off** in the settings menu, Speed Boost remains on **Circle** and free-aim replaces Lock-On.
+> With **Rear touch actions** off, **Circle** is still the speed boost, but the Modern layout has **no lock-on button** on a handheld.
+> Choose **Classic** if you want lock-on on a button.
+
+If the rear pad finds nothing to lock on to, the lock is let go (after a moment, or as soon as you move the right stick) until you
+lift your finger and touch again.
+
+## Camera
+
+The right stick turns left and right and tilts up and down. A small up or down movement is ignored while you turn. Hold the stick
+to keep a view. When you let go, the view stays while you stand still and drifts back to level while you walk. **Aim sensitivity**,
+**Invert camera Y** and **Stick deadzone** are on the **Controls** page.
 
 ## Modern layout (PSTV / DualShock 3 / DualShock 4)
 
@@ -47,7 +57,7 @@ The PSP's own layout, unchanged: **Cross** fires, **Square** is the viral gun, *
 | --- | --- |
 | Hold **SELECT + START** (half a second) | Open the settings menu |
 | Tap the **top-right corner** of the front touch screen | Open the settings menu |
-| Hold **START + SELECT + L + R** (or **L2 + R2** on PSTV, ~1 s) | Leave the game (saves the log cleanly) |
+| Hold **START + SELECT + L + R** (or **L2 + R2** on a controller) for about a second | Leave the game (saves the log cleanly) |
 
 In the settings menu: **Up/Down** chooses a row, **Left/Right** changes it, **L/R** switches page and **Circle** or **START** closes and saves.
 [SETTINGS.md](SETTINGS.md) explains every option.
