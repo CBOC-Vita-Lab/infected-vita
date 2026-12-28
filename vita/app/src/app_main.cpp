@@ -414,6 +414,7 @@ int main(int, char**) {
     const app::IsoCheck iso = app::iso_check(disc_name.c_str());
     if (iso.status != app::IsoStatus::Ok) {
         app::ui::boot_line("Game data problem: %s", iso.message.c_str());
+        app::boot_guard_mark_healthy();   // not a crash: the settings are not at fault
         app::fatal("Game data not usable", iso.message);
     }
 
@@ -452,6 +453,7 @@ int main(int, char**) {
                 "kubridge.skprx is required for Vita-only AOT mode. "
                 "Install kubridge.skprx under *KERNEL in ur0:tai/config.txt and reboot.";
             app::ui::boot_line("%s", kNoKubridge);
+            app::boot_guard_mark_healthy();   // not a crash: the settings are not at fault
             app::fatal("kubridge.skprx required", kNoKubridge);
         }
 
@@ -503,6 +505,7 @@ int main(int, char**) {
                 last_milestone = milestone;
                 plat::logf("[aot] %s: %u / %u functions", stage ? stage : "compile", (unsigned)done, (unsigned)total);
             }
+            app::boot_guard_slow_begin();   // a compile is on (a cached program never calls this)
             if (total == 0u) return;
             if (app::ui::loading_active()) {
                 // The loading screen: a compile is on (a cached program never calls this). Real progress with a remaining-time estimate;
@@ -532,7 +535,9 @@ int main(int, char**) {
         app::ui::boot_line("Compiling/loading on-device ARMv7 AOT code...");
         psprecomp::arm_aot::AotCompileStats aot_stats{};
         std::string aot_err;
-        if (!g_aot_program.compile_or_load(elf, runtime.memory(), load_base, aot_opts, &aot_stats, &aot_err)) {
+        const bool aot_ok = g_aot_program.compile_or_load(elf, runtime.memory(), load_base, aot_opts, &aot_stats, &aot_err);
+        app::boot_guard_slow_end();
+        if (!aot_ok) {
             app::ui::boot_progress(-1.0f, "");
             app::ui::boot_line("AOT error: %s", aot_err.c_str());
             app::fatal("On-device AOT failed", aot_err);

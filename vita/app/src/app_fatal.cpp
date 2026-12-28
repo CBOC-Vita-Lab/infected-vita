@@ -52,9 +52,9 @@ void fatal(const char* title, const std::string& message, bool has_guest_pc, uin
     } else {
         plat::logf("FATAL: no screen available; exiting");
     }
-    // Disarm boot_guard before exiting a controlled user-acknowledged error (e.g. missing ISO)
-    // so non-crash error exits do not falsely trigger Safe Mode on the next launch.
-    boot_guard_mark_healthy();
+    // The boot marker stays: an error during start-up may come from the settings, and Safe Mode is the way out of it. (Errors
+    // the settings cannot cause clear it before they call this.) A failure during the first compile counts as one too.
+    boot_guard_slow_end();
     plat::shutdown();
     plat::exit_process(2);
 }
