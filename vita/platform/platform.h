@@ -483,8 +483,12 @@ void gl_set_overlay(GlOverlayFn fn);
 // The same overlay composed by the GPU instead: `draw` is called (when `version()` changed) to fill a 960x544 ABGR8888 buffer that starts
 // transparent (all zero); gl_swap() uploads it to a texture and draws it as a blended screen quad just before the swap. version() == 0
 // means "nothing to show". Works where the CPU-written display buffer is not what ends up on screen (Vita3K shows the GPU's image of
-// the render target). The draw leaves vitaGL in a fixed-function state: callers that cache GL state must forget it after gl_swap().
+// the render target). The quad is drawn with the given GLSL ES 1.00 program: attributes a_position (clip space) and a_texcoord, sampler
+// u_texture. Give a program that the shader pack holds (the engine's blit): then no shader compiler is needed. The texts must stay valid.
+// When the program cannot be made, `lost` is called once and `draw` becomes the CPU overlay of gl_set_overlay().
+// The draw leaves no program and vertex array 0 bound: callers that cache GL state must forget it after gl_swap().
 using GlOverlayVersionFn = unsigned (*)();
-void gl_set_overlay_composite(GlOverlayFn draw, GlOverlayVersionFn version);
+void gl_set_overlay_composite(GlOverlayFn draw, GlOverlayVersionFn version, const char* vertex_shader, const char* fragment_shader,
+                              void (*lost)());
 
 }  // namespace plat
