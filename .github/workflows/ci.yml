@@ -120,7 +120,8 @@ jobs:
           CCACHE_DIR: /home/runner/.cache/ccache
         run: |
           cmake -G Ninja -S third_party/PortableKit -B build/pk -DCMAKE_BUILD_TYPE=Release -DPSPRECOMP_BUILD_LOCK=OFF \
-                -DPORTABLEKIT_GL_RENDERER=ON -DPORTABLEKIT_GE_REPLAY=ON
+                -DPORTABLEKIT_GL_RENDERER=ON -DPORTABLEKIT_GE_REPLAY=ON -DCMAKE_CXX_STANDARD_LIBRARIES="-lGLESv2 -lEGL"
+          # (the last option: ge_walk_bench compiles the GL renderer in and does not link the GL libraries itself)
           cmake --build build/pk -j4
       - name: ctest
         run: ctest --test-dir build/pk --output-on-failure --timeout 300
