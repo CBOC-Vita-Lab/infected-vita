@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 13:00:55 -0500
+Subject: [PATCH] guest profiler: raw per-key totals and a restart of the
+ totals
+
+The log's cumulative tables stop at the top 30 keys. gprof::dump() hands out every key's time in normal and
+spike frames, the call counts and the dropped samples, one text line at a time; gprof::reset_totals() starts
+the totals again, so a timed run can leave out menus and loading.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ include/psprecomp/guest_prof.hpp | 13 +++++++++
+ src/guest_prof.cpp               | 47 ++++++++++++++++++++++++++++++++
+ 2 files changed, 60 insertions(+)
+
+diff --git a/include/psprecomp/guest_prof.hpp b/include/psprecomp/guest_prof.hpp
+index 662b993..ed8f312 100644
+--- a/include/psprecomp/guest_prof.hpp
++++ b/include/psprecomp/guest_prof.hpp
+@@ -34,6 +34,19 @@ void sampler_main(void *);                  // thread body; returns after stop()
+ void frame_boundary(double length_ms);     // kernel thread, once per frame
+ void final_report();                        // optional: log the cumulative table now
+ 
++// The raw totals behind the cumulative table, every key, for a host-side report. Both are for the thread that calls
++// frame_boundary() (or any thread once that one has stopped). reset_totals() starts the totals again, so a run can leave
++// out its menus and loading. dump() hands `line` one text line at a time:
++//   gprof-raw 1
++//   config spike_ms <ms> sample_us <us> samples <n> dropped <n>
++//   frames <normal> <spike>
++//   ms <normal> <spike>
++//   key <F:guest pc | H:import stub pc | none> <ms in normal frames> <ms in spike frames>
++//   hle <import stub pc> <calls in normal frames> <calls in spike frames>
++using DumpFn = void (*)(const char *line, void *user);
++void reset_totals();
++void dump(DumpFn line, void *user);
++
+ // pk_hle_call (exec.cpp)
+ extern volatile std::uint32_t g_hle_pc;
+ extern volatile std::uint32_t g_hle_fn;   // g_cpu.prof_fn when that system call began
+diff --git a/src/guest_prof.cpp b/src/guest_prof.cpp
+index 04fd6b6..4971b5c 100644
+--- a/src/guest_prof.cpp
++++ b/src/guest_prof.cpp
+@@ -63,6 +63,8 @@ struct State {
+     Agg win_s, win_n, cum_s, cum_n;
+     std::uint64_t window_start{0}, cum_start{0}, cum_last{0}, last_boundary{0};
+     std::uint64_t samples_at_window{0};
++    std::uint64_t samples_at_reset{0};
++    std::uint64_t dropped_total{0};
+     std::uint32_t long_lines_this_window{0};
+ };
+ State &st() { static State s; return s; }
+@@ -202,6 +204,8 @@ void enable() {
+     std::memset(s.hle, 0, sizeof s.hle);
+     std::memset(s.hle_last, 0, sizeof s.hle_last);
+     s.window_start = s.cum_start = s.cum_last = s.last_boundary = 0u;
++    s.samples_at_reset = s.samples.load();
++    s.dropped_total = 0u;
+     s.run.store(true);
+     g_on = true;
+ }
+@@ -260,6 +264,7 @@ void frame_boundary(double length_ms) {
+         Agg &w = spike ? s.win_s : s.win_n;
+         Agg &c = spike ? s.cum_s : s.cum_n;
+         ++w.frames; ++c.frames;
++        s.dropped_total += h.dropped;
+         w.ms += length_ms; c.ms += length_ms;
+         const double per = length_ms / static_cast<double>(h.total);
+         for (std::uint32_t i = 0; i < kHistSlots; ++i) {
+@@ -316,4 +321,46 @@ void final_report() {
+     if (s.now_us) log_cum(s, s.now_us());
+ }
+ 
++void reset_totals() {
++    State &s = st();
++    s.cum_s.clear();
++    s.cum_n.clear();
++    s.cum_start = s.cum_last = s.now_us ? s.now_us() : 0u;
++    s.samples_at_reset = s.samples.load(std::memory_order_relaxed);
++    s.dropped_total = 0u;
++}
++
++void dump(DumpFn line, void *user) {
++    const State &s = st();
++    if (!line) return;
++    char buf[160];
++    line("gprof-raw 1", user);
++    std::snprintf(buf, sizeof buf, "config spike_ms %.3f sample_us %u samples %llu dropped %llu", s.cfg.spike_ms, (unsigned)s.cfg.sample_us,
++                  (unsigned long long)(s.samples.load(std::memory_order_relaxed) - s.samples_at_reset), (unsigned long long)s.dropped_total);
++    line(buf, user);
++    std::snprintf(buf, sizeof buf, "frames %llu %llu", (unsigned long long)s.cum_n.frames, (unsigned long long)s.cum_s.frames);
++    line(buf, user);
++    std::snprintf(buf, sizeof buf, "ms %.3f %.3f", s.cum_n.ms, s.cum_s.ms);
++    line(buf, user);
++    const auto value = [](const auto &map, std::uint32_t key) {
++        const auto it = map.find(key);
++        return it == map.end() ? decltype(it->second){} : it->second;
++    };
++    std::unordered_map<std::uint32_t, double> keys = s.cum_n.by;
++    keys.insert(s.cum_s.by.begin(), s.cum_s.by.end());
++    for (const auto &kv : keys) {
++        char name[24];
++        name_key(s, kv.first, name, sizeof name);
++        std::snprintf(buf, sizeof buf, "key %s %.3f %.3f", name, value(s.cum_n.by, kv.first), value(s.cum_s.by, kv.first));
++        line(buf, user);
++    }
++    std::unordered_map<std::uint32_t, std::uint64_t> stubs = s.cum_n.hle;
++    stubs.insert(s.cum_s.hle.begin(), s.cum_s.hle.end());
++    for (const auto &kv : stubs) {
++        std::snprintf(buf, sizeof buf, "hle %08X %llu %llu", (unsigned)kv.first, (unsigned long long)value(s.cum_n.hle, kv.first),
++                      (unsigned long long)value(s.cum_s.hle, kv.first));
++        line(buf, user);
++    }
++}
++
+ } // namespace psprecomp::gprof
+-- 
+2.43.0
+
