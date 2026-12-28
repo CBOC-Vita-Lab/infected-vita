@@ -119,7 +119,8 @@ jobs:
         run: |
           for p in "$GITHUB_WORKSPACE"/.github/engine-test-fixes/*.patch; do
             [ -f "$p" ] || continue
-            if git -C third_party/PortableKit apply --reverse --check "$p" 2>/dev/null; then
+            # the engine's own patches may carry the same fix in other words: then the census is already enabled
+            if grep -q 'settings.alpha_census' third_party/PortableKit/tests/gl_synthetic_tests.cpp; then
               echo "::warning title=Engine test fix no longer needed::delete .github/engine-test-fixes/${p##*/}"
             else
               git -C third_party/PortableKit apply "$p"
