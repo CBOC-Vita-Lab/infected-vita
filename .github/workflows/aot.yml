@@ -39,7 +39,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 90
     env:
-      PGO_GEN: ${{ inputs.pgo_gen == true }}
+      PGO_GEN: ${{ inputs.pgo_gen == true || endsWith(github.ref_name, '-pgo') }}   # a push to v2.x-pgo is a profile build too
       DEFINES: ${{ inputs.defines }}
     steps:
       - uses: actions/checkout@v4
