@@ -2,9 +2,12 @@
 # One script: LiveArea assets -> configure -> build -> infected.vpk -> dist/  (ELF unstripped, README-VITA.md, the VPK; the release documents are in vita/release, make_release.sh assembles them).
 #   usage: vita/app/build.sh [--outdir DIR] [--dist DIR] [--vitagl release|debug|fast|store] [--ffmpeg nopt|pt] [--attr2 N]
 #                            [--heap-mib N] [--lean-lib FILE | --aot-only] [--portablekit DIR] [--shader-cache DIR|NONE]
-#                            [--pgo-gen | --pgo-use DIR] [--order-file FILE] [--art DIR] [--clean] [--target NAME]
-# --art DIR: the bubble and RetroFlow pictures to use (the layout of vita/assets/art_from_disc.py and gen_bubble.py: DIR/livearea,
-#            DIR/retroflow). Without it the original artwork of gen_bubble.py is drawn (nothing from the game).
+#                            [--pgo-gen | --pgo-use DIR | --no-pgo] [--order-file FILE] [--define NAME[=VALUE]] [--art DIR] [--clean] [--target NAME]
+# Used without being asked for, when present: vita/shaders/shaders.vgxpack (--shader-cache), vita/app/pgo/*.gcda (--pgo-use) and
+# vita/app/pgo/order.ld (--order-file); --no-pgo builds without the last two. vita/scripts/check_pgo.py says how well they match.
+# --art DIR: the bubble and RetroFlow pictures to use (the layout of vita/vita/assets/art_from_disc.py and gen_bubble.py: DIR/livearea,
+#            DIR/retroflow). Without it the committed pictures of vita/vita/art are used (original artwork, nothing from the game), so
+#            that every machine packs the same bytes; --art draw runs gen_bubble.py with this machine's fonts instead.
 # Defaults: build in build/vita and dist in dist/ of this repository (both ignored by git); PortableKit in third_party/PortableKit
 #           (scripts/get-portablekit.sh) or next to this repository. Needs VITASDK set and --lean-lib (docs/BUILDING.md).
 # The machine is shared: everything runs under nice and -j2.
@@ -13,7 +16,7 @@ here=$(cd "$(dirname "$0")" && pwd)             # vita/app
 tree=$(cd "$here/.." && pwd)                    # vita
 proj=$(cd "$tree/.." && pwd)                    # repository root
 source "$here/env.sh"
-outdir="$proj/build/vita"; dist="$proj/dist"; vgl=release; ffm=nopt; attr2=12; heap=""; lean=""; aot_only=0; pk=""; shcache=""; pgo_mode=OFF; pgo_dir=""; order_ld=""; art=""; clean=0; target=""
+outdir="$proj/build/vita"; dist="$proj/dist"; vgl=release; ffm=nopt; attr2=12; heap=""; lean=""; aot_only=0; pk=""; shcache=""; pgo_mode=OFF; pgo_dir=""; order_ld=""; art=""; clean=0; target=""; no_pgo=0; defines=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --outdir) outdir=$2; shift 2;;
@@ -36,16 +39,26 @@ while [ $# -gt 0 ]; do
     --order-file)
       [ $# -ge 2 ] || { echo "error: --order-file requires FILE" >&2; exit 2; }
       order_ld=$2; shift 2;;
+    --no-pgo) no_pgo=1; shift;;
+    --define)
+      [[ "${2:-}" =~ ^[A-Za-z_][A-Za-z0-9_]*(=[A-Za-z0-9_.+-]*)?$ ]] || { echo "error: --define needs NAME or NAME=VALUE, got '${2:-}'" >&2; exit 2; }
+      defines="${defines:+$defines;}$2"; shift 2;;
     --art) art=$2; shift 2;;
     --target) target=$2; shift 2;;
     --clean) clean=1; shift;;
-    -h|--help) sed -n 2,7p "$0"; exit 0;;
+    -h|--help) sed -n 2,14p "$0"; exit 0;;
     *) echo "unknown argument $1"; exit 2;;
   esac
 done
 [ $clean = 1 ] && rm -rf "$outdir"
 mkdir -p "$outdir" "$dist"
+if [ "$no_pgo" = 0 ] && [ "$pgo_mode" != GEN ]; then
+  [ "$pgo_mode" = OFF ] && compgen -G "$here/pgo/*.gcda" >/dev/null && { pgo_mode=USE; pgo_dir=$here/pgo; }
+  [ -z "$order_ld" ] && [ -f "$here/pgo/order.ld" ] && order_ld=$here/pgo/order.ld
+fi
 echo "== bubble and RetroFlow art"
+[ -z "$art" ] && [ -f "$tree/vita/art/livearea/sce_sys/icon0.png" ] && art=$tree/vita/art
+[ "$art" = draw ] && art=""
 if [ -n "$art" ]; then
   [ -f "$art/livearea/sce_sys/icon0.png" ] || { echo "error: $art/livearea/sce_sys/icon0.png not found (see --art in the usage line)"; exit 2; }
   [ -f "$art/retroflow/COVERS/Homebrew/INFC00001.png" ] || echo "note: no RetroFlow cover in $art/retroflow; the package will not carry one"
@@ -74,6 +87,7 @@ elif [ "$nocache" = 1 ]; then
   extra+=("-DINFECTED_SHADER_CACHE_DIR=")
 fi
 extra+=("-DINFECTED_PGO=$pgo_mode")
+extra+=("-DINFECTED_EXTRA_DEFINES=$defines")
 if [ "$pgo_mode" = USE ]; then
   [ -n "$pgo_dir" ] && [ -d "$pgo_dir" ] || { echo "error: --pgo-use dir not found: $pgo_dir" >&2; exit 2; }
   pgo_dir=$(cd "$pgo_dir" && pwd)
@@ -94,11 +108,12 @@ nice -n 10 cmake -S "$here" -B "$outdir" -DVITAGL_VARIANT="$vgl" -DFFMPEG_VARIAN
       -DLIVEAREA_DIR="$art/livearea" -DRETROFLOW_DIR="$art/retroflow" -DCMAKE_BUILD_TYPE=Release ${extra[@]+"${extra[@]}"} > "$outdir/configure.log" 2>&1 \
       || { tail -40 "$outdir/configure.log"; exit 1; }
 echo "== build"
+: > "$outdir/build.log"      # every step appends: warnings.txt and check_pgo.py read the whole build
 if [ -n "$target" ]; then
-  nice -n 10 cmake --build "$outdir" --target "$target" -j2 > "$outdir/build.log" 2>&1 || { grep -n "error\|Error" "$outdir/build.log" | head -40; exit 1; }
+  nice -n 10 cmake --build "$outdir" --target "$target" -j2 >> "$outdir/build.log" 2>&1 || { grep -n "error\|Error" "$outdir/build.log" | head -40; exit 1; }
   exit 0
 fi
-build_or_fail() { nice -n 10 cmake --build "$outdir" --target "$1" -j2 > "$outdir/build.log" 2>&1 || { grep -n "error\|Error" "$outdir/build.log" | head -40; exit 1; }; }
+build_or_fail() { nice -n 10 cmake --build "$outdir" --target "$1" -j2 >> "$outdir/build.log" 2>&1 || { grep -n "error\|Error" "$outdir/build.log" | head -40; exit 1; }; }
 build_or_fail infected
 # vita-elf-create needs >= 8 KiB between the end of the code segment and the next (64 KiB aligned) segment: measure, pad, relink.
 need=8192

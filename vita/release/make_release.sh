@@ -5,7 +5,7 @@
 #         WORKSPACE/private/packs_vita/{texpack_2x.bin,texpack_4x.bin}   (texpack_4x.bin = the MIXED 4x pack, 102 MB; never the 274 MB full pack),
 #         WORKSPACE/private/dumps_m1/        (GE dump set: pages.pack + flip_N.ge, see docs/history/release-candidate/HARDWARE-TEST.md part C),
 #         WORKSPACE/private/ms0.pristine/    (a bot profile: becomes bench_profile_ms0),
-#         the documents INSTALL.md, docs/SETTINGS.md and docs/KNOWN-ISSUES.md of this repository.
+#         the documents INSTALL.md, SETTINGS.md and KNOWN-ISSUES.md of this repository.
 # A maintainer's tool: the packs, dumps and profile it packs are made from the owner's own disc and are not in the repository.
 # Writes  WORKSPACE/dist/release/  (infected.vpk, ux0_data_infected/, INSTALL.md, SETTINGS.md, KNOWN-ISSUES.md). infected.elf stays in WORKSPACE/dist/ beside the folder.
 # Nothing under WORKSPACE/dist/release is kept from an earlier run.
@@ -27,7 +27,7 @@ cp -r "$ws/private/dumps_m1" "$rel/ux0_data_infected/dumps"
 cp -r "$ws/private/ms0.pristine" "$rel/ux0_data_infected/bench_profile_ms0"
 cp "$here/config.txt.example" "$rel/ux0_data_infected/config.txt.example"
 cp "$here/../../INSTALL.md" "$rel/INSTALL.md"
-for d in SETTINGS.md KNOWN-ISSUES.md; do cp "$here/../../docs/$d" "$rel/$d"; done
+for d in SETTINGS.md KNOWN-ISSUES.md; do cp "$here/../../$d" "$rel/$d"; done
 # sanity: the 4x pack must not be the 274 MB full pack
 sz=$(stat -c %s "$rel/ux0_data_infected/texpack_4x.bin")
 [ "$sz" -lt 160000000 ] || { echo "texpack_4x.bin is $sz bytes: that is the full 4x pack, not the mixed one" >&2; exit 1; }
