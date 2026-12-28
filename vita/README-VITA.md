@@ -173,6 +173,7 @@ Everything has a default; the file is only needed to change something.
 | `prewarm_shaders` | `0` | build every shader variant at start (fills `shader_cache/`; a VPK built with `--shader-cache` already ships them) |
 | `bench`, `bench_flips`, `bench_from`, `bench_dump`, `bench_report` | off | benchmark modes (below) |
 | `bench_seconds`, `bench_interval` | `420`, `10` | `bench=play`: the longest run (seconds of play) and the seconds between `[play]` lines |
+| `ms_dir` | `ms0` | the folder under `ux0:data/infected/` that is the memory stick. With `bot=1` it is `ms0_bot`, so a test never writes to the player's saves; copy the test profile (`bench_profile_ms0`) there first |
 | `bot`, `bot_params` | off | the play-through bot (`bot=1`); `bot_params=k=v,k=v` are its parameters (`tools/bot/README.md`: `approach`, `lock`, `phase`, `retry`, `fresh`, ...); `bot_observe=1` only logs `[bot] event` lines |
 
 ## Reading log.txt
@@ -272,7 +273,7 @@ bench=play
 ```
 
 Turns the bot on (`bot=1`), keeps the **normal threaded renderer** (the framework's own `bench` modes would turn it off, so `INFECTED_BENCH` is cleared) and starts counting when the bot
-is in a mission. The bot starts mission 1 from the profile on the memory stick (`ms0/`; the release has `bench_profile_ms0`). Every `bench_interval` seconds (10) the log gets one line, and at the end a
+is in a mission. The bot starts mission 1 from the profile on its own memory stick (`ms0_bot/`, never the player's `ms0/`; copy `bench_profile_ms0` there first). A long run finishes the mission and the game saves: put the profile back before the next comparison. Every `bench_interval` seconds (10) the log gets one line, and at the end a
 `FINAL` line and a `[play] end:` line (mission COMPLETED or not, deaths, memory):
 
 ```

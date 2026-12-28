@@ -585,13 +585,23 @@ int main(int, char**) {
 #pragma GCC diagnostic ignored "-Waddress"
         if (lean_init_hooks_from_env != nullptr) lean_init_hooks_from_env();
 #pragma GCC diagnostic pop
-        plat::dir_make(plat::Root::Data, "ms0");
+        // The play-through bot finishes missions and the game saves by itself: it gets a memory stick of its own, never the player's.
+        // config.txt ms_dir=NAME names another folder under ux0:data/infected/ (letters, digits, '_' and '-').
+        char ms_name[64] = "ms0";
+        const char* bot = getenv("INFECTED_BOT");
+        if (bot != nullptr && bot[0] != '\0' && bot[0] != '0') snprintf(ms_name, sizeof(ms_name), "ms0_bot");
+        const char* ms_dir = getenv("INFECTED_MS_DIR");
+        if (ms_dir != nullptr && ms_dir[0] != '\0' && strlen(ms_dir) < sizeof(ms_name) &&
+            strspn(ms_dir, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") == strlen(ms_dir))
+            snprintf(ms_name, sizeof(ms_name), "%s", ms_dir);
+        plat::dir_make(plat::Root::Data, ms_name);
+        plat::logf("memory stick: %s", ms_name);
         portablekit::ProfilePaths paths;
         char disc[256];
         plat::path_resolve_data_fallback(disc_name.c_str(), disc, sizeof(disc));
         paths.disc_image = disc;
         char ms0[256];
-        plat::path_resolve(plat::Root::Data, "ms0", ms0, sizeof(ms0));
+        plat::path_resolve(plat::Root::Data, ms_name, ms0, sizeof(ms0));
         paths.memory_stick = ms0;
 
 #if defined(INFECTED_AOT_ONLY)
