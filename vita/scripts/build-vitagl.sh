@@ -31,14 +31,18 @@ esac
 # debug: route sceClibPrintf (vgl_log + shark log) into our file logger (symbol vgl_hook_printf is in the platform layer)
 dir="$VITA_WS/build/vitagl-$variant"
 OPT_CFLAGS="-mcpu=cortex-a9 -mtune=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb -mfp16-format=ieee -O3 -fno-math-errno -fno-trapping-math -fno-signed-zeros -freciprocal-math -fno-semantic-interposition -fno-unwind-tables -fno-asynchronous-unwind-tables -fomit-frame-pointer -munaligned-access -ffunction-sections -fdata-sections"
+# The committed profile (vita/app/pgo) is used when there is one; VGL_PGO=OFF builds without it.
+if [ -z "${VGL_PGO:-}" ] && compgen -G "$VITA_WS/app/pgo/*.gcda" >/dev/null; then
+  VGL_PGO=USE; VGL_PGO_DIR=${VGL_PGO_DIR:-$VITA_WS/app/pgo}
+fi
 if [ "${VGL_PGO:-}" = "GEN" ]; then
   OPT_CFLAGS="$OPT_CFLAGS -fprofile-generate -fno-profile-values -fprofile-update=atomic -fprofile-info-section=gcov_info"
 elif [ "${VGL_PGO:-}" = "USE" ]; then
   PGO_PREFIX="${VGL_PGO_PREFIX:-$dir}"
   if [ -n "${VGL_PGO_DIR:-}" ]; then
-    OPT_CFLAGS="$OPT_CFLAGS -fprofile-use=\"${VGL_PGO_DIR}\" -fprofile-prefix-path=\"${PGO_PREFIX}\" -fno-profile-values -fprofile-partial-training -fprofile-correction -Wno-missing-profile"
+    OPT_CFLAGS="$OPT_CFLAGS -fprofile-use=\"${VGL_PGO_DIR}\" -fprofile-prefix-path=\"${PGO_PREFIX}\" -fno-profile-values -fprofile-partial-training -fprofile-correction -Wmissing-profile"
   else
-    OPT_CFLAGS="$OPT_CFLAGS -fprofile-use -fprofile-prefix-path=\"${PGO_PREFIX}\" -fno-profile-values -fprofile-partial-training -fprofile-correction -Wno-missing-profile"
+    OPT_CFLAGS="$OPT_CFLAGS -fprofile-use -fprofile-prefix-path=\"${PGO_PREFIX}\" -fno-profile-values -fprofile-partial-training -fprofile-correction -Wmissing-profile"
   fi
 fi
 if [ -n "${VGL_EXTRA_CFLAGS:-}" ]; then
@@ -63,8 +67,9 @@ done
 # has nothing after it: when it is not in, the library would be built without it.
 last=$(ls "$VITA_WS"/scripts/patches/vitagl-*.patch | tail -n 1)
 git apply --reverse --check "$last" >/dev/null 2>&1 || { echo "error: $(basename "$last") is not in the vitaGL source; remake it with fetch-third-party.sh" >&2; exit 1; }
-nice -n 10 make -j${VGL_JOBS:-2} CC="$CCX" CXX="$CXXX" $FLAGS 2>&1 | tail -25
+nice -n 10 make -j${VGL_JOBS:-2} CC="$CCX" CXX="$CXXX" $FLAGS 2>&1 | tee make.log | tail -25
 cp libvitaGL.a "$VITA_SYSROOT/lib/libvitaGL$SUFFIX.a"
 cp source/vitaGL.h "$VITA_SYSROOT/include/vitaGL.h"
+cp make.log "$VITA_SYSROOT/lib/libvitaGL$SUFFIX.log"      # check_pgo.py reads it
 ls -la "$VITA_SYSROOT/lib/libvitaGL$SUFFIX.a"
 echo "$variant: $FLAGS" > "$VITA_SYSROOT/lib/libvitaGL$SUFFIX.flags"

@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 12:11:18 -0500
+Subject: [PATCH 113/116] aot: a first block that is jumped back to starts with
+ every written pinned register dirty
+
+The dirty mask new in 2.2 covered only the argument registers there, so a register changed by an earlier turn of the loop was not
+written back before a return, a call or a helper.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/arm_aot.cpp | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/src/arm_aot.cpp b/src/arm_aot.cpp
+index 8637abe..226b465 100644
+--- a/src/arm_aot.cpp
++++ b/src/arm_aot.cpp
+@@ -1863,6 +1863,8 @@ public:
+             (!fn_.block_starts.empty() && fn_.block_starts.front() != fn_.entry)) {
+             // Caller already synced $a0..$a3 into g_cpu.gpr[4..7]; just enter in canonical state.
+             cache_.reset();
++            // Later blocks jump back to this first one with any written pinned register newer than its g_cpu.gpr[] copy.
++            cache_.mark_all_pinned_dirty();
+             if (!fn_.block_starts.empty() && fn_.block_starts.front() != fn_.entry) {
+                 ctx_.e.b(block_labels_.at(fn_.entry));
+             }

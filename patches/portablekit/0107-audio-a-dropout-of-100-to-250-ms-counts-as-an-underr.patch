@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 11:14:55 -0500
+Subject: [PATCH 107/116] audio: a dropout of 100 to 250 ms counts as an
+ underrun again
+
+The pre-roll of 2.2 booked it as "suppressed", so the counters stayed at zero and the cushion did not grow. Only the silence before the
+first sound is left out now.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt             | 16 +++++++++++
+ host/audio/audio_sink.cpp  |  4 ++-
+ tests/audio_sink_tests.cpp | 59 ++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 78 insertions(+), 1 deletion(-)
+ create mode 100644 tests/audio_sink_tests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index eb4bd51..8e667e9 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -347,6 +347,22 @@ if(PSPRECOMP_BUILD_TESTS)
+     add_test(NAME portablekit_audio_underrun_tests COMMAND portablekit_audio_underrun_tests)
+ endif()
+ 
++# The audio sink itself with a pulled output: a stall of the game counts as an underrun, a start and a pause do not.
++if(PSPRECOMP_BUILD_TESTS)
++    add_executable(portablekit_audio_sink_tests
++        "${PORTABLEKIT_ROOT}/tests/audio_sink_tests.cpp"
++        "${PORTABLEKIT_ROOT}/tests/test_profile.cpp"
++        "${PORTABLEKIT_ROOT}/host/audio/audio_sink.cpp"
++        "${PORTABLEKIT_ROOT}/host/profile.cpp"
++        "${PORTABLEKIT_ROOT}/host/settings/settings.cpp"
++        "${PORTABLEKIT_ROOT}/host/install/user_data.cpp"
++        "${PORTABLEKIT_ROOT}/host/input/bindings.cpp")
++    target_include_directories(portablekit_audio_sink_tests PRIVATE "${PORTABLEKIT_ROOT}/host")
++    target_link_libraries(portablekit_audio_sink_tests PRIVATE psprecomp_core Threads::Threads)
++    set_target_properties(portablekit_audio_sink_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
++    add_test(NAME portablekit_audio_sink_tests COMMAND portablekit_audio_sink_tests)
++endif()
++
+ # Fixed-size memory pools (sceKernel*Fpl): their bookkeeping, with no kernel.
+ if(PSPRECOMP_BUILD_TESTS)
+     add_executable(portablekit_pool_tests
+diff --git a/host/audio/audio_sink.cpp b/host/audio/audio_sink.cpp
+index c425f62..a1d58fd 100644
+--- a/host/audio/audio_sink.cpp
++++ b/host/audio/audio_sink.cpp
+@@ -485,7 +485,9 @@ void AudioSink::pull(std::int16_t *out, std::size_t frames) {
+     const std::uint64_t delta_u = impl.fader.underruns() - prev_u;
+     const std::uint64_t delta_uf = impl.fader.underrun_frames() - prev_uf;
+     const std::uint32_t new_underruns = impl.fader.take_new_underruns();
+-    if (impl.suppress_resync_underrun) {
++    // Only the silence before the first sound is no underrun. The fader reports none there; one that it does report is a dropout the
++    // player heard (100 to 250 ms), which must count and widen the cushion.
++    if (impl.suppress_resync_underrun && new_underruns == 0u) {
+         impl.suppressed_underruns += delta_u;
+         impl.suppressed_underrun_frames += delta_uf;
+         if (impl.read_position > impl.preroll_audio_start) {
+diff --git a/tests/audio_sink_tests.cpp b/tests/audio_sink_tests.cpp
+new file mode 100644
+index 0000000..1527c4d
+--- /dev/null
++++ b/tests/audio_sink_tests.cpp
+@@ -0,0 +1,59 @@
++// The audio sink with a pulled output (as the Vita's): one stall of the game thread, and what the sink makes of it. A stall the player
++// hears (100 to 250 ms) counts as one underrun and widens the cushion; the silence before the first sound, and a pause, do not.
++#include "audio/audio_sink.hpp"
++
++#include <cstdint>
++#include <cstdio>
++#include <vector>
++
++using namespace portablekit::audio;
++
++namespace {
++int failures = 0;
++void check(bool ok, const char *what) {
++    if (!ok) ++failures;
++    std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
++}
++
++constexpr std::size_t kBlock = 1024u;
++std::vector<std::int16_t> tone(kBlock * 2u, 8000), out(kBlock * 2u);
++std::uint64_t cursor = 0u;
++
++// `ms` of play; the game writes unless it is stalled. Device and game run at the same rate here, one block each.
++void run(std::uint32_t ms, bool stalled) {
++    AudioSink &sink = AudioSink::instance();
++    for (std::uint32_t frames = ms * 441u / 10u; frames >= kBlock; frames -= kBlock) {
++        if (!stalled) sink.mix(cursor, tone.data(), kBlock, 0x8000, 0x8000);
++        sink.pull(out.data(), kBlock);
++    }
++}
++} // namespace
++
++int main() {
++    AudioOutput output;
++    output.pulls = true;
++    output.open = [] { return true; };
++    output.close = [] {};
++    set_audio_output(output);
++    AudioSink &sink = AudioSink::instance();
++    sink.initialize();
++
++    run(500u, true);
++    run(3000u, false);
++    const auto start = sink.telemetry();
++    check(start.underruns == 0u, "the silence before the first sound is no underrun");
++    const std::uint64_t base = start.cushion;
++
++    // Longer than what the cushion holds plus 100 ms (where the pre-roll arms again), shorter than a pause.
++    run(static_cast<std::uint32_t>(start.fill * 10u / 441u) + 170u, true);
++    run(3000u, false);
++    const auto stall = sink.telemetry();
++    check(stall.underruns == 1u, "a dropout of about 170 ms is one underrun");
++    check(stall.cushion > base, "... and the cushion grows");
++
++    run(1500u, true);
++    run(3000u, false);
++    check(sink.telemetry().underruns == 1u, "a pause of a second is none");
++    std::printf("%d failure(s)\n", failures);
++    return failures == 0 ? 0 : 1;
++}
