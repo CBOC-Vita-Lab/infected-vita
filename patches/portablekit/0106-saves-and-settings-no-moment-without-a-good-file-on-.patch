@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
 Date: Mon, 28 Dec 2026 11:14:55 -0500
-Subject: [PATCH 106/123] saves and settings: no moment without a good file on
+Subject: [PATCH 106/124] saves and settings: no moment without a good file on
  the Vita
 
 The Vita's C library makes rename() onto an existing file by deleting it first, so the .bak path, which waited for rename() to refuse,

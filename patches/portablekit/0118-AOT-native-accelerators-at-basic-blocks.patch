@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
 Date: Mon, 28 Dec 2026 12:09:19 -0500
-Subject: [PATCH 118/123] AOT: native accelerators at basic blocks
+Subject: [PATCH 118/124] AOT: native accelerators at basic blocks
 
 A port can name a basic block of a guest function and a C++ function that may
 advance the guest state from there (AotBlockHook). The compiled block stays in

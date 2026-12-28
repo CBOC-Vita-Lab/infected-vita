@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
 Date: Mon, 28 Dec 2026 12:11:32 -0500
-Subject: [PATCH 108/123] AOT: a leaf function that branches out of the program
+Subject: [PATCH 108/124] AOT: a leaf function that branches out of the program
  saves its return address
 
 2.2 made such a branch a helper call, which overwrites lr; without a saved lr the function then returned into itself. No function of the
