@@ -515,3 +515,14 @@ Pin: `e119b3ec158067725659a25b650ebb8f537d1e8f`. Upstream added `fbb190f` (leak 
 (warnings when a dummy function is called) and `e119b3e` (`HAVE_ACCURATE_MSAA`, off in our build). The shader cache is untouched. Our four
 patches apply with small offsets; 0003 additionally covers the second `setup_frag_program` variant that `HAVE_ACCURATE_MSAA` introduced.
 **UNVERIFIED** on hardware until the first console run.
+
+## 16. Patches 0017 and 0018 (28 Dec 2026)
+
+| Patch | What it does |
+| --- | --- |
+| 0017 `purge-list-race` | The list `mark_as_dirty()` fills is moved on by the GL thread itself, no longer by the garbage collector thread, with 7 lists and at most 3 collections queued. Before, a collector that was held up and then ran several times in a row freed the list still being filled, while the GPU was reading it. A free is as late as before (three swaps). |
+| 0018 `linear-repeat-and-upload-oom` | Patch 0016 clamped every linear texture; now only those with a side that is no power of two (the GPU repeats the others, as up to 2.1.1). A texture upload without memory sets `GL_OUT_OF_MEMORY` in release builds too and leaves the texture uninitialised; the renderer gives old textures back and tries again. |
+
+Known and left as it is: when an allocation in the middle of a draw runs dry, `glFinish()` ends the scene and that one draw is lost (gxm refuses
+it outside a scene). Beginning the scene again there would let the draw run with vertex data that the forced collections may have freed.
+**UNVERIFIED** on hardware.

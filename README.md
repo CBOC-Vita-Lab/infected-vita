@@ -153,7 +153,7 @@ See **[CONTROLS.md](CONTROLS.md)** for full Modern vs Classic (PSP) layout diagr
 
 ## For Developers & Future PSP Ports
 
-The on-Vita ARMv7 + VFPv3-D32 + NEON AOT compiler, GPU hardware skinning, 8-way static VBO cache, fast FP16 shaders, Realtime `fast_loading`, native `fastinflate`, and 4-core split renderer all live cleanly inside **[PortableKit](patches/portablekit/)** (`104` reproducible patches applied by `scripts/get-portablekit.sh`) alongside `16` `vitaGL` patches (`vita/scripts/patches/vitagl-0001..0016`) with **zero game-specific addresses**, ready to power future PSP-to-Vita ports!
+The on-Vita ARMv7 + VFPv3-D32 + NEON AOT compiler, GPU hardware skinning, 8-way static VBO cache, fast FP16 shaders, Realtime `fast_loading`, native `fastinflate`, and 4-core split renderer all live cleanly inside **[PortableKit](patches/portablekit/)** (`104` reproducible patches applied by `scripts/get-portablekit.sh`) alongside `18` `vitaGL` patches (`vita/scripts/patches/vitagl-0001..0018`) with **zero game-specific addresses**, ready to power future PSP-to-Vita ports!
 
 | Document | Contents |
 | --- | --- |

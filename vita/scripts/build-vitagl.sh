@@ -59,6 +59,10 @@ for p in "$VITA_WS"/scripts/patches/vitagl-*.patch; do
     git apply "$p"
   fi
 done
+# The loop is silent about a patch that is neither in nor applicable, which is normal for one that a later patch builds on. The newest one
+# has nothing after it: when it is not in, the library would be built without it.
+last=$(ls "$VITA_WS"/scripts/patches/vitagl-*.patch | tail -n 1)
+git apply --reverse --check "$last" >/dev/null 2>&1 || { echo "error: $(basename "$last") is not in the vitaGL source; remake it with fetch-third-party.sh" >&2; exit 1; }
 nice -n 10 make -j${VGL_JOBS:-2} CC="$CCX" CXX="$CXXX" $FLAGS 2>&1 | tail -25
 cp libvitaGL.a "$VITA_SYSROOT/lib/libvitaGL$SUFFIX.a"
 cp source/vitaGL.h "$VITA_SYSROOT/include/vitaGL.h"
