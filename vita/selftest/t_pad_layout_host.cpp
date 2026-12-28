@@ -632,6 +632,73 @@ int main() {
         }
     }
 
+    // The quit chord keeps a shoulder visible (the settings menu's guard) and fires nothing; R1-controls.md table.
+    {
+        struct Row { bool ext, swap; uint32_t shoulders; bool quit; };
+        const Row rows[] = {
+            {false, false, kLTrigger | kRTrigger, true}, {false, true, kLTrigger | kRTrigger, true},
+            {true, false, kL2 | kR2, true},              {true, true, kLTrigger | kRTrigger, true},
+            {true, false, kLTrigger | kRTrigger, true},  {true, true, kL2 | kR2, true},
+        };
+        for (const Row& r : rows) {
+            State st;
+            Input in;
+            Options opt;
+            opt.swap_triggers = r.swap;
+            opt.twin_stick_hooks = true;
+            in.has_ext_triggers = r.ext;
+            in.buttons = kSelect | kStart | r.shoulders;
+            const uint32_t out = apply(st, in, opt, 1000000);
+            CHECK((out & kRTrigger) != 0u);
+            CHECK((out & (kCross | kSquare)) == 0u);
+            in.buttons = 0;
+            CHECK((apply(st, in, opt, 1100000) & kLTrigger) == 0u);   // no Map pulse from the released SELECT
+        }
+    }
+
+    // Rear-touch Lock-On without a target lets go (150 ms, or at once with the right stick) until the finger lifts.
+    {
+        State st;
+        Input in;
+        Options opt;
+        opt.twin_stick_hooks = true;
+        in.rear_right = true;
+        CHECK(apply(st, in, opt, 0) == kRTrigger);
+        CHECK(apply(st, in, opt, 5000000) == kRTrigger);        // with a target it stays on
+        in.lock_no_target = true;
+        CHECK(apply(st, in, opt, 5016000) == kRTrigger);
+        CHECK(apply(st, in, opt, 5165000) == kRTrigger);
+        CHECK(apply(st, in, opt, 5166000) == 0u);               // 150 ms without a target
+        in.lock_no_target = false;                              // the game has released the lock
+        CHECK(apply(st, in, opt, 6000000) == 0u);               // still resting: still off
+        in.rear_right = false;
+        CHECK(apply(st, in, opt, 6016000) == 0u);
+        in.rear_right = true;
+        CHECK(apply(st, in, opt, 6032000) == kRTrigger);        // lifted and touched again
+        in.lock_no_target = true;
+        in.right_stick_moved = true;
+        CHECK(apply(st, in, opt, 6048000) == 0u);               // the camera wins at once
+        // A lost target that comes back within 150 ms keeps the lock.
+        in.rear_right = false;
+        apply(st, in, opt, 7000000);
+        in.rear_right = true;
+        in.right_stick_moved = false;
+        CHECK(apply(st, in, opt, 7016000) == kRTrigger);
+        in.lock_no_target = false;
+        CHECK(apply(st, in, opt, 7100000) == kRTrigger);
+        in.lock_no_target = true;
+        CHECK(apply(st, in, opt, 7200000) == kRTrigger);
+        // The R1 button of a pad with shoulder triggers is never dropped.
+        State st2;
+        Input pad;
+        pad.has_ext_triggers = true;
+        pad.buttons = kRTrigger;
+        pad.lock_no_target = true;
+        pad.right_stick_moved = true;
+        CHECK(apply(st2, pad, opt, 0) == kRTrigger);
+        CHECK(apply(st2, pad, opt, 1000000) == kRTrigger);
+    }
+
     printf(bad ? "FAILED (%d)\n" : "OK\n", bad);
     return bad ? 1 : 0;
 }

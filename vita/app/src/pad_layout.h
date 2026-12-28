@@ -30,6 +30,7 @@ constexpr uint64_t kSelectTapMaxUs       = 500000;  // SELECT pressed & released
 constexpr uint64_t kMapPulseUs           = 120000;  // 120 ms Map pulse so the 30 Hz game reliably samples it
 constexpr uint8_t  kStickLow             = 40;      // fallback right stick y flick thresholds (when twin_stick_hooks == false)
 constexpr uint8_t  kStickHigh            = 216;
+constexpr uint64_t kRearLockNoTargetUs   = 150000;  // rear-touch Lock-On that finds no target is let go after this long
 
 struct StickVec {
     float x = 0.0f;
@@ -74,6 +75,8 @@ struct Input {
     bool has_ext_triggers = false;  // true on DS3/DS4 (L1/R1 distinct from L2/R2)
     bool rear_left = false;         // Vita handheld rear touchpad upper-left zone
     bool rear_right = false;        // Vita handheld rear touchpad upper-right zone
+    bool lock_no_target = false;    // the game holds Lock-On and has no target (player controller lock state 2)
+    bool right_stick_moved = false; // the right stick is clearly deflected (the player wants the camera)
 };
 
 struct Options {
@@ -98,7 +101,14 @@ struct State {
     uint64_t select_since_us = 0;    // When SELECT went down
     uint64_t map_pulse_until_us = 0; // Active Map pulse end timestamp (0 = none)
 
+    bool rear_no_target = false;       // rear-touch Lock-On is on with no target
+    uint64_t rear_no_target_since_us = 0;
+    bool rear_lock_dropped = false;    // let go until the finger lifts: a resting finger must not hold the camera
+
     void reset() {
+        rear_no_target = false;
+        rear_no_target_since_us = 0;
+        rear_lock_dropped = false;
         fire_down = false;
         fire_since_us = 0;
         viral_down = false;
@@ -151,6 +161,16 @@ inline uint32_t apply(State& st, const Input& in, const Options& opt, uint64_t n
         st.select_saw_start = false;
     }
 
+    // START+SELECT with L+R (or L2+R2) is the quit chord. Keep one shoulder visible: the settings menu's chord guard
+    // looks for it, and it must not open over the game while the quit is held. Nothing fires.
+    constexpr uint32_t kChordFace = kSelect | kStart, kShoulders = kLTrigger | kRTrigger, kTriggers = kL2 | kR2;
+    if ((in.buttons & kChordFace) == kChordFace &&
+        ((in.buttons & kShoulders) == kShoulders || (in.has_ext_triggers && (in.buttons & kTriggers) == kTriggers))) {
+        st.fire_down = false;
+        st.viral_down = false;
+        return out | kRTrigger;
+    }
+
     bool map_trigger = false;
     if (st.map_pulse_until_us != 0) {
         if (now_us < st.map_pulse_until_us) {
@@ -164,6 +184,25 @@ inline uint32_t apply(State& st, const Input& in, const Options& opt, uint64_t n
     bool lock_trigger = false;
     bool viral_trigger = false;
     bool boost_trigger = false;
+
+    // Rear-touch Lock-On is a hold on a pad the fingers rest on. While it finds no target the game ignores the right stick,
+    // so it is let go (after 150 ms, or at once when the right stick is used) until the finger lifts and touches again.
+    const bool rear_lock = !in.has_ext_triggers && opt.rear_touch && in.rear_right;
+    if (!rear_lock) {
+        st.rear_lock_dropped = false;
+        st.rear_no_target = false;
+    } else if (!in.lock_no_target) {
+        st.rear_no_target = false;
+    } else if (!st.rear_lock_dropped) {
+        if (!st.rear_no_target) {
+            st.rear_no_target = true;
+            st.rear_no_target_since_us = now_us;
+        }
+        if (in.right_stick_moved ||
+            (now_us >= st.rear_no_target_since_us && now_us - st.rear_no_target_since_us >= kRearLockNoTargetUs)) {
+            st.rear_lock_dropped = true;
+        }
+    }
 
     if (in.has_ext_triggers) {
         if (!opt.swap_triggers) {
@@ -186,7 +225,7 @@ inline uint32_t apply(State& st, const Input& in, const Options& opt, uint64_t n
             fire_trigger  = (in.buttons & kLTrigger) != 0u;
             viral_trigger = (in.buttons & kRTrigger) != 0u;
         }
-        lock_trigger  = opt.rear_touch && in.rear_right;
+        lock_trigger  = rear_lock && !st.rear_lock_dropped;
         boost_trigger = opt.rear_touch && in.rear_left;
         if (!opt.twin_stick_hooks && (in.right_y <= kStickLow || in.right_y >= kStickHigh)) {
             map_trigger = true;

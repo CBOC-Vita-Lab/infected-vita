@@ -132,6 +132,8 @@ bool pad_read(portablekit::PadSample& out) {
     pin.has_ext_triggers = s.has_ext_triggers;
     pin.rear_left = s.rear_left;
     pin.rear_right = s.rear_right;
+    pin.lock_no_target = infected::controls::is_lock_without_target();
+    pin.right_stick_moved = right.x * right.x + right.y * right.y > 0.2f * 0.2f;
 
     padlayout::Options popt;
     popt.modern = modern;
