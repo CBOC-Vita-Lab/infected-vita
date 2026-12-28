@@ -115,6 +115,17 @@ jobs:
           key: ccache-pk-v1-${{ github.sha }}
           restore-keys: ccache-pk-v1-
       - run: scripts/get-portablekit.sh
+      - name: Test-only fixes that are not in patches/portablekit yet
+        run: |
+          for p in "$GITHUB_WORKSPACE"/.github/engine-test-fixes/*.patch; do
+            [ -f "$p" ] || continue
+            if git -C third_party/PortableKit apply --reverse --check "$p" 2>/dev/null; then
+              echo "::warning title=Engine test fix no longer needed::delete .github/engine-test-fixes/${p##*/}"
+            else
+              git -C third_party/PortableKit apply "$p"
+              echo "::warning title=Engine test fix applied in CI only::${p##*/} belongs in patches/portablekit"
+            fi
+          done
       - name: Build
         env:
           CCACHE_DIR: /home/runner/.cache/ccache
