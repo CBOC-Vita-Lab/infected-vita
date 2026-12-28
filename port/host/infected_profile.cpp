@@ -128,6 +128,7 @@ const GameProfile &game() {
         .patch_loaded_image = &patch_image,
         .frame_hook = &infected::tuning_frame,
         .frame_vblanks = 2,
+        .late_frame_delay_return = 0x0890CC10u,   // once a frame: 300 us for each vblank since the last frame, three at most
         .system_language = 1u,
         .confirm_button = 1u,
     };

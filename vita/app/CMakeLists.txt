@@ -345,6 +345,11 @@ set_source_files_properties(
   "${PROJ_ROOT}/port/host/infected_tuning.cpp"
   "${PROJ_ROOT}/port/host/infected_controls.cpp"
   PROPERTIES COMPILE_OPTIONS "-O3;-fno-exceptions;-fno-unwind-tables;-fno-asynchronous-unwind-tables")
+if(INFECTED_AOT_ONLY)
+  # NEON replacements of the game's hottest loops. The order of additions and the handling of NaN are the game's: no fast-math.
+  target_sources(infected PRIVATE "${PROJ_ROOT}/port/host/infected_native.cpp")
+  set_source_files_properties("${PROJ_ROOT}/port/host/infected_native.cpp" PROPERTIES COMPILE_OPTIONS "-O3;-ffp-contract=off;-fno-exceptions;-fno-unwind-tables;-fno-asynchronous-unwind-tables")
+endif()
 target_compile_options(infected PRIVATE -Wall -Wextra -Wno-unused-parameter)
 target_compile_definitions(infected PRIVATE ${PK_DEFS}
   NEWLIB_HEAP_MIB=${NEWLIB_HEAP_MIB} INFECTED_VITA_TITLEID="${VITA_TITLEID}"

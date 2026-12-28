@@ -59,6 +59,7 @@
 #include "psprecomp/runtime.hpp"
 #if defined(INFECTED_AOT_ONLY)
 #include "psprecomp/arm_aot.hpp"
+#include "infected_native.hpp"
 #include "psprecomp/exec.hpp"
 extern "C" bool infected_kubridge_available(void);
 #include "psprecomp/sha256.hpp"
@@ -486,6 +487,8 @@ int main(int, char**) {
             for (const AotHookDef& hook : kInfectedAotHooks) {
                 aot_opts.hook_overrides.emplace(hook.guest_pc, hook.name);
             }
+            infected::native::install(runtime.memory(), aot_opts, [](const char* key) { return app::cfg_bool(key, true); },
+                                      [](const std::string& line) { plat::logf("%s", line.c_str()); });
         }
 
         char profile_path[256];
@@ -547,12 +550,13 @@ int main(int, char**) {
         }
         app::ui::boot_progress(-1.0f, "");
         g_aot_program.install_into_exec();
-        plat::logf("[aot] loaded_from_cache=%d functions_compiled=%u inlined=%u jump_tables_recovered=%u hooks_applied=%u vfpu_fast=%u vfpu_fallback=%u code_bytes=%u rx_base=0x%08X total_ms=%u",
+        plat::logf("[aot] loaded_from_cache=%d functions_compiled=%u inlined=%u jump_tables_recovered=%u hooks_applied=%u block_hooks=%u/%u vfpu_fast=%u vfpu_fallback=%u code_bytes=%u rx_base=0x%08X total_ms=%u",
                    aot_stats.loaded_from_cache ? 1 : 0,
                    (unsigned)aot_stats.functions_compiled,
                    (unsigned)aot_stats.functions_inlined_sites,
                    (unsigned)aot_stats.jump_tables_recovered,
                    (unsigned)aot_stats.hooks_applied,
+                   (unsigned)aot_stats.block_hooks_applied, (unsigned)aot_stats.block_hooks_skipped,
                    (unsigned)aot_stats.vfpu_fast_insns,
                    (unsigned)aot_stats.vfpu_fallback_insns,
                    (unsigned)aot_stats.code_bytes,
