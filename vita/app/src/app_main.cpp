@@ -45,6 +45,7 @@
 
 #include "kernel/kernel.hpp"
 #include "infected_bot.hpp"
+#include "infected_controls.hpp"
 #include "overlay/overlay_host.hpp"
 #include "perf/bringup_stats.hpp"
 #include "profile.hpp"
@@ -63,7 +64,7 @@ extern "C" bool infected_kubridge_available(void);
 #endif
 #include "gpu/ge_worker.hpp"
 #include "gpu/split_renderer.hpp"
-#include "hle/hle_common.hpp"
+#include "hle/hle_common.hpp"   // mpeg_active()
 
 extern psprecomp::AllegrexContext g_cpu;   // exec.cpp: the one live register file
 
@@ -609,14 +610,16 @@ int main(int, char**) {
                 }
             });
         }
-        // OLED-safe keep-awake: keep Active only while loading or automated bot/pad-script is running;
-        // once in normal user play or overlay menu, set Idle so normal OLED burn-in dimming works.
+        // OLED-safe keep-awake: the display stays on while a mission or a movie runs (a cutscene takes no input for
+        // minutes), while loading and under the bot or a pad script. In menus, pause and the settings menu it may dim.
+        // Not left to the game's own tick: its audio thread ticks "everything" whatever is on the screen.
         {
             const char* ps = getenv("INFECTED_PAD_SCRIPT");
             static const bool kAutoInput = infected::bot::status().enabled || (ps != nullptr && ps[0] != '\0');
             portablekit::kernel().add_vblank_hook([] {
                 const bool menu_open = portablekit::overlay_host::menu().is_open();
-                const bool keep_active = !menu_open && (app::ui::loading_active() || kAutoInput);
+                const bool keep_active = !menu_open && (app::ui::loading_active() || kAutoInput ||
+                                                        infected::controls::is_live_gameplay() || portablekit::mpeg_active());
                 plat::power_set_keep_awake_mode(keep_active ? plat::KeepAwakeMode::Active : plat::KeepAwakeMode::Idle);
                 if (keep_active) plat::power_tick(1000);
             });

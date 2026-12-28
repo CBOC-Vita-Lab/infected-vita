@@ -131,14 +131,14 @@ ClockReport clocks_read();                     // read only
 int clock_measure_mhz();
 
 // ============================================================================================ power
-// Vita: sceKernelPowerTick keeps the screen from dimming and switching off and the console from suspending by itself while the
-// game runs (a movie or an attract loop takes no input for minutes). power_tick() makes the three calls (auto suspend, OLED off,
-// OLED dimming) at most once per `min_interval_ms`. config.txt power_tick=0 turns it off. Desktop: nothing.
+// Vita: sceKernelPowerTick. power_tick() always holds off auto suspend; in the Active keep-awake mode (below) it also keeps the
+// screen from dimming and switching off (a mission, a movie, loading). At most once per `min_interval_ms`. config.txt
+// power_tick=0 turns it off. Desktop: nothing.
 void power_tick_set(bool on);
 void power_tick(uint32_t min_interval_ms);
 uint64_t power_tick_count();
 // OLED-safe state-aware keep-awake mode. Active: keeps console awake (including 4 s background heartbeat during cold boot /
-// shader compilation). Idle (Settings menu, pause, fatal screen): stops ticking so Vita OLED can dim and sleep normally.
+// shader compilation). Idle (menus, pause, fatal screen): only auto suspend is held off, so the OLED can dim and switch off.
 enum class KeepAwakeMode { Active, Idle };
 void power_set_keep_awake_mode(KeepAwakeMode mode);
 // Processes any pending suspend/resume events signalled by the lock-free power callback. Also pumped by the plat-power thread.

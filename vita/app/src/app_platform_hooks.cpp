@@ -188,7 +188,8 @@ size_t audio_pull(int16_t* out, size_t frames) {
 int64_t audio_fill() { return portablekit::audio::AudioSink::instance().telemetry().lead; }
 // The lead the clock follower settles at: the sink's cushion (its restart margin), which grows after real underruns.
 int64_t audio_target() { return (int64_t)portablekit::audio::AudioSink::instance().telemetry().cushion; }
-// sceKernelPowerTick of the game (movies, attract loops): the console's own timers get the tick, at most twice a second.
+// sceKernelPowerTick of the game: the console's own timers get the tick, at most twice a second. It holds off auto suspend; whether
+// the display may dim is the keep-awake mode's business (app_main.cpp), not the game's tick type.
 void kp_power_tick(uint32_t) { plat::power_tick(500); }
 void on_resume() {
     portablekit::IsoImage::notify_resumed();
