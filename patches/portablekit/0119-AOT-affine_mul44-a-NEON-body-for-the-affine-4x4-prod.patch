@@ -1,0 +1,299 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 12:09:19 -0500
+Subject: [PATCH 119/120] AOT: affine_mul44, a NEON body for the affine 4x4
+ product
+
+For a guest function that multiplies two matrices with vidt / vmmul.q and
+forces the fourth column. Emitted in place, without a C call, two rows side by
+side; leaves the result matrix in M000 as the original does and runs the
+original when the destination starts inside the first operand.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ include/psprecomp/arm_emitter.hpp  |  1 +
+ src/arm_aot.cpp                    |  3 ++
+ src/arm_aot_hooks.cpp              | 81 +++++++++++++++++++++++++++++-
+ src/arm_aot_internal.hpp           |  7 ++-
+ src/arm_emitter.cpp                |  5 ++
+ tests/arm_aot_block_hook_tests.cpp | 50 +++++++++++++++++-
+ 6 files changed, 142 insertions(+), 5 deletions(-)
+
+diff --git a/include/psprecomp/arm_emitter.hpp b/include/psprecomp/arm_emitter.hpp
+index 5167ad4..98ec19f 100644
+--- a/include/psprecomp/arm_emitter.hpp
++++ b/include/psprecomp/arm_emitter.hpp
+@@ -364,6 +364,7 @@ public:
+     void vshr_s32_q(QReg qd, QReg qm, std::uint8_t shift);
+     void vpadd_i32_d(DReg dd, DReg dn, DReg dm);
+     void vcvt_f32_s32_fixed_q(QReg qd, QReg qm, std::uint8_t fbits);
++    void vmov_dlane_r(DReg dn, std::uint8_t lane, Reg rt, Cond cond = Cond::AL);   // VMOV.32 Dn[lane], Rt
+     void vmov_r_dlane(Reg rt, DReg dn, std::uint8_t lane, Cond cond = Cond::AL);
+     void vadd_i32_q(QReg qd, QReg qn, QReg qm);
+     void vsub_i32_q(QReg qd, QReg qn, QReg qm);
+diff --git a/src/arm_aot.cpp b/src/arm_aot.cpp
+index b595f27..04ffb99 100644
+--- a/src/arm_aot.cpp
++++ b/src/arm_aot.cpp
+@@ -1764,6 +1764,7 @@ struct FuncSummary {
+     case HookKind::RawInflate:      // guarded hooks are never summarised as pure hooks
+     case HookKind::ZlibUncompress:
+     case HookKind::ZlibInflate:
++    case HookKind::AffineMul44:
+     case HookKind::Native0: case HookKind::Native1: case HookKind::Native2: case HookKind::Native3:
+     case HookKind::Native4: case HookKind::Native5: case HookKind::Native6: case HookKind::Native7:
+         s.args_read_mask = 0xFu; s.ret_written_mask = 0x3u; s.needs_guest_ra = true; break;
+@@ -1845,8 +1846,10 @@ public:
+             // a native<k> hook only needs the registers its original function reads.
+             (native_hook_slot(gh->second) >= 0 ||
+              (gh->second == HookKind::ZlibInflate && (ctx_.summary_of(fn_.entry).args_read_mask & 0x3u) == 0x3u) ||
++             (gh->second == HookKind::AffineMul44 && (ctx_.summary_of(fn_.entry).args_read_mask & 0x7u) == 0x7u) ||
+              (ctx_.summary_of(fn_.entry).args_read_mask & 0xFu) == 0xFu)) {
+             emit_guarded_hook_prologue(ctx_.e, gh->second, ctx_.relocs);
++            if (vq_on_) vq_.begin(ctx_.e);   // the stub is complete: the VFPU forwarding cache starts after it
+             ++ctx_.stats.hooks_applied;
+         }
+ 
+diff --git a/src/arm_aot_hooks.cpp b/src/arm_aot_hooks.cpp
+index c4565b0..a9aace1 100644
+--- a/src/arm_aot_hooks.cpp
++++ b/src/arm_aot_hooks.cpp
+@@ -1841,7 +1841,7 @@ HookKind parse_hook_kind(std::string_view name) noexcept {
+         std::string_view name;
+         HookKind kind;
+     };
+-    static constexpr std::array<Mapping, 59> kTable{{
++    static constexpr std::array<Mapping, 60> kTable{{
+         {"sqrtf", HookKind::Sqrtf},
+         {"fabsf", HookKind::Fabsf},
+         {"fabs", HookKind::Fabs},
+@@ -1893,6 +1893,7 @@ HookKind parse_hook_kind(std::string_view name) noexcept {
+         {"zlib_uncompress", HookKind::ZlibUncompress},
+         {"uncompress", HookKind::ZlibUncompress},
+         {"zlib_inflate", HookKind::ZlibInflate},
++        {"affine_mul44", HookKind::AffineMul44},
+         {"native0", HookKind::Native0}, {"native1", HookKind::Native1}, {"native2", HookKind::Native2},
+         {"native3", HookKind::Native3}, {"native4", HookKind::Native4}, {"native5", HookKind::Native5},
+         {"native6", HookKind::Native6}, {"native7", HookKind::Native7},
+@@ -1911,7 +1912,7 @@ int native_hook_slot(HookKind kind) noexcept {
+ 
+ bool hook_is_guarded(HookKind kind) noexcept {
+     return kind == HookKind::RawInflate || kind == HookKind::ZlibUncompress ||
+-           kind == HookKind::ZlibInflate || native_hook_slot(kind) >= 0;
++           kind == HookKind::ZlibInflate || kind == HookKind::AffineMul44 || native_hook_slot(kind) >= 0;
+ }
+ 
+ bool hook_is_inline_vfp(HookKind kind) noexcept {
+@@ -2001,6 +2002,7 @@ bool emit_native_hook(ArmEmitter &e, HookKind kind, bool inline_at_callsite,
+     case HookKind::RawInflate:      // guarded hooks keep the original body; see emit_guarded_hook_prologue
+     case HookKind::ZlibUncompress:
+     case HookKind::ZlibInflate:
++    case HookKind::AffineMul44:
+     case HookKind::Native0: case HookKind::Native1: case HookKind::Native2: case HookKind::Native3:
+     case HookKind::Native4: case HookKind::Native5: case HookKind::Native6: case HookKind::Native7:
+         return false;
+@@ -2301,7 +2303,82 @@ bool emit_native_hook(ArmEmitter &e, HookKind kind, bool inline_at_callsite,
+     return false;
+ }
+ 
++// HookKind::AffineMul44. r0 = dst, r1 = a, r2 = b (guest addresses). Uses r3, r12 and q8..q15 (guest floats live in d0..d15).
++// The rows of b stay in q8..q11; two rows of the result are built side by side so a multiply-add never waits for the last one.
++static void emit_affine_mul44(ArmEmitter &e) {
++    constexpr std::int32_t kM000 = kOffVfpu;
++    Label original;
++    e.sub(Reg::R12, Reg::R0, Reg::R1);
++    e.sub(Reg::R12, Reg::R12, 1u);
++    e.cmp(Reg::R12, 63u);
++    e.b(original, Cond::CC);                       // a < dst < a + 64: rows of a would be overwritten before they are read
++    e.bic(Reg::R1, Reg::R1, kHostAddrClearMask);
++    e.add(Reg::R1, kRegRam, Reg::R1);
++    e.bic(Reg::R2, Reg::R2, kHostAddrClearMask);
++    e.add(Reg::R2, kRegRam, Reg::R2);
++    e.ldr_imm(Reg::R12, Reg::R1, 12);
++    e.ldr_imm(Reg::R3, Reg::R2, 12);
++    e.vld1_32_q(QReg::Q8, Reg::R2);
++    e.str_imm(Reg::R3, kRegCpu, kOffGpr + 6 * 4);   // $a2 = b[3], $a1 = a[3] & b[3], as the original leaves them
++    e.and_(Reg::R12, Reg::R12, Reg::R3);
++    e.str_imm(Reg::R12, kRegCpu, kOffGpr + 5 * 4);
++    e.add(Reg::R3, Reg::R2, 16u);
++    e.vld1_32_q(QReg::Q9, Reg::R3);
++    e.add(Reg::R3, Reg::R2, 32u);
++    e.vld1_32_q(QReg::Q10, Reg::R3);
++    e.add(Reg::R3, Reg::R2, 48u);
++    e.vld1_32_q(QReg::Q11, Reg::R3);
++    e.mov(Reg::R12, 0u);
++    e.vmov_dlane_r(DReg::D17, 1u, Reg::R12);
++    e.vmov_dlane_r(DReg::D19, 1u, Reg::R12);
++    e.vmov_dlane_r(DReg::D21, 1u, Reg::R12);
++    e.mov(Reg::R12, 0x3F800000u);
++    e.vmov_dlane_r(DReg::D23, 1u, Reg::R12);
++    e.vmov_i32_q_zero(QReg::Q14);
++    e.bic(Reg::R3, Reg::R0, kHostAddrClearMask);
++    e.vmul_f32_q(QReg::Q14, QReg::Q11, QReg::Q14);  // 0 * row 3 of b: what rows 0..2 of a add (keeps signs of zero and NaN)
++    e.add(Reg::R3, kRegRam, Reg::R3);
++    e.add(Reg::R2, Reg::R1, 16u);
++    e.add(Reg::R12, kRegCpu, static_cast<std::uint32_t>(kM000));
++    for (int pair = 0; pair < 2; ++pair) {
++        static constexpr QReg kRowsOfB[3] = {QReg::Q8, QReg::Q9, QReg::Q10};
++        for (int k = 0; k < 3; ++k) {
++            e.vld1_32_dup_q(QReg::Q13, Reg::R1, /*post_inc=*/true);
++            if (k == 0) e.vmul_f32_q(QReg::Q12, kRowsOfB[k], QReg::Q13); else e.vmla_f32_q(QReg::Q12, kRowsOfB[k], QReg::Q13);
++            e.vld1_32_dup_q(QReg::Q13, Reg::R2, /*post_inc=*/true);
++            if (k == 0) e.vmul_f32_q(QReg::Q15, kRowsOfB[k], QReg::Q13); else e.vmla_f32_q(QReg::Q15, kRowsOfB[k], QReg::Q13);
++        }
++        if (pair == 0) {
++            e.add(Reg::R1, Reg::R1, 20u);
++            e.add(Reg::R2, Reg::R2, 20u);
++        }
++        e.vadd_f32_q(QReg::Q12, QReg::Q12, QReg::Q14);
++        e.vadd_f32_q(QReg::Q15, QReg::Q15, pair == 0 ? QReg::Q14 : QReg::Q11);
++        e.vst1_32_q(QReg::Q12, Reg::R3);
++        e.vst1_32_q(QReg::Q12, Reg::R12);
++        e.add(Reg::R3, Reg::R3, 16u);
++        e.add(Reg::R12, Reg::R12, 16u);
++        e.vst1_32_q(QReg::Q15, Reg::R3);
++        e.vst1_32_q(QReg::Q15, Reg::R12);
++        if (pair == 0) {
++            e.add(Reg::R3, Reg::R3, 16u);
++            e.add(Reg::R12, Reg::R12, 16u);
++        }
++    }
++    e.ldr_imm(Reg::R12, kRegCpu, kOffGpr + 5 * 4);
++    e.str_imm(Reg::R12, Reg::R3, 12 - 48);
++    e.str_imm(Reg::R12, kRegCpu, kM000 + 12);
++    e.str_imm(Reg::R0, kRegCpu, kOffGpr + 2 * 4);   // $v0 = dst, already in r0
++    e.ldr_imm(Reg::R1, kRegCpu, kOffGpr + 3 * 4);
++    e.bx(Reg::LR);
++    e.bind(original);
++}
++
+ void emit_guarded_hook_prologue(ArmEmitter &e, HookKind kind, std::vector<AotRelocRecord> &relocs) {
++    if (kind == HookKind::AffineMul44) {
++        emit_affine_mul44(e);
++        return;
++    }
+     const int native_slot = native_hook_slot(kind);
+     const HelperId helper = native_slot >= 0
+         ? static_cast<HelperId>(static_cast<int>(HelperId::HookNative0) + native_slot)
+diff --git a/src/arm_aot_internal.hpp b/src/arm_aot_internal.hpp
+index 3fd91f1..e1b8799 100644
+--- a/src/arm_aot_internal.hpp
++++ b/src/arm_aot_internal.hpp
+@@ -184,6 +184,11 @@ enum class HookKind : std::uint8_t {
+     RawInflate,       // raw DEFLATE: u32 inflate(out, capacity, in, u32* end_ptr_or_null) -> produced length
+     ZlibUncompress,   // zlib uncompress(dest, u32* destLen, src, srcLen) -> 0 (Z_OK)
+     ZlibInflate,      // zlib inflate(z_streamp strm, int flush) -> 1 (Z_STREAM_END) on whole-stream hit
++    // $v0 = affine_mul44(dst, a, b): dst = a x b (rows of a times the rows of b as columns, the order of vmmul.q) with the
++    // fourth element of the rows of both operands taken as 0, 0, 0, 1; dst[3] = a[3] & b[3] bitwise. For a guest function
++    // that does this with lv.q / vidt / vmmul.q / sv.q on M100, M200 -> M000. Emitted inline, no C call; leaves M000 as the
++    // original does. Runs the original body when dst lies inside a (not at its start).
++    AffineMul44,
+     // Application-registered native replacements (names "native0".."native7"): guarded like the two above, the
+     // helper is the function registered with arm_aot::set_native_guest_fn(slot, ...), which also receives $f12.
+     Native0, Native1, Native2, Native3, Native4, Native5, Native6, Native7,
+@@ -194,7 +199,7 @@ enum class HookKind : std::uint8_t {
+ 
+ [[nodiscard]] HookKind parse_hook_kind(std::string_view name) noexcept;
+ [[nodiscard]] bool hook_is_inline_vfp(HookKind kind) noexcept;
+-// True for hooks that keep the original function body as the fallback (RawInflate, ZlibUncompress).
++// True for hooks that keep the original function body as the fallback (RawInflate, ZlibUncompress, AffineMul44, ...).
+ [[nodiscard]] bool hook_is_guarded(HookKind kind) noexcept;
+ 
+ // Emits the guard stub at the very start of a hooked function whose original body follows it: calls the
+diff --git a/src/arm_emitter.cpp b/src/arm_emitter.cpp
+index 564f576..7bd046e 100644
+--- a/src/arm_emitter.cpp
++++ b/src/arm_emitter.cpp
+@@ -780,6 +780,11 @@ void ArmEmitter::vmov_r_dlane(Reg rt, DReg dn, std::uint8_t lane, Cond cond) {
+          (r_bits(rt) << 12u) | (d_bit(dn) << 7u));
+ }
+ 
++void ArmEmitter::vmov_dlane_r(DReg dn, std::uint8_t lane, Reg rt, Cond cond) {
++    emit(c_bits(cond) | 0x0E000B10u | (static_cast<std::uint32_t>(lane & 1u) << 21u) | (d_v(dn) << 16u) |
++         (r_bits(rt) << 12u) | (d_bit(dn) << 7u));
++}
++
+ void ArmEmitter::vpadd_f32_d(DReg dd, DReg dn, DReg dm) {
+     emit(0xF3000D00u | (d_bit(dd) << 22u) | (d_v(dn) << 16u) | (d_v(dd) << 12u) |
+          (d_bit(dn) << 7u) | (d_bit(dm) << 5u) | d_v(dm));
+diff --git a/tests/arm_aot_block_hook_tests.cpp b/tests/arm_aot_block_hook_tests.cpp
+index 4a18192..7c1f801 100644
+--- a/tests/arm_aot_block_hook_tests.cpp
++++ b/tests/arm_aot_block_hook_tests.cpp
+@@ -1,5 +1,6 @@
+-// Runs code of the on-device compiler (ARM Linux, or qemu-arm): native accelerators at basic blocks (AotBlockHook), against
+-// the interpreter. The guest programs are assembled here.
++// Runs code of the on-device compiler (ARM Linux, or qemu-arm): native accelerators at basic blocks (AotBlockHook) and the
++// emitted "affine_mul44" hook, against the interpreter. The guest programs are assembled here.
++#include <cmath>
+ #include <cstdio>
+ #include <cstring>
+ #include <random>
+@@ -25,8 +26,11 @@ u32 addiu(u32 rt, u32 rs, int imm) { return itype(9, rs, rt, static_cast<u32>(im
+ u32 lw(u32 rt, int off, u32 rs) { return itype(0x23, rs, rt, static_cast<u32>(off)); }
+ u32 sw(u32 rt, int off, u32 rs) { return itype(0x2B, rs, rt, static_cast<u32>(off)); }
+ u32 addu(u32 rd, u32 rs, u32 rt) { return rtype(0x21, rs, rt, rd); }
++u32 and_(u32 rd, u32 rs, u32 rt) { return rtype(0x24, rs, rt, rd); }
+ u32 jr(u32 rs) { return rtype(8, rs, 0, 0); }
+ u32 add_s(u32 fd, u32 fs, u32 ft) { return 0x46000000u | ft << 16 | fs << 11 | fd << 6; }
++u32 lvq(u32 v, int off, u32 rs) { return 0xD8000000u | rs << 21 | (v & 31u) << 16 | static_cast<u32>(off) | v >> 5; }
++u32 svq(u32 v, int off, u32 rs) { return 0xF8000000u | rs << 21 | (v & 31u) << 16 | static_cast<u32>(off) | v >> 5; }
+ 
+ std::vector<std::uint8_t> make_elf(const std::vector<u32> &words) {
+     std::vector<std::uint8_t> b(0x100 + words.size() * 4, 0);
+@@ -150,6 +154,47 @@ void block_hooks(Runtime &rt) {
+     arm_aot::set_native_block_fn(5, nullptr);
+ }
+ 
++// dst = a x b as described at HookKind::AffineMul44.
++const std::vector<u32> kMatrix = {
++    lvq(4, 0, a1), lvq(5, 16, a1), lvq(6, 32, a1), lvq(7, 48, a1), lvq(8, 0, a2), lvq(9, 16, a2), lvq(10, 32, a2), lvq(11, 48, a2),
++    0x48600000u | t0 << 16 | 0x64u, 0x48600000u | t1 << 16 | 0x68u,   // mfv t0, S103 ; mfv t1, S203
++    0xD00380A7u, 0xD00380ABu,                                         // vidt.q R103 ; vidt.q R203
++    0xF02884A0u,                                                      // vmmul.q E000, M100, E200
++    and_(t0, t0, t1), 0x48E00000u | t0 << 16 | 0x60u,                 // mtv t0, S003
++    svq(0, 0, a0), svq(1, 16, a0), svq(2, 32, a0), svq(3, 48, a0), jr(ra), addu(v0, a0, zero)};
++
++void affine(Runtime &rt) {
++    std::mt19937 rng(4);
++    std::vector<u32> data(kDataWords);
++    arm_aot::AotCompileOptions with;
++    with.hook_overrides.emplace(kBase, "affine_mul44");
++    Program plain(rt, kMatrix, {}), hooked(rt, kMatrix, with);
++    CHECK(hooked.stats.hooks_applied == 1u && hooked.stats.code_bytes > plain.stats.code_bytes);
++    const auto real = [&] { return static_cast<float>(static_cast<int>(rng() % 20001u) - 10000) / 512.f; };
++    for (int i = 0; i < 2000; ++i) {
++        const bool wild = i % 4 == 3;
++        for (u32 &w : data) {
++            float f = real();
++            if (wild) switch (rng() % 24u) {
++                case 0: f = 0.f; break;
++                case 1: f = -0.f; break;
++                case 2: f = INFINITY; break;
++                case 3: f = NAN; break;
++                case 4: f *= 1e-39f; break;
++                case 5: f *= 1e30f; break;
++                default: break;
++            }
++            std::memcpy(&w, &f, 4);
++        }
++        data[3] = rng(); data[16 + 3] = rng();
++        // apart, in place over a, in place over b, and every overlap with a that the stub has to refuse
++        const u32 a = kData + 64u, b = kData + 256u;
++        const u32 dst = i % 5 == 0 ? a : i % 5 == 1 ? b : i % 5 == 2 ? a + 4u * (1u + rng() % 15u) : i % 5 == 3 ? a - 4u * (1u + rng() % 15u) : kData + 512u;
++        const Result reference = plain.run(false, data, dst, a, b);
++        CHECK(equal(plain.run(true, data, dst, a, b), reference, true));
++        CHECK(equal(hooked.run(true, data, dst, a, b), reference, true));
++    }
++}
+ } // namespace
+ 
+ int main() {
+@@ -161,6 +206,7 @@ int main() {
+ #endif
+     Runtime rt(0x02000000u);
+     block_hooks(rt);
++    affine(rt);
+     std::printf("arm aot block hooks: %s\n", failures == 0 ? "all ok" : "FAILED");
+     return failures != 0;
+ }

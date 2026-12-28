@@ -1,0 +1,251 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 12:09:19 -0500
+Subject: [PATCH 120/120] Kernel: a late frame does not sleep a fixed delay
+ before its flip
+
+A profile can name a sceKernelDelayThread call (by return address) that a game
+makes every frame. On the realtime clock the delay is skipped when it would end
+after the time the next flip is due anyway and no other thread is ready to run;
+the flip is still held until it is due, so the pace of the game is unchanged.
+late_delay_skip=0 turns it off.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt             |  2 +-
+ host/hle/hle_media.cpp     |  2 ++
+ host/hle/hle_threadman.cpp | 13 ++++++++--
+ host/kernel/kernel.cpp     | 10 ++++++++
+ host/kernel/kernel.hpp     | 12 +++++++++
+ host/profile.hpp           |  6 +++++
+ tests/kernel_tests.cpp     | 50 ++++++++++++++++++++++++++++++++++++++
+ 7 files changed, 92 insertions(+), 3 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 0007024..e93fd7a 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -941,7 +941,7 @@ if(PSPRECOMP_BUILD_TESTS)
+     target_link_libraries(portablekit_kernel_tests PRIVATE pk_runtime psprecomp_core ${CMAKE_DL_LIBS})
+     _portablekit_link_hle_extensions(portablekit_kernel_tests)
+     set_target_properties(portablekit_kernel_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+-    foreach(_scenario RANGE 0 20)
++    foreach(_scenario RANGE 0 22)
+         add_test(NAME portablekit_kernel_tests_${_scenario} COMMAND portablekit_kernel_tests ${_scenario})
+     endforeach()
+ endif()
+diff --git a/host/hle/hle_media.cpp b/host/hle/hle_media.cpp
+index cc5e69b..2c38055 100644
+--- a/host/hle/hle_media.cpp
++++ b/host/hle/hle_media.cpp
+@@ -1579,6 +1579,7 @@ void register_display_ctrl(HleRegistrar &hle) {
+             const std::uint64_t due = last_flip_us != 0u ? last_flip_us + limit_us : now;
+             if (now < due && !rt.stopped()) {
+                 last_flip_us = due;
++                kernel().set_next_flip_due(due + limit_us);
+                 kernel().delay_current(ctx, due - now, 0u);
+                 return;
+             }
+@@ -1591,6 +1592,7 @@ void register_display_ctrl(HleRegistrar &hle) {
+             static const bool catch_up = kernel().realtime() && portablekit::env("FRAME_NO_CATCHUP") == nullptr;
+             last_flip_us = (catch_up && now - due < 2u * limit_us) ? due : now;
+         }
++        kernel().set_next_flip_due(limit_us != 0u ? last_flip_us + limit_us : 0u);
+         kernel().finish(ctx, 0u);
+     });
+ 
+diff --git a/host/hle/hle_threadman.cpp b/host/hle/hle_threadman.cpp
+index 2f81da1..bb1222e 100644
+--- a/host/hle/hle_threadman.cpp
++++ b/host/hle/hle_threadman.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include "kernel/fixed_pool.hpp"
+ #include "kernel/message_pipe.hpp"
++#include "profile.hpp"
+ 
+ #include "psprecomp/common.hpp"
+ 
+@@ -167,8 +168,16 @@ void register_threads(HleRegistrar &hle) {
+         kernel().finish(ctx, 0u);
+     });
+ 
+-    const auto delay = [](Runtime &, AllegrexContext &ctx) { kernel().delay_current(ctx, arg(ctx, 0)); };
+-    hle.add("ThreadManForUser", "sceKernelDelayThread", delay);
++    hle.add("ThreadManForUser", "sceKernelDelayThread", [](Runtime &, AllegrexContext &ctx) {
++        // GameProfile::late_frame_delay_return: no nap in a frame that is already late.
++        static const std::uint32_t late_return = [] {
++            const char *text = portablekit::env("LATE_DELAY_SKIP");
++            return text != nullptr && text[0] == '0' ? 0u : portablekit::game().late_frame_delay_return;
++        }();
++        const std::uint32_t microseconds = arg(ctx, 0);
++        if (late_return != 0u && ctx.gpr[31] == late_return && kernel().skip_late_delay(ctx, microseconds)) return;
++        kernel().delay_current(ctx, microseconds);
++    });
+     // Another thread only: it keeps its state and simply is not run until
+     // sceKernelResumeThread.
+     hle.add("ThreadManForUser", "sceKernelSuspendThread", [](Runtime &, AllegrexContext &ctx) {
+diff --git a/host/kernel/kernel.cpp b/host/kernel/kernel.cpp
+index 37b796f..a06215c 100644
+--- a/host/kernel/kernel.cpp
++++ b/host/kernel/kernel.cpp
+@@ -731,6 +731,16 @@ void Kernel::delay_current(AllegrexContext &ctx, std::uint64_t microseconds, std
+     block(ctx, wait, result);
+ }
+ 
++bool Kernel::skip_late_delay(AllegrexContext &ctx, std::uint32_t us) {
++    // On the virtual clock a frame's work takes no time, so no frame is ever late.
++    if (clock_mode_ != ClockMode::Realtime || next_flip_due_us_ == 0u || now_us() + us <= next_flip_due_us_) return false;
++    if (interrupt_active_ || best_ready_thread() != nullptr) return false;
++    late_delays_skipped_.store(late_delays_skipped_.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
++    late_delay_us_.store(late_delay_us_.load(std::memory_order_relaxed) + us, std::memory_order_relaxed);
++    finish(ctx, 0u);
++    return true;
++}
++
+ void Kernel::wait_host(AllegrexContext &ctx, std::optional<std::uint64_t> timeout_us, HostWaitPoll poll, bool zero_time) {
+     // Already satisfied: no thread switch.
+     if (const auto result = poll(false)) {
+diff --git a/host/kernel/kernel.hpp b/host/kernel/kernel.hpp
+index 37e8f10..66b0b73 100644
+--- a/host/kernel/kernel.hpp
++++ b/host/kernel/kernel.hpp
+@@ -408,6 +408,16 @@ public:
+     }
+     // Kernel thread only. `in_vblank_hook`: called from a vblank hook (the count is incremented after the hooks ran).
+     void note_frame_boundary(bool in_vblank_hook) noexcept { frame_mark_vblank_ = vblank_count_ + (in_vblank_hook ? 1u : 0u); }
++    // When the flip hold (sceDisplaySetFrameBuf) lets the next flip through at the earliest, in emulated time; 0: no hold.
++    // Kernel thread only.
++    void set_next_flip_due(std::uint64_t due_us) noexcept { next_flip_due_us_ = due_us; }
++    [[nodiscard]] std::uint64_t next_flip_due_us() const noexcept { return next_flip_due_us_; }
++    // The running thread asks for a delay of `us` that only gives way to other threads (GameProfile::late_frame_delay_return).
++    // Ends the call at once and returns true when, on the realtime clock, sleeping would make the next flip later than it is
++    // due and no other thread, whatever its priority, is ready to use the time. Otherwise false: delay_current() as usual.
++    bool skip_late_delay(AllegrexContext &ctx, std::uint32_t us);
++    [[nodiscard]] std::uint32_t late_delays_skipped() const noexcept { return late_delays_skipped_.load(std::memory_order_relaxed); }
++    [[nodiscard]] std::uint32_t late_delay_us() const noexcept { return late_delay_us_.load(std::memory_order_relaxed); }
+     struct LateReleaseStats {
+         std::uint64_t released{};      // vblanks fired early
+         std::uint64_t saved_us{};      // sum of how much earlier than the grid they were
+@@ -798,6 +808,8 @@ private:
+     bool light_finish_{true};
+     std::uint64_t light_stale_us_{200u};
+     std::uint64_t last_timers_us_{};
++    std::uint64_t next_flip_due_us_{};
++    std::atomic<std::uint32_t> late_delays_skipped_{0u}, late_delay_us_{0u};   // written by the kernel thread only
+     std::uint64_t idle_spin_us_{};   // <prefix>_IDLE_SPIN_US: sleep to this long before the target, busy-wait the rest (0 = sleep all of it)
+     SceUID next_uid_{0x100};
+     SceUID current_uid_{};
+diff --git a/host/profile.hpp b/host/profile.hpp
+index 504792e..1452387 100644
+--- a/host/profile.hpp
++++ b/host/profile.hpp
+@@ -249,6 +249,12 @@ struct GameProfile {
+     // (poke guest memory) and to sample guest state. `flip` counts the guest's flips (1 for the first). Null: none.
+     void (*frame_hook)(psprecomp::Runtime &, std::uint64_t flip) = nullptr;
+ 
++    // A game may put a short sceKernelDelayThread in every frame to give way to its other threads, whether or not there is time
++    // for it. The delay that returns to this guest address comes back at once when sleeping would make the next flip later than
++    // the frame cap wants it and no other thread, of any priority, is ready to use the time. While a frame is on time nothing changes:
++    // the flip is held to the cap as before. 0: every delay is slept. <prefix>_LATE_DELAY_SKIP=0 turns it off.
++    std::uint32_t late_frame_delay_return = 0u;
++
+     // --- The game's camera and view ----------------------------------------
+     // Drives the game's own camera from what the player asks of it
+     // (camera/camera_input.hpp). Only a game knows where its camera lives and
+diff --git a/tests/kernel_tests.cpp b/tests/kernel_tests.cpp
+index e1d7256..ed4cf40 100644
+--- a/tests/kernel_tests.cpp
++++ b/tests/kernel_tests.cpp
+@@ -214,6 +214,19 @@ void stub_deliver(CorpusRuntime &, AllegrexContext &ctx) {
+     ret(ctx);
+ }
+ 
++// When the next flip is due: 0 = no flip hold, 1 = a second from now, 2 = now, so that any delay is too long.
++void stub_flip_due(CorpusRuntime &, AllegrexContext &ctx) {
++    const std::uint32_t how = arg(ctx, 0);
++    kernel().set_next_flip_due(how == 0u ? 0u : kernel().now_us() + (how == 1u ? 1000000u : 0u));
++    kernel().finish(ctx, 0u);
++    ret(ctx);
++}
++// The delay a game makes once a frame (GameProfile::late_frame_delay_return).
++void stub_frame_delay(CorpusRuntime &, AllegrexContext &ctx) {
++    if (!kernel().skip_late_delay(ctx, arg(ctx, 0))) kernel().delay_current(ctx, arg(ctx, 0));
++    ret(ctx);
++}
++
+ constexpr std::uint32_t kLog = 0x08800100u;
+ constexpr std::uint32_t kDelay = 0x08800104u;
+ constexpr std::uint32_t kStart = 0x08800108u;
+@@ -231,6 +244,8 @@ constexpr std::uint32_t kStartPauser = 0x08800138u;
+ constexpr std::uint32_t kHostSleep = 0x0880013Cu;
+ constexpr std::uint32_t kMark = 0x08800140u;
+ constexpr std::uint32_t kDeliver = 0x08800144u;
++constexpr std::uint32_t kFlipDue = 0x08800148u;
++constexpr std::uint32_t kFrameDelay = 0x0880014Cu;
+ 
+ // ---------------------------------------------------------------------------
+ // A tiny assembler.
+@@ -273,6 +288,8 @@ struct Code {
+     Code &host_sleep(std::uint32_t how, std::uint32_t jump_us) { li(4u, how); li(5u, jump_us); call(kHostSleep); return *this; }
+     Code &mark(std::uint32_t index) { li(4u, index); call(kMark); return *this; }
+     Code &deliver() { call(kDeliver); return *this; }
++    Code &flip_due(std::uint32_t how) { li(4u, how); call(kFlipDue); return *this; }
++    Code &frame_delay(std::uint32_t us) { li(4u, us); call(kFrameDelay); return *this; }
+     Code &set_v0(std::uint32_t value) { li(2u, value); return *this; }
+     Code &log_v0() { op(0x00022021u); call(kLog); return *this; }              // addu a0, zero, v0; log(a0)
+     Code &add_v0(std::uint32_t value) { op(i_type(0x09u, 2u, 2u, value)); return *this; }  // addiu v0, v0, value
+@@ -316,6 +333,8 @@ struct Fixture {
+         runtime.register_function(kHostSleep, &stub_host_sleep, "host_sleep");
+         runtime.register_function(kMark, &stub_mark, "mark");
+         runtime.register_function(kDeliver, &stub_deliver, "deliver");
++        runtime.register_function(kFlipDue, &stub_flip_due, "flip_due");
++        runtime.register_function(kFrameDelay, &stub_frame_delay, "frame_delay");
+         kernel().install(runtime, 0u, kImageEnd);
+     }
+ 
+@@ -694,6 +713,35 @@ void host_resume_unregistered() {
+     log_is({1u}, "no callback after a resume when none is registered");
+ }
+ 
++// A frame that is late does not sleep the game's fixed delay, unless a thread is waiting for the processor.
++void late_frame_delay_realtime() {
++    use_clock("realtime");
++    Fixture f;
++    const SceUID game = f.create("game", 0, 20u), worker = f.create("worker", 1, 30u);
++    install(f.runtime, 0, Code().mark(0u).flip_due(0u).frame_delay(3000u).mark(1u)          // no flip hold: slept
++                              .flip_due(1u).frame_delay(3000u).mark(2u)                     // on time: slept
++                              .flip_due(2u).frame_delay(4000000u).mark(3u).log(1u)          // late: at once
++                              .start(worker).flip_due(2u).frame_delay(3000u).log(2u)        // late, but the worker is ready: it runs
++                              .stop());
++    install(f.runtime, 1, Code().log(0xBu));
++    f.start(game);
++    f.run();
++    log_is({1u, 0xBu, 2u}, "a ready thread of lower priority gets the delay");
++    check(g_marks[1] - g_marks[0] >= 3000u, "without a flip hold the delay is slept");
++    check(g_marks[2] - g_marks[1] >= 3000u, "in time for the flip the delay is slept");
++    check(g_marks[3] - g_marks[2] < 4000000u, "a late frame does not sleep it");
++    check(kernel().late_delays_skipped() == 1u && kernel().late_delay_us() == 4000000u, "one delay was skipped and counted");
++}
++void late_frame_delay_virtual() {
++    use_clock("virtual");
++    Fixture f;
++    const SceUID game = f.create("game", 0, 20u);
++    install(f.runtime, 0, Code().mark(0u).flip_due(2u).frame_delay(3000u).mark(1u).stop());
++    f.start(game);
++    f.run();
++    check(g_marks[1] - g_marks[0] >= 3000u && kernel().late_delays_skipped() == 0u, "on the virtual clock every delay is slept");
++}
++
+ struct Scenario {
+     const char *name;
+     void (*run)();
+@@ -721,6 +769,8 @@ const Scenario kScenarios[] = {
+     {"host sleep: no note (control)", &host_sleep_no_note},
+     {"host resume reaches the power callbacks", &host_resume_power_callback},
+     {"host resume with no power callback", &host_resume_unregistered},
++    {"late frame delay, realtime clock", &late_frame_delay_realtime},
++    {"late frame delay, virtual clock", &late_frame_delay_virtual},
+ };
+ constexpr std::size_t kScenarioCount = sizeof(kScenarios) / sizeof(kScenarios[0]);
+ 
