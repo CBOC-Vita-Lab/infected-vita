@@ -515,7 +515,7 @@ int main(int, char**) {
                 // it draws at most every 150 ms, whatever the call rate.
                 if (!compile_phase) {
                     compile_phase = true;
-                    app::ui::loading_phase("Compiling for your Vita", 0.16f, 0.86f, true, 0.0f, "First start only. The result is saved for the next time.");
+                    app::ui::loading_phase("Compiling for your Vita", 0.16f, 0.86f, true, 0.0f, "Once after installing or updating. The result is saved for the next time.");
                 }
                 if (total <= 1u) {
                     app::ui::loading_progress(0.01f, "Analysing the game's code");

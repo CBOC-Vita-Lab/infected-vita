@@ -1,0 +1,13 @@
+The census is off by default since a later engine change; the test still expects it in its first run.
+Applied by ci.yml's engine-tests job only. Delete this file once the line is part of patches/portablekit.
+
+--- a/tests/gl_synthetic_tests.cpp
++++ b/tests/gl_synthetic_tests.cpp
+@@ -76,6 +76,7 @@
+     GlSettings settings = renderer.settings();
+     settings.display_scale = 1u;
+     settings.blend_elide = blend_elide;
++    settings.alpha_census = blend_elide;      // off by default; the census checks below read the first run
+     settings.target_precreate = precreate;
+     settings.through_depth = true;
+     renderer.set_settings(settings);

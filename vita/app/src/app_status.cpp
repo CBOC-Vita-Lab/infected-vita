@@ -341,12 +341,12 @@ void report(const char* why) {
     char line[1300];
     snprintf(line, sizeof(line),
              "[stat] %s t=%.0fs flips=%llu(+%llu) presented=%llu(+%llu) frame=%.1fms ge=%s%.0f%% | ms/frame guest=%.1f hle=%s gewalk=%.1f (vertex=%.1f) glsubmit=%.1f present=%.1f "
-             "decode=%.1f audio=%.1f io=%.1f idle=%.1f (gesync=%.1f flipwait=%.1f) | splitwait=%.1f walkidle=%.1f glidle=%.1f | draws/f=%u gl_draws/f=%u | switches/s=%.0f calls/f lean=%.0f interp=%.0f hle=%.0f | audio q=%u underruns=%llu(+%llu) snd fill=%llu silent=%llu lost=%llu rst=%llu over=%llu lead=%lld ppm=%d | skip=%llu catchup=%d lag=%.1fms",
+             "decode=%.1f decode_bg=%.1f audio=%.1f io=%.1f idle=%.1f (gesync=%.1f flipwait=%.1f) | splitwait=%.1f walkidle=%.1f glidle=%.1f | draws/f=%u gl_draws/f=%u | switches/s=%.0f calls/f lean=%.0f interp=%.0f hle=%.0f | audio q=%u underruns=%llu(+%llu) snd fill=%llu silent=%llu lost=%llu rst=%llu over=%llu lead=%lld ppm=%d | skip=%llu catchup=%d lag=%.1fms",
              why, now.t_us / 1e6, (unsigned long long)now.flips, (unsigned long long)df, (unsigned long long)now.presented,
              (unsigned long long)(now.presented - g_last.presented), frame_ms, ge_label,
              frame_ms > 0 ? 100.0 * (split_on ? gl_busy_ms : ge_busy_ms) / frame_ms : 0.0, guest < 0 ? 0.0 : guest,
              cfg_bool("stats_hle", false) ? "on" : "off", gewalk < 0 ? 0.0 : gewalk, ms[phase::GeVertex], ms[phase::GlSubmit], ms[phase::Present],
-             ms[phase::Decode] + ms[phase::DecodeBg],
+             ms[phase::Decode], ms[phase::DecodeBg],   // decode= is the game thread's; decode_bg= is decoded ahead on another core
              ms[phase::Audio], ms[phase::IsoRead], ms[phase::Idle], ms[phase::GeSync], ms[phase::FlipWait], ms[phase::SplitWait], ms[phase::WalkIdle], ms[phase::GlIdle], draws_pf, gl_pf, (now.switches - g_last.switches) / dt,
              (now.lean_calls - g_last.lean_calls) / frames, (now.interp_calls - g_last.interp_calls) / frames, (now.hle_calls - g_last.hle_calls) / frames,
              plat::audio_is_open() ? (unsigned)plat::audio_queued_frames() : 0u, (unsigned long long)now.underruns,
