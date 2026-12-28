@@ -127,8 +127,8 @@ const GameProfile &game() {
         .adhoc_product_code = "ULUS10054",
         .patch_loaded_image = &patch_image,
         .frame_hook = &infected::tuning_frame,
-        .frame_vblanks = 2,
         .late_frame_delay_return = 0x0890CC10u,   // once a frame: 300 us for each vblank since the last frame, three at most
+        .frame_vblanks = 2,
         .system_language = 1u,
         .confirm_button = 1u,
     };
