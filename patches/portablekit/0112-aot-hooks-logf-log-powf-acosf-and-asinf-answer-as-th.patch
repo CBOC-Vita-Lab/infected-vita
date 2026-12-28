@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 12:11:18 -0500
+Subject: [PATCH 112/116] aot hooks: logf, log, powf, acosf and asinf answer as
+ the PSP's libm does outside their domain
+
+The host's functions give NaN for the logarithm of a negative number, a negative base with a fraction as the exponent and |x| > 1; the
+SDK's code gives -inf, 0 and 0. A NaN spreads through everything computed from it.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/arm_aot_hooks.cpp | 15 ++++++++++-----
+ 1 file changed, 10 insertions(+), 5 deletions(-)
+
+diff --git a/src/arm_aot_hooks.cpp b/src/arm_aot_hooks.cpp
+index 6610b68..1d85c6a 100644
+--- a/src/arm_aot_hooks.cpp
++++ b/src/arm_aot_hooks.cpp
+@@ -1500,10 +1500,14 @@ float aot_hook_tanf(float x) {
+ 
+ float aot_hook_atan2f(float y, float x) { return std::atan2(y, x); }
+ float aot_hook_atanf(float x) { return std::atan(x); }
+-float aot_hook_logf(float x) { return std::log(x); }
+-float aot_hook_powf(float x, float y) { return std::pow(x, y); }
+-float aot_hook_acosf(float x) { return std::acos(x); }
+-float aot_hook_asinf(float x) { return std::asin(x); }
++// Outside the domain the PSP SDK's libm answers -inf (logarithms) or 0 (powf, acosf, asinf), not NaN. A NaN argument gives NaN.
++float aot_hook_logf(float x) { return x < 0.0f ? -std::numeric_limits<float>::infinity() : std::log(x); }
++float aot_hook_powf(float x, float y) {
++    if (x < 0.0f && std::isfinite(x) && std::isfinite(y) && y != std::trunc(y)) return 0.0f;
++    return std::pow(x, y);
++}
++float aot_hook_acosf(float x) { return std::fabs(x) > 1.0f ? 0.0f : std::acos(x); }
++float aot_hook_asinf(float x) { return std::fabs(x) > 1.0f ? 0.0f : std::asin(x); }
+ float aot_hook_floorf(float x) {
+     const std::uint32_t bits = std::bit_cast<std::uint32_t>(x);
+     const std::uint32_t abs_bits = bits & 0x7FFFFFFFu;
+@@ -1521,7 +1525,8 @@ std::uint64_t aot_hook_pow(std::uint32_t a0, std::uint32_t a1,
+ }
+ 
+ std::uint64_t aot_hook_log(std::uint32_t a0, std::uint32_t a1) {
+-    return d2u(std::log(u2d(a0, a1)));
++    const double x = u2d(a0, a1);
++    return d2u(x < 0.0 ? -std::numeric_limits<double>::infinity() : std::log(x));
+ }
+ 
+ std::uint64_t aot_hook_exp(std::uint32_t a0, std::uint32_t a1) {

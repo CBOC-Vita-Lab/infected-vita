@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 12:11:19 -0500
+Subject: [PATCH 114/116] aot: a write in the slot of a likely branch does not
+ make the compare result dead
+
+The slot runs only when the branch is taken. The fused compare and branch left out the result, and the path that falls through read
+the register's (or the FPU condition's) old value.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/arm_aot.cpp | 16 +++++++++-------
+ 1 file changed, 9 insertions(+), 7 deletions(-)
+
+diff --git a/src/arm_aot.cpp b/src/arm_aot.cpp
+index 226b465..0346773 100644
+--- a/src/arm_aot.cpp
++++ b/src/arm_aot.cpp
+@@ -2550,7 +2550,9 @@ private:
+         const std::uint32_t reg_mask = 1u << mips_reg;
+         const DecodedInstruction slot = decode_at(slot_pc);
+         if ((insn_gpr_reads(slot) & reg_mask) != 0u) return false;
+-        if ((insn_gpr_writes(slot) & reg_mask) != 0u) return true;
++        // A likely branch skips its slot when it is not taken: a write there covers the taken path only.
++        const bool slot_kills = (insn_gpr_writes(slot) & reg_mask) != 0u;
++        if (slot_kills && !is_likely_branch(decode_at(branch_pc).kind)) return true;
+ 
+         auto dead_along = [&](std::uint32_t start_pc) -> bool {
+             std::uint32_t cur = start_pc;
+@@ -2564,7 +2566,7 @@ private:
+             }
+             return false;
+         };
+-        return dead_along(taken_pc) && dead_along(branch_pc + 8u);
++        return (slot_kills || dead_along(taken_pc)) && dead_along(branch_pc + 8u);
+     }
+ 
+     [[nodiscard]] std::pair<Reg, std::int32_t> prepare_mem_addr(std::uint8_t base_reg, std::int32_t imm,
+@@ -2763,10 +2765,10 @@ private:
+                                                      std::uint32_t taken_pc) const {
+         const DecodedInstruction slot = decode_at(slot_pc);
+         if (slot.kind == OpcodeKind::Cfc1 || slot.kind == OpcodeKind::CvtWS) return false;
+-        if (slot.kind == OpcodeKind::FpuCompare ||
+-            (slot.kind == OpcodeKind::Ctc1 && slot.rd == 31u)) {
+-            return true;
+-        }
++        // As above: in the slot of a likely branch the overwrite covers the taken path only.
++        const bool slot_kills = slot.kind == OpcodeKind::FpuCompare ||
++                                (slot.kind == OpcodeKind::Ctc1 && slot.rd == 31u);
++        if (slot_kills && !is_likely_branch(decode_at(b_pc).kind)) return true;
+ 
+         // Bounded BFS over local CFG (up to 10 worklist entries): proves deadness across short loops & merges
+         // (e.g. frustum culling loops) while treating `jal`/`jr $ra` as killing caller-saved fcr31 CC bit 23!
+@@ -2783,7 +2785,7 @@ private:
+             worklist[wlen++] = p;
+             return true;
+         };
+-        if (!push_pc(taken_pc) || !push_pc(b_pc + 8u)) return false;
++        if ((!slot_kills && !push_pc(taken_pc)) || !push_pc(b_pc + 8u)) return false;
+ 
+         std::size_t wi = 0u;
+         while (wi < wlen) {
