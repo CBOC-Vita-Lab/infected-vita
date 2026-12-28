@@ -97,7 +97,8 @@ jobs:
         run: vita/scripts/check_shader_pack.sh third_party/PortableKit
 
   engine-tests:
-    # PortableKit's own tests (with the GL renderer on Mesa) and, where the tree has them, the ARM code tests under qemu.
+    # PortableKit's own tests (with the GL renderer on Mesa; the AOT compiler against the interpreter needs the ARM compiler and
+    # qemu-arm) and, where the tree has them, the port's own ARM code tests.
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -106,27 +107,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Tools
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ninja-build ccache libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri zlib1g-dev g++-arm-linux-gnueabihf qemu-user
+        run: .github/scripts/apt-install.sh ninja-build ccache libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri zlib1g-dev g++-arm-linux-gnueabihf qemu-user
       - uses: actions/cache@v4
         with:
           path: ~/.cache/ccache
           key: ccache-pk-v1-${{ github.sha }}
           restore-keys: ccache-pk-v1-
       - run: scripts/get-portablekit.sh
-      - name: Test-only fixes that are not in patches/portablekit yet
-        run: |
-          for p in "$GITHUB_WORKSPACE"/.github/engine-test-fixes/*.patch; do
-            [ -f "$p" ] || continue
-            # the engine's own patches may carry the same fix in other words: then the census is already enabled
-            if grep -q 'settings.alpha_census' third_party/PortableKit/tests/gl_synthetic_tests.cpp; then
-              echo "::warning title=Engine test fix no longer needed::delete .github/engine-test-fixes/${p##*/}"
-            else
-              git -C third_party/PortableKit apply "$p"
-              echo "::warning title=Engine test fix applied in CI only::${p##*/} belongs in patches/portablekit"
-            fi
-          done
       - name: Build
         env:
           CCACHE_DIR: /home/runner/.cache/ccache
@@ -142,8 +129,3 @@ jobs:
       - name: Port code on ARM (port/tests)
         if: hashFiles('port/tests/run.sh') != ''
         run: port/tests/run.sh third_party/PortableKit
-      - name: AOT compiler against the interpreter (tools/aot-diff)
-        if: hashFiles('tools/aot-diff/run.sh') != ''
-        run: |
-          tools/aot-diff/run.sh build third_party/PortableKit build/aot-diff
-          for mode in int flow vfpu vfpu2; do tools/aot-diff/run.sh test build/aot-diff build/aot-diff "1 2" "$mode"; done
