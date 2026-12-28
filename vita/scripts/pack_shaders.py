@@ -182,6 +182,16 @@ def verify_pack(pack_file: Path, src_dir: Path | None = None) -> int:
     return len(entries)
 
 
+def unpack_pack(pack_file: Path, out_dir: Path) -> int:
+    """The reverse of pack_shaders: writes v3/{v,f}/XX/<hash>.gxp (the layout vitaGL's loose cache has)."""
+    entries = load_pack(pack_file)
+    for kind, h64, data in entries:
+        p = out_dir / "v3" / ("f" if kind else "v") / f"{h64 >> 56:02X}" / f"{h64:016X}.gxp"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+    return len(entries)
+
+
 def run_selftest() -> None:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
@@ -204,6 +214,9 @@ def run_selftest() -> None:
         assert lookup_entry(loaded, 1, 0xFEDCBA9876543210) == samples["v3/f/FE/FEDCBA9876543210.gxp"]
         assert lookup_entry(loaded, 1, 0x0000000000000042) == samples["v3/f/00/0000000000000042.gxp"]
         assert lookup_entry(loaded, 0, 0xDEADBEEF) is None
+        assert unpack_pack(out, root / "back") == 3
+        assert pack_shaders(root / "back", root / "again.vgxpack") == 3
+        assert (root / "again.vgxpack").read_bytes() == out.read_bytes()
     print("pack_shaders selftest OK")
 
 
@@ -211,12 +224,18 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Pack vitaGL shader_cache into VGXPACK1 binary.")
     ap.add_argument("--verify", action="store_true", help="verify PACK_FILE [SRC_DIR]")
     ap.add_argument("--list", action="store_true", help="list entries in PACK_FILE")
+    ap.add_argument("--unpack", action="store_true", help="unpack PACK_FILE OUT_DIR")
     ap.add_argument("--selftest", action="store_true", help="run built-in self-test")
     ap.add_argument("args", nargs="*")
     ns = ap.parse_args()
 
     if ns.selftest:
         run_selftest()
+        return 0
+    if ns.unpack:
+        if len(ns.args) != 2:
+            ap.error("--unpack requires PACK_FILE OUT_DIR")
+        print(f"unpacked {unpack_pack(Path(ns.args[0]), Path(ns.args[1]))} shaders -> {ns.args[1]}")
         return 0
     if ns.list:
         if len(ns.args) != 1:

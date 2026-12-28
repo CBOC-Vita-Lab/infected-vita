@@ -63,6 +63,9 @@ do_target() {
   [ -d "$PK/include/psprecomp" ] || { echo "no PortableKit in $PK: run scripts/get-portablekit.sh" >&2; exit 1; }
   [ -n "$TEXTPAD" ] || TEXTPAD=$(tr -d '[:space:]' < "$HERE/text-pad.txt")
   export VITASDK=$SDK VITA_SYSROOT=$SYSROOT
+  # the committed profile and section order, unless others are given (the application's objects pick them up in build.sh)
+  [ -n "$ORDER_LD" ] || { [ ! -f "$REPO/vita/app/pgo/order.ld" ] || ORDER_LD=$REPO/vita/app/pgo/order.ld; }
+  [ -n "$PGO_DIR" ] || { ! compgen -G "$REPO/vita/app/pgo/lean/*.gcda" >/dev/null || PGO_DIR=$REPO/vita/app/pgo/lean; }
   WORK=${WORK:-$OUT.work}; mkdir -p "$WORK"; WORK=$(abspath "$WORK")
   STRIP_TOOL=${STRIP:-$SDK/bin/arm-vita-eabi-strip}     # strips ARM objects (the host strip may not know ARM)
 
@@ -72,8 +75,10 @@ do_target() {
     printf 'void (*const g_lean_entry[1])(void) = {0};\nconst unsigned g_lean_entry_count = 0;\n' > "$WORK/stub/stub.c"
     "$SDK/bin/arm-vita-eabi-gcc" -c "$WORK/stub/stub.c" -o "$WORK/stub/stub.o"
     rm -f "$WORK/stub/liblean_stub_lto.a"; "$SDK/bin/arm-vita-eabi-ar" rcs "$WORK/stub/liblean_stub_lto.a" "$WORK/stub/stub.o"
-    # same source paths in every build of the kit: the prefix map keeps the repository and work folder out of assert strings
-    CFLAGS="-ffile-prefix-map=$REPO=/src -ffile-prefix-map=$WORK=/build" CXXFLAGS="-ffile-prefix-map=$REPO=/src -ffile-prefix-map=$WORK=/build" \
+    # same source paths in every build of the kit: the prefix maps keep the repository and work folder out of assert strings and debug
+    # data (not -ffile-prefix-map, which would also rename the files of the committed profile)
+    maps="-fmacro-prefix-map=$REPO=/src -fmacro-prefix-map=$WORK=/build -fdebug-prefix-map=$REPO=/src -fdebug-prefix-map=$WORK=/build"
+    CFLAGS="$maps" CXXFLAGS="$maps" \
       "$REPO/vita/app/build.sh" --lean-lib "$WORK/stub/liblean_stub_lto.a" --portablekit "$PK" --outdir "$WORK/build" --dist "$WORK/dist" \
         ${SHADER_CACHE:+--shader-cache "$SHADER_CACHE"}
     BUILD=$WORK/build
