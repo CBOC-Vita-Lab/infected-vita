@@ -550,7 +550,12 @@ int main(int, char**) {
         }
         app::ui::boot_progress(-1.0f, "");
         g_aot_program.install_into_exec();
-        plat::logf("[aot] loaded_from_cache=%d functions_compiled=%u inlined=%u jump_tables_recovered=%u hooks_applied=%u block_hooks=%u/%u vfpu_fast=%u vfpu_fallback=%u code_bytes=%u rx_base=0x%08X total_ms=%u",
+        if (aot_stats.loaded_from_cache)   // the counters below are of a compile; code from the cache has the same hooks ("[native] installed:")
+            plat::logf("[aot] loaded_from_cache=1 functions_compiled=%u code_bytes=%u rx_base=0x%08X total_ms=%u",
+                       (unsigned)aot_stats.functions_compiled, (unsigned)aot_stats.code_bytes,
+                       (unsigned)reinterpret_cast<std::uintptr_t>(g_aot_program.code_base()), (unsigned)aot_stats.total_ms);
+        else
+            plat::logf("[aot] loaded_from_cache=%d functions_compiled=%u inlined=%u jump_tables_recovered=%u hooks_applied=%u block_hooks=%u/%u vfpu_fast=%u vfpu_fallback=%u code_bytes=%u rx_base=0x%08X total_ms=%u",
                    aot_stats.loaded_from_cache ? 1 : 0,
                    (unsigned)aot_stats.functions_compiled,
                    (unsigned)aot_stats.functions_inlined_sites,
