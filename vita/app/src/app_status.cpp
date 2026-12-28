@@ -415,10 +415,10 @@ void report(const char* why) {
         const plat::PowerStats ps = plat::power_stats();
         const plat::Core3Stats c3 = plat::core3_stats();
         plat::logf("[stab] audio underruns=%llu(%llu frames) cushion=%llu fades=%u pump_late=%u port_reopens=%u(fail %u) | log %s queued=%llu dropped=%llu maxq=%u | "
-                   "stdio locked=%llu opens=%llu wait<=%uus openhold<=%uus | iso reopens=%llu(fail %llu) | power ticks=%llu suspends=%u resumes=%u clock_after=%dMHz | core3 tries=%d late=%u moved=%u",
+                   "stdio locked=%llu opens=%llu wait<=%uus openhold<=%uus timeouts=%u | iso reopens=%llu(fail %llu) | power ticks=%llu suspends=%u resumes=%u clock_after=%dMHz | core3 tries=%d late=%u moved=%u",
                    (unsigned long long)snd.underruns, (unsigned long long)snd.underrun_frames, (unsigned long long)snd.cushion, as.fades, as.late_periods,
                    as.port_reopens, as.port_reopen_failures, ls.async ? "async" : "sync", (unsigned long long)ls.queued, (unsigned long long)ls.dropped,
-                   ls.max_depth, (unsigned long long)sl.locked_calls, (unsigned long long)sl.open_calls, sl.max_wait_us, sl.max_hold_open_us,
+                   ls.max_depth, (unsigned long long)sl.locked_calls, (unsigned long long)sl.open_calls, sl.max_wait_us, sl.max_hold_open_us, sl.lock_timeouts,
                    (unsigned long long)portablekit::IsoImage::reopen_total(), (unsigned long long)portablekit::IsoImage::reopen_failed_total(),
                    (unsigned long long)plat::power_tick_count(), ps.suspends, ps.resumes, ps.mhz_after_resume, c3.probe_tries, c3.late_periods, c3.threads_moved);
         InfectedArenaStats arena{};

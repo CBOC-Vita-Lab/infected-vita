@@ -34,8 +34,9 @@ namespace {
 
 // A recursive lock made of a light-weight mutex and the owner's thread id (libc calls that are themselves wrapped, such as
 // assert's fprintf, may nest). Created on first use: stdio is used before main() runs.
-// Uses priority-ordered waiters (SCE_KERNEL_ATTR_THREAD_PRIO) and a bounded 3-second timeout so a thread that crashes
-// while holding the lock can never deadlock app_fatal / crash logging.
+// Uses priority-ordered waiters (SCE_KERNEL_ATTR_THREAD_PRIO). A waiter looks every 3 seconds: it gives up only when the
+// holder has ended (or a fatal error is being reported), so a dead thread can never deadlock app_fatal / crash logging
+// and a slow one (a stalled memory card) is waited for.
 constexpr SceUInt kStdioLockTimeoutUs = 3000000u;
 alignas(8) SceKernelLwMutexWork g_mtx;
 std::atomic<int> g_state{0};   // 0 not made, 1 being made, 2 ready, 3 could not be made (no locking then)
@@ -65,10 +66,17 @@ bool ready() {
 
 bool lock_bounded() {
     if (sceKernelTryLockLwMutex(&g_mtx, 1) >= 0) return true;
-    SceUInt timeout = kStdioLockTimeoutUs;
-    if (sceKernelLockLwMutex(&g_mtx, 1, &timeout) >= 0) return true;
-    g_lock_timeouts.fetch_add(1, std::memory_order_relaxed);
-    return false;
+    for (;;) {
+        SceUInt timeout = kStdioLockTimeoutUs;
+        if (sceKernelLockLwMutex(&g_mtx, 1, &timeout) >= 0) return true;
+        g_lock_timeouts.fetch_add(1, std::memory_order_relaxed);
+        if (g_fatal_bypass.load(std::memory_order_acquire)) return false;
+        const int owner = g_owner.load(std::memory_order_acquire);
+        if (owner == 0) continue;   // changing hands
+        SceKernelThreadInfo info{};
+        info.size = sizeof(info);
+        if (sceKernelGetThreadInfo(owner, &info) < 0 || (info.status & (SCE_THREAD_DORMANT | SCE_THREAD_DEAD)) != 0) return false;
+    }
 }
 
 struct Guard {
@@ -164,6 +172,7 @@ StdioLockStats stdio_lock_stats() {
     s.open_calls = g_opens.load();
     s.max_wait_us = g_max_wait.load();
     s.max_hold_open_us = g_max_hold_open.load();
+    s.lock_timeouts = g_lock_timeouts.load();
     return s;
 }
 
