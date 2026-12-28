@@ -42,7 +42,7 @@ endif()
 set(VITA_ATTRIBUTE2 "12" CACHE STRING "param.sfo ATTRIBUTE2 (extended memory mode); 0 = retail memory")
 set(VITA_TITLEID "INFC00001" CACHE STRING "title id")
 set(VITA_APP_NAME "Infected" CACHE STRING "bubble name")
-set(VITA_VERSION "02.11" CACHE STRING "version ##.##")
+set(VITA_VERSION "02.20" CACHE STRING "version ##.##")
 set(LIVEAREA_DIR "${CMAKE_BINARY_DIR}/livearea" CACHE PATH "generated LiveArea tree (contains sce_sys/)")
 set(RETROFLOW_DIR "${CMAKE_BINARY_DIR}/retroflow" CACHE PATH "RetroFlow pictures (COVERS/Homebrew/<id>.png, BACKGROUNDS/Homebrew/<id>.png); the app copies them to ux0:data/RetroFlow/ on its first start when RetroFlow is installed")
 set(NEWLIB_HEAP_MIB "144" CACHE STRING "_newlib_heap_size_user in MiB (includes 22 MiB rend_arena carved inside VGL_MEM_EXTERNAL; see src/app_memory.cpp)")
@@ -229,6 +229,12 @@ set(APP_SOURCES
   src/vita_pgo_rt.cpp
   src/vita_exit_trace.cpp
   src/text_pad.cpp)
+if(INFECTED_AOT_ONLY)
+  list(APPEND APP_SOURCES src/kubridge_guard.cpp)
+  set_source_files_properties(
+    src/kubridge_guard.cpp
+    PROPERTIES COMPILE_OPTIONS "-fno-exceptions;-fno-unwind-tables;-fno-asynchronous-unwind-tables")
+endif()
 set_source_files_properties(
   src/vita_aeabi_memops.S
   PROPERTIES COMPILE_OPTIONS "-mthumb;-mcpu=cortex-a9")
@@ -429,14 +435,15 @@ target_link_options(infected PRIVATE "LINKER:-u,pthread_cancel" "LINKER:-u,pthre
   "LINKER:-u,pthread_mutex_lock" "LINKER:-u,pthread_mutex_trylock" "LINKER:-u,pthread_mutex_unlock"
   "LINKER:-u,pthread_cond_init" "LINKER:-u,pthread_cond_destroy" "LINKER:-u,pthread_create" "LINKER:-u,pthread_join"
   "LINKER:-u,pthread_detach" "LINKER:-u,pthread_equal" "LINKER:-u,pthread_self" "LINKER:-u,sched_yield"
-  "LINKER:-u,pthread_mutexattr_init" "LINKER:-u,pthread_mutexattr_settype" "LINKER:-u,pthread_mutexattr_destroy")
+  "LINKER:-u,pthread_mutexattr_init" "LINKER:-u,pthread_mutexattr_settype" "LINKER:-u,pthread_mutexattr_destroy"
+  "LINKER:-u,pthread_rwlock_rdlock" "LINKER:-u,pthread_rwlock_wrlock" "LINKER:-u,pthread_rwlock_unlock")
 # One lock around the stdio calls that write and the ones that open and close files (src/app_stdio_lock.cpp), plus
 # Wave 1 fast-TLS (vita_fasttls.c), 2-owner Core 2/Core 1 slab arena (vita_rend_arena.cpp), Cortex-A9 NEON memops
 # (vita_neon_memops.cpp), and VitaSDK runtime fixes (vita_runtime_fixes.cpp).
 target_link_options(infected PRIVATE
   "LINKER:--wrap,printf" "LINKER:--wrap,vprintf" "LINKER:--wrap,puts" "LINKER:--wrap,putchar" "LINKER:--wrap,fprintf"
   "LINKER:--wrap,vfprintf" "LINKER:--wrap,fputs" "LINKER:--wrap,fputc" "LINKER:--wrap,putc" "LINKER:--wrap,fwrite"
-  "LINKER:--wrap,fflush" "LINKER:--wrap,fopen" "LINKER:--wrap,freopen" "LINKER:--wrap,fdopen" "LINKER:--wrap,fclose"
+  "LINKER:--wrap,fflush" "LINKER:--wrap,fopen" "LINKER:--wrap,freopen" "LINKER:--wrap,fdopen" "LINKER:--wrap,tmpfile" "LINKER:--wrap,fclose"
   "LINKER:--wrap,__getreent" "LINKER:--wrap,pte_osTlsGetValue" "LINKER:--wrap,__emutls_get_address"
   "LINKER:--wrap,malloc" "LINKER:--wrap,free" "LINKER:--wrap,_free_r" "LINKER:--wrap,realloc" "LINKER:--wrap,_realloc_r" "LINKER:--wrap,calloc" "LINKER:--wrap,malloc_usable_size" "LINKER:--wrap,setvbuf"
   "LINKER:--wrap,memcpy" "LINKER:--wrap,memmove" "LINKER:--wrap,memset"
@@ -521,6 +528,14 @@ subprocess.check_call([ranlib_bin, stub_lib])
   add_custom_target(kubridge_stub_gen DEPENDS "${KUBRIDGE_STUB_LIB}")
   add_dependencies(infected kubridge_stub_gen)
   set(_kubridge_link_libs "${KUBRIDGE_STUB_LIB}")
+  target_link_options(infected PRIVATE
+    "LINKER:--wrap,kuKernelFlushCaches"
+    "LINKER:--wrap,kuKernelRegisterExceptionHandler"
+    "LINKER:--wrap,kuKernelReleaseExceptionHandler"
+    "LINKER:--wrap,kuPowerGetSysClockFrequency"
+    "LINKER:--wrap,kuKernelAllocMemBlock"
+    "LINKER:--wrap,kuKernelCpuUnrestrictedMemcpy"
+    "LINKER:--wrap,kuKernelMemProtect")
 endif()
 
 target_link_libraries(infected PRIVATE

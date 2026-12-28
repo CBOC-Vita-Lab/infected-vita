@@ -47,6 +47,8 @@
 #include "platform.h"
 #include "perf/fast_clock.hpp"
 
+extern "C" unsigned infected_resume_generation(void) __attribute__((weak));
+
 namespace app {
 namespace {
 
@@ -55,13 +57,30 @@ using portablekit::movie::HwResult;
 using portablekit::movie::Picture;
 
 constexpr uint32_t kMiB = 1024u * 1024u;
-constexpr uint32_t kMaxWidth = 960u, kMaxHeight = 544u;   // what the console's decoder is asked for here (PSP movies are 480 x 272)
-constexpr uint32_t kEsBytes = 1u * kMiB;                  // a PSP access unit is a few KiB to some ten KiB
+constexpr uint32_t kMaxWidth = 960u, kMaxHeight = 544u;   // what the console's decoder is asked for here (PSP movies are <= 480 x 272)
+constexpr uint32_t kEsBytes = 512u * 1024u;               // a PSP access unit is a few KiB to some ten KiB (1 MiB total io block for 480x272)
+constexpr uint32_t kFallbackEsBytes = 256u * 1024u;       // used under phycont memory pressure (fits 960x544 in 1 MiB)
+
+// Lock-free runtime mirrors updated by movie_hwdec_install() on the UI/boot thread so decode workers
+// never touch app_config's unsynchronized std::map.
+std::atomic<bool> g_hwdec_enabled{false};
+std::atomic<bool> g_hwdec_dma{true};
+std::atomic<bool> g_game_movie_active{false};
 
 // The chroma plane order the decoder is assumed to write: false = U then V (NV12), the order sceAvPlayer's pictures have.
 // The self-check of the framework flips it when the first movie shows the decoder writes V first.
 std::atomic<bool> g_swap_chroma{false};
 std::atomic<bool> g_swap_init{false};
+
+unsigned current_resume_gen() noexcept {
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Waddress"
+    if (infected_resume_generation != nullptr) {
+        return infected_resume_generation();
+    }
+#pragma GCC diagnostic pop
+    return 0u;
+}
 
 struct Block {
     SceUID uid{-1};
@@ -70,6 +89,12 @@ struct Block {
 };
 
 bool alloc_block(const char* name, uint32_t bytes, Block& out, std::string& error) {
+    if (bytes == 0u || bytes > 64u * kMiB) {
+        char text[96];
+        snprintf(text, sizeof(text), "invalid block size for %s (%u bytes)", name, (unsigned)bytes);
+        error = text;
+        return false;
+    }
     const uint32_t size = (bytes + kMiB - 1u) & ~(kMiB - 1u);   // phycont blocks are 1 MiB granular
     const SceUID uid = sceKernelAllocMemBlock(name, SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW, size, nullptr);
     if (uid < 0) {
@@ -112,8 +137,16 @@ struct Bits {
         return v;
     }
     uint32_t ue() {
+        if (pos >= n * 8u) {
+            pos = n * 8u + 1u;
+            return 0u;
+        }
         int zeros = 0;
-        while (zeros < 32 && pos < n * 8u && u(1) == 0u) ++zeros;
+        while (zeros < 31 && pos < n * 8u && u(1) == 0u) ++zeros;
+        if (zeros >= 31) {
+            pos = n * 8u + 1u;
+            return 0u;
+        }
         return zeros == 0 ? 0u : ((1u << zeros) - 1u + u(zeros));
     }
     int32_t se() {
@@ -125,13 +158,16 @@ struct Bits {
 
 // `nal` starts at the NAL header byte. False for anything the decoder is not asked to take (field pictures, scaling lists, 4:2:2 ...).
 bool parse_sps(const uint8_t* nal, size_t size, Sps& sps, std::string& why) {
-    if (size < 5u) { why = "short SPS"; return false; }
+    if (nal == nullptr || size < 5u) { why = "short SPS"; return false; }
+    if ((nal[0] & 0x9Fu) != 7u) { why = "not SPS NAL"; return false; }
+    sps = Sps{};
     std::vector<uint8_t> rbsp;   // without emulation prevention bytes
     rbsp.reserve(size);
     for (size_t i = 1; i < size; ++i) {
         if (i >= 3u && nal[i] == 3u && nal[i - 1u] == 0u && nal[i - 2u] == 0u) continue;
         rbsp.push_back(nal[i]);
     }
+    if (rbsp.size() < 4u) { why = "short SPS RBSP"; return false; }
     Bits b{rbsp.data(), rbsp.size()};
     sps.profile = b.u(8);
     b.u(8);
@@ -155,11 +191,23 @@ bool parse_sps(const uint8_t* nal, size_t size, Sps& sps, std::string& why) {
         b.se();
         b.se();
         const uint32_t n = b.ue();
-        for (uint32_t i = 0; i < n && i < 256u; ++i) b.se();
+        if (n > 255u) { why = "bad POC cycle"; return false; }
+        for (uint32_t i = 0; i < n; ++i) b.se();
+    } else if (poc > 2u) {
+        why = "bad POC type";
+        return false;
     }
     sps.refs = b.ue();
+    if (sps.refs > 16u) { why = "bad refs"; return false; }
     b.u(1);   // gaps
-    const uint32_t w_mbs = b.ue() + 1u, h_units = b.ue() + 1u;
+    const uint32_t w_mbs_m1 = b.ue();
+    const uint32_t h_units_m1 = b.ue();
+    if (w_mbs_m1 >= kMaxWidth / 16u || h_units_m1 >= kMaxHeight / 16u) {
+        why = "macroblock dimensions out of range";
+        return false;
+    }
+    const uint32_t w_mbs = w_mbs_m1 + 1u;
+    const uint32_t h_units = h_units_m1 + 1u;
     const bool frame_mbs_only = b.u(1) != 0u;
     if (!frame_mbs_only) { why = "interlaced"; return false; }
     b.u(1);   // direct_8x8
@@ -181,14 +229,22 @@ bool parse_sps(const uint8_t* nal, size_t size, Sps& sps, std::string& why) {
     if (b.overrun()) { why = "truncated SPS"; return false; }
     sps.aligned_w = w_mbs * 16u;
     sps.aligned_h = h_units * 16u;
+    if (sps.aligned_w > kMaxWidth || sps.aligned_h > kMaxHeight || sps.aligned_w < 64u || sps.aligned_h < 64u) {
+        why = "size " + std::to_string(sps.aligned_w) + "x" + std::to_string(sps.aligned_h);
+        return false;
+    }
+    if (cl > sps.aligned_w || cr > sps.aligned_w || ct > sps.aligned_h || cb > sps.aligned_h) {
+        why = "bad crop";
+        return false;
+    }
     sps.crop_l = cl * 2u;
     sps.crop_t = ct * 2u;
     const uint32_t crop_w = (cl + cr) * 2u, crop_h = (ct + cb) * 2u;
     if (crop_w >= sps.aligned_w || crop_h >= sps.aligned_h) { why = "bad crop"; return false; }
     sps.width = sps.aligned_w - crop_w;
     sps.height = sps.aligned_h - crop_h;
-    if (sps.aligned_w > kMaxWidth || sps.aligned_h > kMaxHeight || sps.aligned_w < 64u || sps.aligned_h < 64u) {
-        why = "size " + std::to_string(sps.aligned_w) + "x" + std::to_string(sps.aligned_h);
+    if (sps.width < 16u || sps.height < 16u || (sps.width & 1u) != 0u || (sps.height & 1u) != 0u) {
+        why = "cropped size " + std::to_string(sps.width) + "x" + std::to_string(sps.height);
         return false;
     }
     return true;
@@ -196,9 +252,9 @@ bool parse_sps(const uint8_t* nal, size_t size, Sps& sps, std::string& why) {
 
 // The first SPS among the first bytes of an Annex B unit; false if there is none.
 bool find_sps(std::span<const uint8_t> d, const uint8_t*& nal, size_t& size) {
-    const size_t limit = std::min<size_t>(d.size(), 1024u);
+    const size_t limit = std::min<size_t>(d.size(), 4096u);
     for (size_t k = 0; k + 4u < limit; ++k) {
-        if (d[k] == 0u && d[k + 1u] == 0u && d[k + 2u] == 1u && (d[k + 3u] & 0x1Fu) == 7u) {
+        if (d[k] == 0u && d[k + 1u] == 0u && d[k + 2u] == 1u && (d[k + 3u] & 0x9Fu) == 7u) {
             size_t end = k + 3u;
             while (end + 2u < d.size() && !(d[end] == 0u && d[end + 1u] == 0u && (d[end + 2u] == 1u || (d[end + 2u] == 0u && end + 3u < d.size() && d[end + 3u] == 1u)))) ++end;
             if (end + 2u >= d.size()) end = d.size();
@@ -228,7 +284,9 @@ void deinterleave(const uint8_t* src, uint8_t* a, uint8_t* b, size_t n) {
 class MovieBackend final : public HwAvcBackend {
 public:
     MovieBackend() {
-        if (!g_swap_init.exchange(true)) g_swap_chroma.store(cfg_str("movie_hwdec_chroma", "uv") == "vu");
+        if (!g_swap_init.exchange(true, std::memory_order_acq_rel)) {
+            g_swap_chroma.store(cfg_str("movie_hwdec_chroma", "uv") == "vu", std::memory_order_release);
+        }
     }
     ~MovieBackend() override { shutdown(); }
 
@@ -238,18 +296,84 @@ public:
         call_us = call_us_;
         copy_us = copy_us_;
     }
-    void set_swap_chroma(bool swap) override { g_swap_chroma.store(swap); }
+    void set_swap_chroma(bool swap) override { g_swap_chroma.store(swap, std::memory_order_relaxed); }
 
     HwResult decode(std::span<const uint8_t> unit, Picture& picture) override {
         call_us_ = copy_us_ = 0.0;
         if (dead_) return HwResult::Unavailable;
+        if (unit.empty()) return HwResult::NoPicture;
+
+        // If the console suspended and resumed mid-stream, SceAvcdec hardware state may be invalid.
+        if (started_ && current_resume_gen() != resume_gen_) {
+            plat::logf("moviehw: console resumed during stream, resetting hardware decoder");
+            shutdown();
+            const uint8_t* nal = nullptr;
+            size_t nal_size = 0;
+            if (!find_sps(unit, nal, nal_size)) {
+                return fail(HwResult::Unavailable, "hardware decoder reset after suspend/resume");
+            }
+        }
+
         if (!started_) {
             HwResult r = HwResult::NoPicture;
             if (!start(unit, r)) return r;
+        } else {
+            // Detect mid-stream SPS resolution/ref-frame changes across concatenated FMVs.
+            const uint8_t* nal = nullptr;
+            size_t nal_size = 0;
+            if (find_sps(unit, nal, nal_size)) {
+                Sps next_sps{};
+                std::string why;
+                if (!parse_sps(nal, nal_size, next_sps, why)) {
+                    return fail(HwResult::Unavailable, "mid-stream SPS not suitable: " + why);
+                }
+                if (next_sps.aligned_w != sps_.aligned_w || next_sps.aligned_h != sps_.aligned_h ||
+                    next_sps.refs > sps_.refs) {
+                    return fail(HwResult::Unavailable,
+                                "mid-stream SPS geometry change (" + std::to_string(sps_.aligned_w) + "x" +
+                                    std::to_string(sps_.aligned_h) + " -> " + std::to_string(next_sps.aligned_w) +
+                                    "x" + std::to_string(next_sps.aligned_h) + ")");
+                }
+                sps_.width = next_sps.width;
+                sps_.height = next_sps.height;
+                sps_.crop_l = next_sps.crop_l;
+                sps_.crop_t = next_sps.crop_t;
+                sps_.full_range = next_sps.full_range;
+            }
         }
-        if (unit.size() > kEsBytes) return fail(HwResult::Unavailable, "access unit of " + std::to_string(unit.size()) + " bytes exceeds the stream buffer");
+
+        if (es_.base == nullptr || io_.base == nullptr) {
+            return fail(HwResult::Unavailable, "hardware decoder stream buffer is not allocated");
+        }
+        if (unit.size() > es_.size) {
+            const uint32_t frame_bytes = sps_.aligned_w * sps_.aligned_h * 3u / 2u;
+            const uint32_t aligned_frame = (frame_bytes + 63u) & ~63u;
+            const uint32_t slack_es = io_.size > aligned_frame ? ((io_.size - aligned_frame) & ~63u) : 0u;
+            if (unit.size() <= slack_es) {
+                es_.size = slack_es;
+            } else {
+                const size_t need_es_sz = (unit.size() + 4095u) & ~size_t{4095u};
+                if (need_es_sz > 64u * kMiB - aligned_frame) {
+                    return fail(HwResult::Unavailable,
+                                "access unit of " + std::to_string(unit.size()) + " bytes exceeds maximum stream buffer");
+                }
+                Block new_io{};
+                std::string alloc_err;
+                const uint32_t need_es = static_cast<uint32_t>(need_es_sz);
+                if (!alloc_block("movie_io", need_es + aligned_frame, new_io, alloc_err)) {
+                    return fail(HwResult::Unavailable,
+                                "access unit of " + std::to_string(unit.size()) + " bytes exceeds stream buffer (" +
+                                    std::to_string(es_.size) + "): " + alloc_err);
+                }
+                free_block(io_);
+                io_ = new_io;
+                es_ = Block{-1, io_.base, (io_.size - aligned_frame) & ~63u};
+                plat::logf("moviehw: grew stream/frame block to %u KiB for %u-byte access unit",
+                           (unsigned)(io_.size / 1024u), (unsigned)unit.size());
+            }
+        }
         memcpy(es_.base, unit.data(), unit.size());
-        uint8_t* out = static_cast<uint8_t*>(io_.base) + kEsBytes;
+        uint8_t* out = static_cast<uint8_t*>(io_.base) + es_.size;
         SceAvcdecAu au{};
         au.pts.upper = 0u;
         au.pts.lower = static_cast<uint32_t>(units_);
@@ -276,9 +400,12 @@ public:
         call_us_ = std::chrono::duration<double, std::micro>(t1 - t0).count();
         ++units_;
         if (r < 0) {
-            char text[64];
+            char text[80];
             snprintf(text, sizeof(text), "sceAvcdecDecode failed (0x%08X) on unit %u", (unsigned)r, (unsigned)units_);
-            return fail(HwResult::Error, text);
+            // If no picture has been decoded yet or a suspend/resume occurred, fall back for this movie only
+            // so other FMVs in the session can still use hardware decoding.
+            const bool movie_only = (pictures_ == 0u) || (current_resume_gen() != resume_gen_);
+            return fail(movie_only ? HwResult::Unavailable : HwResult::Error, text);
         }
         if (array.numOfOutput == 0u) return HwResult::NoPicture;
         const uint8_t* source = out;
@@ -297,7 +424,10 @@ public:
             }
         }
         plat::beat(plat::kBeatMovieHw, "copy-out");
-        copy_out(source, picture);
+        if (!copy_out(source, picture)) {
+            return fail(HwResult::Unavailable, "frame copy-out bounds mismatch");
+        }
+        ++pictures_;
         plat::beat(plat::kBeatMovieHw, "idle");
         copy_us_ = std::chrono::duration<double, std::micro>(portablekit::fast_clock::now() - t1).count();
         return HwResult::Picture;
@@ -306,16 +436,24 @@ public:
     // A jump in the stream: a fresh decoder (the API has no flush), which waits for the next IDR by itself.
     void reset() override {
         if (!started_ || dead_) return;
-        sceAvcdecDeleteDecoder(&ctrl_);
+        if (decoder_created_) {
+            sceAvcdecDeleteDecoder(&ctrl_);
+            decoder_created_ = false;
+        }
         memset(&ctrl_, 0, sizeof(ctrl_));
-        decoder_created_ = false;
-        if (!create_decoder()) dead_ = true;
+        if (!create_decoder()) {
+            shutdown();
+            dead_ = true;
+        }
     }
 
 private:
     HwResult fail(HwResult kind, const std::string& text) {
         error_ = text;
-        if (kind == HwResult::Error) dead_ = true;
+        if (kind == HwResult::Error || kind == HwResult::Unavailable) {
+            dead_ = true;
+            shutdown();
+        }
         return kind;
     }
 
@@ -333,6 +471,11 @@ private:
             result = fail(HwResult::Unavailable, "stream not suitable: " + why);
             return false;
         }
+        if (g_game_movie_active.exchange(true, std::memory_order_acq_rel)) {
+            result = fail(HwResult::Unavailable, "another game movie already holds the hardware decoder");
+            return false;
+        }
+        active_slot_ = true;
         if (!videodec_lease_acquire(VideodecOwner::GameMovie)) {
             result = fail(HwResult::Unavailable, "the hardware decoder is in use (HD movie)");
             return false;
@@ -343,7 +486,6 @@ private:
             char text[64];
             snprintf(text, sizeof(text), "sceSysmoduleLoadModule(AVCDEC) failed (0x%08X)", (unsigned)r);
             result = fail(HwResult::Unavailable, text);
-            shutdown();
             return false;
         }
         module_ = true;
@@ -361,40 +503,51 @@ private:
             char text[64];
             snprintf(text, sizeof(text), "sceVideodecInitLibrary failed (0x%08X)", (unsigned)r);
             result = fail(HwResult::Unavailable, text);
-            shutdown();
             return false;
         }
         library_ = true;
         SceAvcdecDecoderInfo info{};
         r = sceAvcdecQueryDecoderMemSize(SCE_VIDEODEC_TYPE_HW_AVCDEC, &query_, &info);
         std::string error;
-        if (r < 0) {
-            char text[64];
-            snprintf(text, sizeof(text), "sceAvcdecQueryDecoderMemSize failed (0x%08X)", (unsigned)r);
+        if (r < 0 || info.frameMemSize == 0u) {
+            char text[80];
+            snprintf(text, sizeof(text), "sceAvcdecQueryDecoderMemSize failed (0x%08X, size=%u)",
+                     (unsigned)r, (unsigned)info.frameMemSize);
             result = fail(HwResult::Unavailable, text);
-            shutdown();
             return false;
         }
         const uint32_t frame_bytes = sps_.aligned_w * sps_.aligned_h * 3u / 2u;
-        if (!alloc_block("movie_dec", info.frameMemSize, decoder_, error) || !alloc_block("movie_io", kEsBytes + frame_bytes, io_, error)) {
+        if (!alloc_block("movie_dec", info.frameMemSize, decoder_, error)) {
             result = fail(HwResult::Unavailable, error);
-            shutdown();
             return false;
         }
-        es_ = Block{-1, io_.base, kEsBytes};   // a view of the first part of io_ (not freed separately)
+        uint32_t chosen_es = kEsBytes;
+        if (!alloc_block("movie_io", chosen_es + frame_bytes, io_, error)) {
+            // Retry with a smaller ES buffer under PHYCONT memory pressure.
+            chosen_es = kFallbackEsBytes;
+            std::string fallback_err;
+            if (!alloc_block("movie_io", chosen_es + frame_bytes, io_, fallback_err)) {
+                result = fail(HwResult::Unavailable, error);
+                return false;
+            }
+            plat::logf("moviehw: PHYCONT tight; using %u KiB ES buffer", (unsigned)(chosen_es / 1024u));
+        }
+        es_ = Block{-1, io_.base, chosen_es};   // a view of the first part of io_ (not freed separately)
         if (!create_decoder()) {
-            result = HwResult::Unavailable;
-            shutdown();
+            result = fail(HwResult::Unavailable, error_);
             return false;
         }
+        resume_gen_ = current_resume_gen();
         started_ = true;
-        if (cfg_int("movie_hwdec_dma", 1) != 0) {
+        if (g_hwdec_dma.load(std::memory_order_acquire)) {
             const uint32_t bytes = (sps_.aligned_w * sps_.aligned_h * 3u / 2u + 63u) & ~63u;
             scratch_ = static_cast<uint8_t*>(memalign(64, bytes));   // null: the CPU reads the frame itself
         }
         plat::logf("moviehw: decoder ready: %ux%u (crop %ux%u), profile %u level %u, %u reference frames, decoder %u KiB + stream/frame %u KiB, chroma %s, frame copy %s",
-                   sps_.aligned_w, sps_.aligned_h, sps_.width, sps_.height, sps_.profile, sps_.level, query_.numOfRefFrames,
-                   decoder_.size / 1024u, io_.size / 1024u, g_swap_chroma.load() ? "VU" : "UV", scratch_ != nullptr ? "DMA" : "CPU");
+                   (unsigned)sps_.aligned_w, (unsigned)sps_.aligned_h, (unsigned)sps_.width, (unsigned)sps_.height,
+                   (unsigned)sps_.profile, (unsigned)sps_.level, (unsigned)query_.numOfRefFrames,
+                   (unsigned)(decoder_.size / 1024u), (unsigned)(io_.size / 1024u),
+                   g_swap_chroma.load(std::memory_order_relaxed) ? "VU" : "UV", scratch_ != nullptr ? "DMA" : "CPU");
         return true;
     }
 
@@ -413,33 +566,45 @@ private:
         return true;
     }
 
-    void copy_out(const uint8_t* frame, Picture& picture) {
+    bool copy_out(const uint8_t* frame, Picture& picture) {
+        if (frame == nullptr) return false;
         const uint32_t w = sps_.width, h = sps_.height, pitch = sps_.aligned_w;
+        if (w == 0u || h == 0u || sps_.crop_l + w > pitch || sps_.crop_t + h > sps_.aligned_h) return false;
+        const uint32_t cw = (w + 1u) / 2u, ch = (h + 1u) / 2u;
+        if ((sps_.crop_l & ~1u) + 2u * cw > pitch) return false;
+
         picture.width = w;
         picture.height = h;
         picture.full_range = sps_.full_range;
         picture.y.resize(static_cast<size_t>(w) * h);
-        const uint32_t cw = (w + 1u) / 2u, ch = (h + 1u) / 2u;
         picture.cb.resize(static_cast<size_t>(cw) * ch);
         picture.cr.resize(static_cast<size_t>(cw) * ch);
         const uint8_t* y = frame + static_cast<size_t>(sps_.crop_t) * pitch + sps_.crop_l;
-        if (w == pitch) {
+        if (w == pitch && sps_.crop_l == 0u) {
             memcpy(picture.y.data(), y, static_cast<size_t>(w) * h);
         } else {
-            for (uint32_t row = 0; row < h; ++row) memcpy(picture.y.data() + static_cast<size_t>(row) * w, y + static_cast<size_t>(row) * pitch, w);
+            for (uint32_t row = 0; row < h; ++row) {
+                memcpy(picture.y.data() + static_cast<size_t>(row) * w, y + static_cast<size_t>(row) * pitch, w);
+            }
         }
-        const uint8_t* uv = frame + static_cast<size_t>(sps_.aligned_w) * sps_.aligned_h + static_cast<size_t>(sps_.crop_t / 2u) * pitch + (sps_.crop_l & ~1u);
+        const uint8_t* uv = frame + static_cast<size_t>(sps_.aligned_w) * sps_.aligned_h +
+                            static_cast<size_t>(sps_.crop_t / 2u) * pitch + (sps_.crop_l & ~1u);
         const bool swap = g_swap_chroma.load(std::memory_order_relaxed);
         uint8_t* first = swap ? picture.cr.data() : picture.cb.data();
         uint8_t* second = swap ? picture.cb.data() : picture.cr.data();
-        for (uint32_t row = 0; row < ch; ++row)
-            deinterleave(uv + static_cast<size_t>(row) * pitch, first + static_cast<size_t>(row) * cw, second + static_cast<size_t>(row) * cw, cw);
+        for (uint32_t row = 0; row < ch; ++row) {
+            deinterleave(uv + static_cast<size_t>(row) * pitch,
+                         first + static_cast<size_t>(row) * cw,
+                         second + static_cast<size_t>(row) * cw, cw);
+        }
+        return true;
     }
 
     // Everything start() took, in reverse order; safe with part of it missing.
     void shutdown() {
         if (decoder_created_) sceAvcdecDeleteDecoder(&ctrl_);
         decoder_created_ = false;
+        memset(&ctrl_, 0, sizeof(ctrl_));
         free_block(io_);
         free_block(decoder_);
         es_ = Block{};
@@ -451,6 +616,8 @@ private:
         module_ = false;
         if (lease_) videodec_lease_release(VideodecOwner::GameMovie);
         lease_ = false;
+        if (active_slot_) g_game_movie_active.store(false, std::memory_order_release);
+        active_slot_ = false;
         started_ = false;
     }
 
@@ -459,16 +626,17 @@ private:
     SceAvcdecCtrl ctrl_{};
     Block decoder_, io_, es_;
     uint8_t* scratch_{};   // cached copy of the decoder's frame (see decode)
-    bool lease_{}, module_{}, library_{}, decoder_created_{}, started_{}, dead_{};
-    unsigned no_sps_{}, units_{};
+    bool active_slot_{}, lease_{}, module_{}, library_{}, decoder_created_{}, started_{}, dead_{};
+    unsigned no_sps_{}, units_{}, pictures_{}, resume_gen_{};
     std::string error_;
     double call_us_{}, copy_us_{};
 };
 
 std::unique_ptr<HwAvcBackend> make_backend() {
-    if (cfg_int("movie_hwdec", 0) == 0) return nullptr;
+    if (!g_hwdec_enabled.load(std::memory_order_acquire)) return nullptr;
+    if (g_game_movie_active.load(std::memory_order_acquire)) return nullptr;
     // The decoder is taken by an HD movie (or another movie): FFmpeg opens at once instead of after a failed first unit.
-    if (videodec_lease_state().load() != static_cast<int>(VideodecOwner::None)) return nullptr;
+    if (videodec_lease_state().load(std::memory_order_acquire) != static_cast<int>(VideodecOwner::None)) return nullptr;
     return std::make_unique<MovieBackend>();
 }
 
@@ -479,7 +647,13 @@ void movie_hwdec_install() {
     // skips opening FFmpeg ahead of the movie ("FFmpeg is only opened if it has to take over"): with the factory registered and
     // make_backend() returning null (movie_hwdec=0) every movie opened FFmpeg synchronously on the guest thread. Register only when asked.
     const long want = cfg_int("movie_hwdec", 0);
+    g_hwdec_enabled.store(want != 0, std::memory_order_release);
+    g_hwdec_dma.store(cfg_int("movie_hwdec_dma", 1) != 0, std::memory_order_release);
+    if (!g_swap_init.exchange(true, std::memory_order_acq_rel)) {
+        g_swap_chroma.store(cfg_str("movie_hwdec_chroma", "uv") == "vu", std::memory_order_release);
+    }
     if (want == 0) {
+        portablekit::movie::set_hw_avc_factory(nullptr);
         plat::logf("moviehw: hardware H.264 decoder off (movie_hwdec=0, the default): FFmpeg decodes, pre-opened as before");
         return;
     }

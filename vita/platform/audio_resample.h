@@ -6,6 +6,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
@@ -97,7 +98,8 @@ inline size_t resample_cubic(const int16_t* s, uint32_t n, uint32_t& pos, uint32
         acc = vmla_n_f32(acc, vget_high_f32(f23), w3);
         acc = vmax_f32(min_v, vmin_f32(max_v, vadd_f32(acc, vbsl_f32(vclt_f32(acc, zero), half_neg, half_pos))));
         const int16x4_t res = vqmovn_s32(vcombine_s32(vcvt_s32_f32(acc), vdup_n_s32(0)));
-        vst1_lane_u32((uint32_t*)(out + 2 * i), vreinterpret_u32_s16(res), 0);
+        const int32_t lane = vget_lane_s32(vreinterpret_s32_s16(res), 0);
+        memcpy(out + 2 * i, &lane, sizeof(lane));
 #else
         const float l = w0 * p[0] + w1 * p[2] + w2 * p[4] + w3 * p[6];
         const float r = w0 * p[1] + w1 * p[3] + w2 * p[5] + w3 * p[7];

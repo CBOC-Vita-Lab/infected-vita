@@ -1,11 +1,11 @@
-# Infected for PS Vita (v2.1.1)
+# Infected for PS Vita (v2.2)
 
-**The 2005 PSP zombie shooter — transformed into a native PS Vita showcase running at full `960×544`, Direct `2× Hardware MSAA`, up to `60 FPS`, HD `2×` textures, live GPU cutscene upscaling, `2.63 s` warm boots, zero shader stutters, and true 360° Modern Twin-Stick shooter controls.**
+**The 2005 PSP zombie shooter — transformed into a native PS Vita showcase running at full `960×544`, Direct `2× Hardware MSAA`, up to `60 FPS`, HD `2×` textures, live GPU cutscene upscaling, `2.63 s` warm boots, zero shader stutters, and true 360° Two-Gun Modern Twin-Stick shooter controls.**
 
 No emulator. No downscaling. No blurry compromise. *Infected*'s MIPS game code compiles directly into native **ARMv7 + VFPv3-D32 + 128-bit NEON** machine code, running across all **4 CPU cores** on the Vita's SGX543 GPU with **real-Vita GCC 15 Profile-Guided Optimization (PGO)** across both the runtime and `libvitaGL.a` — with **two effortless ways to play** from your own disc:
 
-1. **Zero-PC On-Vita AOT VPK (`4.3 MiB`, zero game code, zero PC build step):** Install one tiny VPK + `kubridge.skprx`, drop your `Infected.iso` in `ux0:data/infected/`, and the Vita handles **everything on-device** — AOT compilation, Home-screen bubble & LiveArea art extracted straight from your ISO, live `960×544` GPU cutscene upscaling, **`2.63 s` warm boots (`0.70 s` cached AOT reload)**, **`0` runtime shader compiles**, and **`53.9–59.2 fps`** out of the box with Direct `2× Hardware MSAA`!
-2. **PC-Built Native VPK (Maximum Speed — `58.8 fps` avg / `58.5 fps` Heavy Horde `200%`, zero plugins required):** Built from your own `.iso` in minutes on Windows, macOS, or Linux via `CBOC Vita Installer` or `infected-build` with **GCC 15 LTO + real-Vita PGO + `order.ld` + 264 precompiled shaders**.
+1. **Zero-PC On-Vita AOT VPK (`4.3 MiB`, zero game code, zero PC build step):** Install one tiny VPK + `kubridge.skprx`, drop your `Infected.iso` in `ux0:data/infected/`, and the Vita handles **everything on-device** — AOT compilation, Home-screen bubble & LiveArea art extracted straight from your ISO, live `960×544` GPU cutscene upscaling, **`2.63 s` warm boots (`0.70–0.80 s` cached AOT reload)**, **`0` runtime shader compiles**, and **`57.0 avg / 60 peak fps`** out of the box with Direct `2× Hardware MSAA`!
+2. **PC-Built Native VPK (Maximum Speed — `58.8 fps` avg / `58.5 fps` Heavy Horde `200%`, zero plugins required):** Built from your own `.iso` in minutes on Windows, macOS, or Linux via `CBOC Vita Installer` or `infected-build` with **GCC 15 LTO + real-Vita PGO + `order.ld` + 221 precompiled shaders (`284/284` FP16 variants)**.
 
 ![Infected for PS Vita running on real hardware at 960x544 with 2x Hardware MSAA and HD 2x textures](docs/img/vita-60fps-msaa-combat.png)
 
@@ -37,7 +37,7 @@ Version 1.x topped out at a `30 fps` cap (hitting a `36 fps` CPU ceiling even wi
 - **`264` Harvested Shaders Packed in `VGXPACK1` (`0` Runtime Compiles):** Covers `284 / 284` FP16 shader variants (vertex-lit, `2.5–3×` faster FP16 per-pixel lighting, `skin4`/`skin8`, bicubic `sharp` & edge-adaptive `edge` movie/image scaling) plus `fxaa`, `sharpen`, `deband`, and `overlay` — letting `vitaGL`'s lazy shader compiler stay completely asleep on warm boots.
 - **Direct FBO 0 `2× Hardware MSAA` Default (`~60 fps` Balance Out of the Box):** Brand-new installs (and untouched upgrades) default to `960×544`, **`60 fps` cap**, **Direct FBO 0 `2× HW MSAA`** (1 GXM scene, zero offscreen FBO resolve), **HD `2×` auto**, **Split 4-core renderer**, **`500 MHz`** (clean automatic fallback to `444 MHz` without PSVshellPlus), and **Modern Twin-Stick** controls.
 - **`44%` Faster Warm Boots (`4.72 s → 2.63 s`) & Snappier Mission Loads:** Direct `USER_RW` AOT cache reload (`696 ms`), pre-baked `boot_plate.bin`, lazy `SceShaccCg`, Realtime `fast_loading`, coalesced multi-block `IsoReadCache` + `PKTR` predictive trace, native ARMv7 `fastinflate` hooks, and optional `general.intro_movies=skip`.
-- **Rock-Solid Shooting & Twin-Stick Controls Everywhere (v2.1.1 Verified on Hardware):** Weapon-aware **R** auto-fire (clean `10 Hz` pulse for semi-auto Pistol/Shotgun, uninterrupted solid fire for full-auto MP5/Chainsaw, untouched direct **Cross**), fixed Right Stick Y vertical camera pitch & yaw-lag tightening (`CCameraLookAtPoint` vtable `0x08ACDF4C`), fixed handheld/virtual-pad (`reVita`/`MiniVitaTV`) & paired DS3/DS4 port priority and button masking, 10-step aim sensitivity (`95–405 deg/s`), and no accidental Quick-Menu exits.
+- **Two-Gun Controls & Twin-Stick Aim Overhaul (v2.2 Verified on Hardware):** Dedicated two-gun triggers on handheld (**`R` = Primary Gun** with weapon-aware solid full-auto / `10 Hz` semi-auto, **`L` = Viral Gun** with `10 Hz` hold-to-fire; **`Swap triggers`** now swaps `L`/`R` on handheld too; Rear Touch Left = Speed Boost, Rear Touch Right = Lock-On & Strafe; DS3/DS4/PSTV `R2` = Primary, `L2` = Viral, `R1` = Lock-On, `L1`/`L3` = Boost), refined `aim_curve`, RS Y axial deadzone + gentle pitch auto-center, yaw-lag tightening, and zero 1-frame Lock-On release glitch.
 - **Zero-Crash Memory & Stock-Vita Hardening:** Fixed the `VGL_MEM_EXTERNAL` out-of-bounds crash/leak (eliminating v2.0's `34,109` Core 1 arena fallbacks down to **`0` across `450k+` allocations**), upgraded static VBO caching to **8-way (`0` evictions across `1.0M+` hits)**, raised steady-state `USER_RW` free RAM to **`66 MiB`**, added 1 s deferred boot clocks (zero PSVshellPlus races), automatic on-Vita LiveArea & bubble branding from your ISO, and verified **Stock Vita (`444 MHz`, `core3=0`)** + **update-install Safe Mode recovery** with **`0` crashes**.
 
 ---
@@ -95,7 +95,7 @@ Measured directly on a retail PS Vita (`960×544` native, **`2× Hardware MSAA`*
 Everything happens **directly on your PS Vita** — zero PC compilation, zero game code in the VPK:
 
 1. **Install [`kubridge.skprx`](https://github.com/TheOfficialFloW/kubridge/releases)** to `ur0:tai/kubridge.skprx`, add `ur0:tai/kubridge.skprx` under `*KERNEL` in `ur0:tai/config.txt`, and reboot your Vita.
-2. **Install the v2.1.1 AOT VPK** (`infected-aot-v2.1.1.vpk`, `4.3 MiB`, with all `264` precompiled shaders built in) in VitaShell.
+2. **Install the v2.2 AOT VPK** (`infected-aot-v2.2.vpk`, `4.2 MiB`, with all `221` precompiled shaders covering `284 / 284` FP16 variants built in) in VitaShell.
 3. **Copy your `Infected.iso`** into `ux0:data/infected/Infected.iso`.
 4. **Launch the Infected bubble.** First boot compiles all `9,577` MIPS functions directly on the Vita, saves `ux0:data/infected/aot_cache_v1.bin`, and automatically sets up Home-screen & LiveArea art from your ISO. Every launch after warm-boots in **`2.63 seconds`** (`0.70 s` AOT reload) with **`0` shader compiles** and **Direct `2× Hardware MSAA`** enabled out of the box!
 
@@ -153,7 +153,7 @@ See **[CONTROLS.md](CONTROLS.md)** for full Modern vs Classic (PSP) layout diagr
 
 ## For Developers & Future PSP Ports
 
-The on-Vita ARMv7 + VFPv3-D32 + NEON AOT compiler, GPU hardware skinning, 8-way static VBO cache, fast FP16 shaders, Realtime `fast_loading`, native `fastinflate`, and 4-core split renderer all live cleanly inside **[PortableKit](patches/portablekit/)** (`103` reproducible patches applied by `scripts/get-portablekit.sh`) alongside `15` `vitaGL` patches (`vita/scripts/patches/vitagl-0001..0015`) with **zero game-specific addresses**, ready to power future PSP-to-Vita ports!
+The on-Vita ARMv7 + VFPv3-D32 + NEON AOT compiler, GPU hardware skinning, 8-way static VBO cache, fast FP16 shaders, Realtime `fast_loading`, native `fastinflate`, and 4-core split renderer all live cleanly inside **[PortableKit](patches/portablekit/)** (`104` reproducible patches applied by `scripts/get-portablekit.sh`) alongside `16` `vitaGL` patches (`vita/scripts/patches/vitagl-0001..0016`) with **zero game-specific addresses**, ready to power future PSP-to-Vita ports!
 
 | Document | Contents |
 | --- | --- |
@@ -162,7 +162,7 @@ The on-Vita ARMv7 + VFPv3-D32 + NEON AOT compiler, GPU hardware skinning, 8-way 
 | [docs/STATUS.md](docs/STATUS.md) | Complete real-Vita hardware test ledger and v2.1 measurements |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/GL_RENDERER.md](docs/GL_RENDERER.md) | Recompiler, on-Vita AOT compiler, split renderer, GPU skinning, 8-way static VBO cache |
 | [vita/README-VITA.md](vita/README-VITA.md) | Every `config.txt` switch, diagnostics, ForVM sampler, benchmarks, and play-bot |
-| [patches/portablekit/](patches/portablekit/) | All `103` PortableKit patches (including reusable ARMv7+NEON AOT compiler, fast loads & Wave 4) |
+| [patches/portablekit/](patches/portablekit/) | All `104` PortableKit patches (including reusable ARMv7+NEON AOT compiler, fast loads & Wave 4) |
 
 Quick manual Vita-only AOT build:
 ```sh

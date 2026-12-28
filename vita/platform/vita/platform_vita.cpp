@@ -274,9 +274,16 @@ static int core_mask(int core) {
 Kind kind() { return Kind::Vita; }
 const char* name() { return "vita"; }
 
-// Fast monotonic clock: sceKernelGetProcessTimeLow() with lock-free atomic 64-bit extension,
+// Fast monotonic clock: sceKernelGetProcessTimeLow() with lock-free read-mostly 64-bit anchor,
 // synced from sceKernelGetProcessTimeWide() on init() and resume.
-static std::atomic<uint64_t> g_clock_last{0};
+// Only advances the shared anchor every kAnchorAdvanceUs (~33.5 s) so concurrent readers across
+// all 4 cores stay in L1 shared state without ldrexd/strexd cache-line bouncing.
+constexpr uint32_t kAnchorAdvanceUs = 1u << 25;
+alignas(64) static std::atomic<uint64_t> g_clock_last{0};
+alignas(64) static std::atomic<uint32_t> g_reseed_req{0};
+static std::atomic<uint32_t> g_reseed_done{0};
+static std::atomic<bool> g_shutting_down{false};
+extern "C" void infected_fastclock_note_resume(void) __attribute__((weak));
 
 static uint64_t clock_sync_wide() {
     const uint64_t wide = sceKernelGetProcessTimeWide();
@@ -288,14 +295,23 @@ static uint64_t clock_sync_wide() {
 }
 
 uint64_t now_us() {
+    const uint32_t req = g_reseed_req.load(std::memory_order_acquire);
+    if (__builtin_expect(req != g_reseed_done.load(std::memory_order_acquire), 0)) {
+        const uint64_t wide = clock_sync_wide();
+        uint32_t done = g_reseed_done.load(std::memory_order_relaxed);
+        while (static_cast<int32_t>(req - done) > 0 &&
+               !g_reseed_done.compare_exchange_weak(done, req, std::memory_order_release, std::memory_order_relaxed)) {
+        }
+        return wide;
+    }
     const uint64_t last = g_clock_last.load(std::memory_order_acquire);
     if (__builtin_expect(last == 0, 0)) {
         return clock_sync_wide();
     }
     const uint32_t low = sceKernelGetProcessTimeLow();
     const uint32_t diff = low - (uint32_t)last;
-    if (__builtin_expect(diff == 0, 0)) {
-        return last;
+    if (__builtin_expect(diff < kAnchorAdvanceUs, 1)) {
+        return last + diff;
     }
     if (__builtin_expect(diff < 0x80000000u, 1)) {
         const uint64_t cand = last + diff;
@@ -306,7 +322,7 @@ uint64_t now_us() {
         return cand > prev ? cand : prev;
     }
     const uint32_t behind = (uint32_t)last - low;
-    if (__builtin_expect(behind < 0x10000000u, 1)) {
+    if (__builtin_expect(behind < 2000000u, 1)) {
         return last;
     }
     return clock_sync_wide();
@@ -335,12 +351,13 @@ static void log_unlock() { if (g_log_mtx_ok) sceKernelUnlockLwMutex(&g_log_mtx, 
 // buffer until the descriptor is closed, so the flush is "close and reopen for append", which is also correct on the device
 // (one sceIoClose + sceIoOpen is sub-millisecond; it is only done once per [stat] line unless log_sync is set).
 static void log_flush_locked() {
-    if (g_log_fd < 0 && g_log_path[0]) {
+    const bool closing = g_shutting_down.load(std::memory_order_acquire);
+    if (g_log_fd < 0 && g_log_path[0] && !closing) {
         g_log_fd = sceIoOpen(g_log_path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0777);
     }
     if (g_log_fd < 0) return;
     sceIoSyncByFd(g_log_fd, 0);
-    if (g_log_path[0]) {
+    if (g_log_path[0] && !closing) {
         sceIoClose(g_log_fd);
         g_log_fd = sceIoOpen(g_log_path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0777);
     }
@@ -350,7 +367,8 @@ static void log_flush_locked() {
 // for what the writer takes from the queue).
 static void log_write_direct(const char* text, size_t len) {
     log_lock();
-    if (g_log_capped) { log_unlock(); return; }
+    const bool closing = g_shutting_down.load(std::memory_order_acquire);
+    if (g_log_capped || (closing && g_log_fd < 0)) { log_unlock(); return; }
     if (g_log_bytes + len > kLogCapBytes) {
         static const char kCapped[] = "[log] log capped at 8 MiB: later lines are not written to this file (the run before is in log.1.txt)\n";
         text = kCapped;
@@ -358,12 +376,12 @@ static void log_write_direct(const char* text, size_t len) {
         g_log_capped = true;
     }
     g_log_bytes += len;
-    if (g_log_fd < 0 && g_log_path[0]) {
+    if (g_log_fd < 0 && g_log_path[0] && !closing) {
         g_log_fd = sceIoOpen(g_log_path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0777);
     }
     if (g_log_fd >= 0) {
         beat(kBeatLogWriter, "io-write");   // a write that never returns leaves this label (and its age) in the freeze snapshot
-        if (sceIoWrite(g_log_fd, text, len) < 0 && g_log_path[0]) {
+        if (sceIoWrite(g_log_fd, text, len) < 0 && g_log_path[0] && !closing) {
             sceIoClose(g_log_fd);
             g_log_fd = sceIoOpen(g_log_path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0777);
             if (g_log_fd >= 0) sceIoWrite(g_log_fd, text, len);
@@ -403,6 +421,7 @@ static uint32_t log_drain() {
     size_t used = 0;
     size_t len = 0;
     while (g_logq.pop(line, &len)) {
+        if (len > LogQueue::kSlotBytes) len = LogQueue::kSlotBytes;
         if (used + len > sizeof(stage)) {
             log_write_direct(stage, used);
             used = 0;
@@ -416,9 +435,12 @@ static uint32_t log_drain() {
     if (lost) {
         char note[96];
         const int n = snprintf(note, sizeof(note), "[log] %llu line(s) dropped: the log queue was full\n", (unsigned long long)lost);
-        if (used + (size_t)n > sizeof(stage)) { log_write_direct(stage, used); used = 0; }
-        memcpy(stage + used, note, (size_t)n);
-        used += (size_t)n;
+        if (n > 0) {
+            const size_t nlen = (size_t)n >= sizeof(note) ? sizeof(note) - 1 : (size_t)n;
+            if (used + nlen > sizeof(stage)) { log_write_direct(stage, used); used = 0; }
+            memcpy(stage + used, note, nlen);
+            used += nlen;
+        }
     }
     if (used) log_write_direct(stage, used);
     if (g_drain_mtx_ok) sceKernelUnlockLwMutex(&g_drain_mtx, 1);
@@ -921,9 +943,15 @@ static TbSpinLock g_arm_clock_lock;
 // Defer boot ARM clock request by 1 s so PSVshellPlus can apply its 500 MHz title profile without racing us.
 // Uses SCE_KERNEL_CPU_MASK_USER_2 directly so it never triggers core3_usable() before config_load().
 static int deferred_arm_clock_thread(SceSize, void*) {
-    const uint64_t elapsed = now_us();
-    if (elapsed < 1000000ull) {
-        sceKernelDelayThread((SceUInt)(1000000ull - elapsed));
+    while (!g_shutting_down.load(std::memory_order_acquire)) {
+        const uint64_t elapsed = now_us();
+        if (elapsed >= 1000000ull) break;
+        const uint64_t rem = 1000000ull - elapsed;
+        sceKernelDelayThread((SceUInt)(rem > 50000ull ? 50000ull : rem));
+    }
+    if (g_shutting_down.load(std::memory_order_acquire)) {
+        sceKernelExitDeleteThread(0);
+        return 0;
     }
     if (!g_arm_manual_set.load(std::memory_order_acquire)) {
         const int measured = clock_measure_mhz();
@@ -934,7 +962,9 @@ static int deferred_arm_clock_thread(SceSize, void*) {
             if (!g_arm_manual_set.load(std::memory_order_acquire)) {
                 cur = scePowerGetArmClockFrequency();
                 if (measured >= 470) {
-                    g_arm_requested.store(0, std::memory_order_release);   // plugin owns the ARM clock, resume leaves it alone
+                    // 500 MHz plugin profile active: leave it untouched now, but keep a 444 MHz floor
+                    // so post-resume recovers any drop to 333 MHz without ever clobbering 500 MHz.
+                    g_arm_requested.store(444, std::memory_order_release);
                     req = 500;
                 } else if (cur > 444) {
                     g_arm_requested.store(cur, std::memory_order_release);
@@ -948,7 +978,7 @@ static int deferred_arm_clock_thread(SceSize, void*) {
                 }
             }
         }
-        if (req > 0) {
+        if (req > 0 && !g_shutting_down.load(std::memory_order_acquire)) {
             const int final_mhz = set_444 ? clock_measure_mhz() : measured;
             logf("clocks: deferred 1s ARM check: %d->%d (rc=0x%08X), measures %d MHz%s",
                  req, cur, (unsigned)rc, final_mhz, measured >= 470 ? " (profile active)" : "");
@@ -988,7 +1018,7 @@ ClockReport clocks_set_max() {
                 if (measured_arm >= 470) {
                     c.req_arm = 500;
                     c.rc_arm = 0;
-                    g_arm_requested.store(0, std::memory_order_release);
+                    g_arm_requested.store(444, std::memory_order_release);
                 } else if (cur_arm > 444) {
                     c.req_arm = cur_arm;
                     c.rc_arm = 0;
@@ -1120,7 +1150,7 @@ static int thread_tramp(SceSize args, void* argp) {
 // ---- the thread table of the freeze watchdog: every thread thread_start makes, the main thread and the power thread.
 namespace {
 struct RegThread {
-    std::atomic<int> ready{0};   // set last: a reader on another thread never sees a half-written row
+    std::atomic<int> ready{0};   // 0 = free, 1 = writing/removing, 2 = live
     SceUID id = -1;
     char name[24]{};
     int core = -1;
@@ -1128,16 +1158,29 @@ struct RegThread {
 };
 constexpr int kMaxRegThreads = 40;
 RegThread g_reg[kMaxRegThreads];
-std::atomic<int> g_reg_n{0};
 void reg_add(SceUID id, const char* name, int core, int prio) {
-    const int i = g_reg_n.fetch_add(1, std::memory_order_relaxed);
-    if (i >= kMaxRegThreads) return;
-    RegThread& r = g_reg[i];
-    r.id = id;
-    snprintf(r.name, sizeof(r.name), "%s", name ? name : "?");
-    r.core = core;
-    r.prio = prio;
-    r.ready.store(1, std::memory_order_release);
+    for (int i = 0; i < kMaxRegThreads; i++) {
+        int expected = 0;
+        if (!g_reg[i].ready.compare_exchange_strong(expected, 1, std::memory_order_acq_rel, std::memory_order_relaxed)) continue;
+        RegThread& r = g_reg[i];
+        r.id = id;
+        snprintf(r.name, sizeof(r.name), "%s", name ? name : "?");
+        r.core = core;
+        r.prio = prio;
+        r.ready.store(2, std::memory_order_release);
+        return;
+    }
+}
+void reg_remove(SceUID id) {
+    for (int i = 0; i < kMaxRegThreads; i++) {
+        if (g_reg[i].ready.load(std::memory_order_acquire) != 2 || g_reg[i].id != id) continue;
+        int expected = 2;
+        if (g_reg[i].ready.compare_exchange_strong(expected, 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            g_reg[i].id = -1;
+            g_reg[i].ready.store(0, std::memory_order_release);
+            return;
+        }
+    }
 }
 }  // namespace
 
@@ -1145,10 +1188,9 @@ void thread_register_self(const char* name) { reg_add(sceKernelGetThreadId(), na
 
 int thread_snapshot(ThreadSnap* out, int max) {
     int n = 0;
-    const int have = g_reg_n.load(std::memory_order_relaxed);
-    for (int i = 0; i < have && i < kMaxRegThreads && n < max; i++) {
+    for (int i = 0; i < kMaxRegThreads && n < max; i++) {
         const RegThread& r = g_reg[i];
-        if (!r.ready.load(std::memory_order_acquire)) continue;
+        if (r.ready.load(std::memory_order_acquire) != 2) continue;
         ThreadSnap& s = out[n++];
         snprintf(s.name, sizeof(s.name), "%s", r.name);
         s.id = (int)r.id;
@@ -1223,6 +1265,7 @@ void thread_join(Thread* t) {
         return;
     }
     sceKernelDeleteThread(t->thid);
+    reg_remove(t->thid);
     delete t;
 }
 
@@ -1267,8 +1310,14 @@ struct Mutex {
 };
 Mutex* mutex_create(const char* name) {
     Mutex* m = (Mutex*)memalign(8, sizeof(Mutex));
+    if (!m) return nullptr;
     memset(m, 0, sizeof(*m));
-    if (sceKernelCreateLwMutex(&m->work, name ? name : "plat-mutex", 0, 0, nullptr) < 0) { free(m); return nullptr; }
+    const char* n = name ? name : "plat-mutex";
+    if (sceKernelCreateLwMutex(&m->work, n, SCE_KERNEL_ATTR_THREAD_PRIO, 0, nullptr) < 0 &&
+        sceKernelCreateLwMutex(&m->work, n, 0, 0, nullptr) < 0) {
+        free(m);
+        return nullptr;
+    }
     return m;
 }
 void mutex_lock(Mutex* m) { sceKernelLockLwMutex(&m->work, 1, nullptr); }
@@ -1381,6 +1430,7 @@ struct HwPadCache {
     PadState state{};
     bool valid = false;
 } g_pad_cache;
+std::atomic<bool> g_pad_fresh{false};
 
 TbSpinLock g_touch_lock;
 bool g_touch_started = false;
@@ -1396,7 +1446,7 @@ SceTouchData g_back_touch_data{};
 int g_back_touch_rc = 0;
 bool g_back_touch_valid = false;
 
-void poll_rear_touch(uint64_t now, bool* rear_left, bool* rear_right) {
+void poll_rear_touch(uint64_t now, bool fresh, bool* rear_left, bool* rear_right) {
     *rear_left = false;
     *rear_right = false;
     TbSpinGuard guard(g_touch_lock);
@@ -1404,18 +1454,18 @@ void poll_rear_touch(uint64_t now, bool* rear_left, bool* rear_right) {
         g_back_touch_started = true;
         sceTouchSetSamplingState(SCE_TOUCH_PORT_BACK, SCE_TOUCH_SAMPLING_STATE_START);
     }
-    if (!g_back_touch_valid || (now - g_back_touch_stamp_us) >= kHwPollCacheUs) {
+    if (fresh || !g_back_touch_valid || (now - g_back_touch_stamp_us) >= kHwPollCacheUs) {
         memset(&g_back_touch_data, 0, sizeof(g_back_touch_data));
         g_back_touch_rc = sceTouchPeek(SCE_TOUCH_PORT_BACK, &g_back_touch_data, 1);
         g_back_touch_stamp_us = now;
         g_back_touch_valid = (g_back_touch_rc >= 0);
     }
     if (g_back_touch_rc < 1) return;
-    // Standard 1920 x 1088 back touch coordinates: upper-inner/middle left & right zones avoid accidental palm grips.
+    // Standard 1920 x 1088 back touch coordinates: upper-inner finger zones avoid accidental palm/grip misfires.
     for (unsigned i = 0; i < g_back_touch_data.reportNum && i < SCE_TOUCH_MAX_REPORT; ++i) {
         const int x = g_back_touch_data.report[i].x;
         const int y = g_back_touch_data.report[i].y;
-        if (y >= 100 && y <= 820) {
+        if (y >= 80 && y <= 520) {
             if (x >= 180 && x <= 860) *rear_left = true;
             if (x >= 1060 && x <= 1740) *rear_right = true;
         }
@@ -1435,11 +1485,15 @@ void refresh_port_info_locked(uint64_t now) {
 }
 }  // namespace
 
+void pad_set_fresh(bool on) { g_pad_fresh.store(on, std::memory_order_release); }
+
 bool pad_poll(PadState* out) {
     *out = PadState();
     TbSpinGuard guard(g_pad_lock);
     const uint64_t now = now_us();
-    if (g_pad_cache.valid && (now - g_pad_cache.stamp_us) < kHwPollCacheUs) {
+    const bool fresh = g_pad_fresh.load(std::memory_order_acquire);
+    if (!fresh &&
+        g_pad_cache.valid && (now - g_pad_cache.stamp_us) < kHwPollCacheUs) {
         *out = g_pad_cache.state;
         out->time_us = now;
         return true;
@@ -1617,11 +1671,7 @@ bool pad_poll(PadState* out) {
     } else {
         if (d.buttons & (SCE_CTRL_LTRIGGER | SCE_CTRL_L1)) b |= PAD_LTRIGGER;
         if (d.buttons & (SCE_CTRL_RTRIGGER | SCE_CTRL_R1)) b |= PAD_RTRIGGER;
-        if (port_type == SCE_CTRL_TYPE_VIRT) {
-            if (d.lt >= 64) b |= PAD_L2;
-            if (d.rt >= 64) b |= PAD_R2;
-        }
-        poll_rear_touch(poll_us, &out->rear_left, &out->rear_right);
+        poll_rear_touch(poll_us, fresh, &out->rear_left, &out->rear_right);
     }
     if (d.buttons & SCE_CTRL_L3) b |= PAD_L3;
     if (d.buttons & SCE_CTRL_R3) b |= PAD_R3;
@@ -1699,7 +1749,8 @@ static const char kProfileTmp[] = "ur0:data/PSVshell/profiles/INFC00001.tmp";
 
 bool psvshell_installed() {
     SceIoStat st;
-    return sceIoGetstat("ur0:tai/PSVshellPlus_Kernel.skprx", &st) >= 0 || sceIoGetstat(kProfileDir, &st) >= 0;
+    return sceIoGetstat("ur0:tai/PSVshellPlus_Kernel.skprx", &st) >= 0 ||
+           sceIoGetstat("ux0:tai/PSVshellPlus_Kernel.skprx", &st) >= 0;
 }
 
 static bool io_rename(const char* a, const char* b) { return sceIoRename(a, b) >= 0; }
@@ -1827,11 +1878,15 @@ PowerStats power_stats() {
     p.mhz_after_resume = g_mhz_after_resume.load();
     return p;
 }
-void audio_note_resume();   // audio_vita.cpp
+void audio_note_resume();    // audio_vita.cpp
+void audio_watchdog_poll();  // audio_vita.cpp
 
-static const unsigned kPowerSuspendBits = SCE_POWER_CB_SYSTEM_SUSPEND | SCE_POWER_CB_APP_SUSPEND;
-static const unsigned kPowerResumeBits = SCE_POWER_CB_SYSTEM_RESUME | SCE_POWER_CB_SYSTEM_RESUMING | SCE_POWER_CB_APP_RESUME |
-                                         SCE_POWER_CB_APP_RESUMING | SCE_POWER_CB_AFTER_SYSTEM_RESUME;
+static const unsigned kPowerSuspendBits = SCE_POWER_CB_SYSTEM_SUSPEND | SCE_POWER_CB_APP_SUSPEND |
+                                          SCE_POWER_CB_THERMAL_SUSPEND | SCE_POWER_CB_LOW_BATTERY_SUSPEND;
+static const unsigned kPowerExplicitResumeBits = SCE_POWER_CB_SYSTEM_RESUME | SCE_POWER_CB_SYSTEM_RESUMING |
+                                                 SCE_POWER_CB_APP_RESUME | SCE_POWER_CB_APP_RESUMING;
+static std::atomic<uint64_t> g_power_reg_us{0};
+static std::atomic<bool> g_saw_suspend{false};
 
 // What is done once after the console came back (the notification comes in several bits, one after the other: the first one counts).
 static void do_resume() {
@@ -1839,22 +1894,31 @@ static void do_resume() {
     sceKernelDelayThread(300000);   // let the system settle: the pad, the card and the audio device wake up
     clock_sync_wide();
     logf("resume %u: the console is back; re-checking the clock, core 3, the audio port and the disc image", (unsigned)n);
+    const int measured_before = clock_measure_mhz();
+    bool arm_changed = false;
     {
         TbSpinGuard guard(g_arm_clock_lock);
         const int arm_req = g_arm_requested.load(std::memory_order_acquire);
         if (arm_req > 0) {
             const int before = scePowerGetArmClockFrequency();
-            if (before != arm_req && before <= 444) {
-                const int rc = scePowerSetArmClockFrequency(arm_req);
-                logf("resume %u: the ARM clock was %d MHz, asked for %d again (rc=0x%08X), now %d MHz", (unsigned)n, before,
-                     arm_req, (unsigned)rc, scePowerGetArmClockFrequency());
+            if (measured_before < 470 && measured_before < arm_req - 20) {
+                int rc = scePowerSetArmClockFrequency(arm_req);
+                if (rc < 0 && arm_req > 444 && scePowerGetArmClockFrequency() < 444) {
+                    rc = scePowerSetArmClockFrequency(444);
+                }
+                arm_changed = true;
+                logf("resume %u: the ARM clock was %d MHz (measured %d), asked for %d again (rc=0x%08X), now %d MHz",
+                     (unsigned)n, before, measured_before, arm_req, (unsigned)rc, scePowerGetArmClockFrequency());
+            } else {
+                logf("resume %u: keeping ARM clock (reported %d MHz, measured %d MHz, floor %d MHz)",
+                     (unsigned)n, before, measured_before, arm_req);
             }
         }
     }
     if (g_bus_requested > 0 && scePowerGetBusClockFrequency() != g_bus_requested) scePowerSetBusClockFrequency(g_bus_requested);
     if (g_gpu_requested > 0 && scePowerGetGpuClockFrequency() != g_gpu_requested) scePowerSetGpuClockFrequency(g_gpu_requested);
     if (g_xbar_requested > 0 && scePowerGetGpuXbarClockFrequency() != g_xbar_requested) scePowerSetGpuXbarClockFrequency(g_xbar_requested);
-    const int mhz = clock_measure_mhz();
+    const int mhz = arm_changed ? clock_measure_mhz() : measured_before;
     g_mhz_after_resume = mhz;
     logf("resume %u: the ARM core measures %d MHz (the system reports %d); core 3 %s", (unsigned)n, mhz, scePowerGetArmClockFrequency(),
          core3_reprobe() ? "usable" : "not in use");
@@ -1864,13 +1928,31 @@ static void do_resume() {
 }
 
 // Completely lock-free: ONLY sets atomic pending flags inside Sony's power callback.
-static int power_callback(int, int, int arg, void*) {
+static int power_callback(int, int count, int arg, void*) {
+    const uint64_t now_p = (uint64_t)sceKernelGetProcessTimeWide();
+    const uint64_t reg_p = g_power_reg_us.load(std::memory_order_acquire);
     const unsigned bits = (unsigned)arg;
-    if (bits & kPowerSuspendBits) {
+    const bool explicit_resume = (bits & kPowerExplicitResumeBits) != 0u;
+    const bool in_boot_grace = (count <= 1) || (reg_p != 0u && now_p >= reg_p && (now_p - reg_p) < 2500000ull);
+    if (in_boot_grace && !explicit_resume) return 0;
+
+    const bool has_suspend = (bits & kPowerSuspendBits) != 0u;
+    const bool has_after_resume = (bits & SCE_POWER_CB_AFTER_SYSTEM_RESUME) != 0u;
+
+    if (has_suspend && !explicit_resume && !has_after_resume) {
+        g_saw_suspend.store(true, std::memory_order_release);
         g_pending_suspend_bits.store(bits, std::memory_order_relaxed);
         g_pending_suspend.store(true, std::memory_order_release);
     }
-    if (bits & kPowerResumeBits) {
+    const bool genuine_resume = explicit_resume ||
+        (has_after_resume && !has_suspend && g_saw_suspend.load(std::memory_order_acquire));
+    if (genuine_resume) {
+        g_saw_suspend.store(false, std::memory_order_release);
+        g_reseed_req.fetch_add(1u, std::memory_order_release);
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Waddress"
+        if (infected_fastclock_note_resume != nullptr) infected_fastclock_note_resume();
+#pragma GCC diagnostic pop
         g_pending_resume_bits.store(bits, std::memory_order_relaxed);
         g_pending_resume.store(true, std::memory_order_release);
     }
@@ -1914,11 +1996,14 @@ static int power_thread_main(SceSize, void*) {
         logf("power: sceKernelCreateCallback failed 0x%08X: suspend and resume are not handled", (unsigned)cb);
         return 0;
     }
+    g_power_reg_us.store((uint64_t)sceKernelGetProcessTimeWide(), std::memory_order_release);
     const int rc = scePowerRegisterCallback(cb);
     logf("power: callback registered (rc=0x%08X): a resume re-checks the clock, core 3, the audio port and the disc image", (unsigned)rc);
-    for (;;) {
+    while (!g_shutting_down.load(std::memory_order_acquire)) {
         sceKernelDelayThreadCB(100000);   // callbacks run inside a callback-aware wait of the thread that made them
+        if (g_shutting_down.load(std::memory_order_acquire)) break;
         power_poll_events();
+        audio_watchdog_poll();
         if (g_power_tick_on.load(std::memory_order_relaxed) &&
             g_keep_awake_mode.load(std::memory_order_relaxed) == KeepAwakeMode::Active) {
             const uint64_t now = now_us();
@@ -1932,6 +2017,8 @@ static int power_thread_main(SceSize, void*) {
             }
         }
     }
+    if (rc >= 0) scePowerUnregisterCallback(cb);
+    sceKernelDeleteCallback(cb);
     return 0;
 }
 
@@ -1966,14 +2053,24 @@ bool init(const InitParams& p) {
         snprintf(g_log_path, sizeof(g_log_path), "%s", full);
         g_log_bytes = 0;
         g_log_capped = false;
-        {   // keep the run before as log.1.txt (one generation); sceIoRename fails when the target exists, so it is removed first
-            char prev[260];
+        {   // keep the run before as log.1.txt (one generation); if boot_guard.txt is present from an unfinished run,
+            // preserve log.txt as log.crash.txt first so crash evidence survives subsequent launches.
+            char prev[264];
+            char crash_path[268];
             const char* dot = strrchr(full, '.');
             const char* slash = strrchr(full, '/');
             const size_t stem = (dot && (!slash || dot > slash)) ? (size_t)(dot - full) : strlen(full);
-            snprintf(prev, sizeof(prev), "%.*s.1%s", (int)stem, full, full + stem);
-            sceIoRemove(prev);
-            sceIoRename(full, prev);
+            SceIoStat st_log;
+            if (file_exists(Root::Data, "boot_guard.txt") && sceIoGetstat(full, &st_log) >= 0) {
+                snprintf(crash_path, sizeof(crash_path), "%.*s.crash%s", (int)stem, full, full + stem);
+                sceIoRemove(crash_path);
+                sceIoRename(full, crash_path);
+            }
+            if (sceIoGetstat(full, &st_log) >= 0) {
+                snprintf(prev, sizeof(prev), "%.*s.1%s", (int)stem, full, full + stem);
+                sceIoRemove(prev);
+                sceIoRename(full, prev);
+            }
         }
         sceIoRemove(full);   // Vita3K ignores SCE_O_TRUNC: start from a really empty file
         g_log_fd = sceIoOpen(full, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
@@ -1991,6 +2088,7 @@ bool init(const InitParams& p) {
 }
 
 void shutdown() {
+    g_shutting_down.store(true, std::memory_order_release);
     audio_close();
     // Do NOT unload infected_core3.skprx while background threads (vitaGL GC, ATRAC ahead worker, ISO cache) may still hold
     // CPU3 affinity or another core may be executing the kernel hook trampoline: leave the ~2 KiB kernel module resident

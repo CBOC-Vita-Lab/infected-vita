@@ -6,17 +6,21 @@ While you are in the game's own menus or pause screen, buttons automatically pas
 
 ## Modern layout (Handheld PS Vita)
 
-| Input | Action |
-| --- | --- |
-| Left stick | Move and strafe (360° twin-stick movement; circular radial deadzone) |
-| Right stick | Aim camera (smooth yaw & pitch); flick left/right while locked on to switch targets |
-| **R** (R1) | Primary fire. Hold for continuous automatic fire when **Hold to fire** is on |
-| **L** (L1) | Lock on and strafe |
-| **Rear touchpad (upper-right)** | Viral gun (Square) when **Rear touch** is on |
-| **Rear touchpad (upper-left)** | Speed boost (Circle) when **Rear touch** is on |
-| Tap **SELECT** | Open the map (PSP L; quick tap without START) |
-| Cross, Square, Circle, Triangle, D-pad | Original actions still work |
-| START | The game's pause menu |
+Both shoulders fire your two guns directly — weaken zombies with your Primary Gun, then finish them with the Viral Gun without lifting your thumb off the right stick. Turn on **Swap triggers** on the **Controls** page to swap **R** and **L**.
+
+| Input | Default | With **Swap triggers** On |
+| --- | --- | --- |
+| Left stick | Move and strafe (360° twin-stick movement; circular radial deadzone) | Move and strafe |
+| Right stick | Aim camera (smooth yaw & pitch); flick left/right while locked on to switch targets | Aim camera |
+| **R** (R1) | Primary gun (Cross). Hold for continuous fire when **Hold to fire** is on | Viral gun (Square). Hold for continuous fire when **Hold to fire** is on |
+| **L** (L1) | Viral gun (Square). Hold for continuous fire when **Hold to fire** is on | Primary gun (Cross). Hold for continuous fire when **Hold to fire** is on |
+| **Rear touchpad (upper-right)** | Lock on and strafe (PSP R) when **Rear touch** is on | Lock on and strafe (PSP R) when **Rear touch** is on |
+| **Rear touchpad (upper-left)** | Speed boost (Circle) when **Rear touch** is on | Speed boost (Circle) when **Rear touch** is on |
+| Tap **SELECT** | Open the map (PSP L; quick tap without START) | Open the map (PSP L; quick tap without START) |
+| Cross, Square, Circle, Triangle, D-pad | Original actions still work directly (unmodified) | Original actions still work directly (unmodified) |
+| START | The game's pause menu | The game's pause menu |
+
+> **Note:** If **Rear touch** is turned **Off** in the settings menu, Speed Boost remains on **Circle** and free-aim replaces Lock-On.
 
 ## Modern layout (PSTV / DualShock 3 / DualShock 4)
 
@@ -26,10 +30,10 @@ On PSTV or with a paired DS3/DS4 controller, triggers and bumpers are mapped sep
 | --- | --- | --- |
 | Left stick | Move and strafe | Move and strafe |
 | Right stick | Aim camera | Aim camera |
-| **R2** | Primary fire | Viral gun |
-| **L2** | Lock on and strafe | Speed boost |
-| **R1** | Viral gun | Primary fire |
-| **L1** | Speed boost | Lock on and strafe |
+| **R2** | Primary gun (Cross) | Lock on and strafe |
+| **L2** | Viral gun (Square) | Speed boost |
+| **R1** | Lock on and strafe | Primary gun (Cross) |
+| **L1** | Speed boost | Viral gun (Square) |
 | **L3** | Speed boost | Speed boost |
 | **R3** (or tap **SELECT**) | Open the map | Open the map |
 

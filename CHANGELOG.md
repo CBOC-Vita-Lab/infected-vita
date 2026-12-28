@@ -1,5 +1,34 @@
 # What's New
 
+## Version 2.2 — Two-Gun Controls Overhaul, SGX543 GPU & Platform Hardening (December 2026)
+
+**Dedicated two-gun trigger controls (`R` = Primary Gun, `L` = Viral Gun with 10 Hz hold-to-fire) and refined twin-stick aiming, paired with a full cross-port engine, `vitaGL` (`0016`), PortableKit (`0104`), and Vita platform stability sweep — hardware-verified on retail PS Vita at `57.0 fps` avg (`57.8 fps` steady-state, `60 fps` peak) in Mission 1 on Zero-PC AOT (`+3.1 fps` over v2.1) with `221` packed `.gxp` shaders (`284 / 284` FP16 variants, `0` runtime compiles), `0` arena fallbacks, and `0` crashes.**
+
+### Two-Gun Controls & Aim Feel Overhaul (`infected_controls`, `pad_layout`, `app_platform_hooks`, `CONTROLS.md`)
+- **Dedicated Two-Gun Triggers on Handheld & Controller:**
+  - **Handheld Modern default:** **`R` = Primary Gun** (weapon-aware solid full-auto / 10 Hz semi-auto) and **`L` = Viral Gun** (with new **10 Hz hold-to-fire pulsing** so holding `L` sprays viral shots effortlessly; direct face `Cross` and `Square` remain unmodified).
+  - **`Swap triggers` now works on Handheld too:** Toggling **Swap triggers** in Settings swaps `L` and `R` (`L` = Primary Gun, `R` = Viral Gun) on handheld Vitas as well as swapping `L1/R1 <-> L2/R2` on DS3/DS4/PSTV.
+  - **Rear Touch & DualShock:** Handheld Rear Touch Left (`y` tightened to `[80..520]`) = **Speed Boost** (`Circle`), Rear Touch Right = **Lock-On & Strafe** (`PSP R`). DS3/DS4/PSTV defaults to **`R2` = Primary**, **`L2` = Viral**, **`R1` = Lock-On**, **`L1`/`L3` = Boost**, **`R3`/SELECT tap = Map**.
+- **Smoother Twin-Stick Aiming & Camera Feel:**
+  - Tuned `aim_curve` to `0.55*|v| + 0.45*v^2` for finer micro-aim control at small stick deflections while keeping crisp full-speed turns.
+  - Added Right Stick Y axial/cross deadzone (`|ry| < 0.22 || |ry| < 0.35*|rx|`) and gentle pitch auto-center (`18 deg/s` decay after `0.60 s` idle) so horizontal sweeps never drift the vertical pitch.
+  - Kept yaw-lag tightening (`cam + 0xF8` / `cam + 0x108`) active while unlocked, updated `g_unlocked_gameplay` immediately inside `player_ctrl_wrapper()`, and eliminated the 1-frame Lock-On release tank-turn glitch.
+
+### GPU, `vitaGL 0016` & PortableKit `0104` Upgrades
+- **Freshly Harvested v2.2 Shaders (`221` Packed `.gxp` Binaries, `284 / 284` FP16 Variants, `0` Runtime Compiles):**
+  - Added SGX543 FP16 `6.2e-5` `inversesqrt` NaN guards, `gl_FragColor` `[0, 1]` clamp, and `!defined(MIPPED_TEXTURE)` pre-fetch discard guards in `gl_shaders.cpp`, then re-harvested all `284 / 284` variants (+ `blit`, `sharpen`/`deband`, `fxaa-fast`, `overlay`) on retail PS Vita (`0` compile failures) and packed them into `shaders.vgxpack`.
+- **Native 16-bit SGX543 Textures & GE Correctness (`PortableKit 0104`):**
+  - Enabled native 16-bit SGX543 texture uploads (`5650`/`5551`/`4444`, promoting mipped `5551` to `RGBA8888` safely), fixed SGX543 `MASKFULL` (`7 -> 15`), added `GE CLEARMODE` handling, excluded 2D feedback draws from MSAA, and added audio sink startup/stall pre-roll guards.
+  - Hardened On-Vita AOT (`arm_aot_mem`, `arm_aot`, `arm_aot_vfpu`, `arm_aot_hooks`, `fast_inflate`): native `USER_MAIN_RX` (`0x0C20D050`) + `kuKernelCpuUnrestrictedMemcpy`/`kuKernelFlushCaches`, 32-bit ARM `fast_inflate` dual-refill fix, overlapping `src_len==0` inflate fix, `pinned_dirty_` bitmask fix, and VFPU swapped-halfword peephole guard.
+- **`vitaGL` Patch `0016` & Rebuilt `libvitaGL.a` (Zero `ku*` Imports):**
+  - Replaced per-program uniform history with a global 512 KiB open-addressed `uni_hist` slab (`1024` entries, `2048` buckets, NEON hash), widened the uniform circular pool to 4 MiB (16 B-aligned with wraparound fence), added `sceGxmTransferFinish` mipmap sync + `1xN`/`Nx1`/`mipCount` `0->1` underflow guards, added `vgl_dcache_flush()` via `sceKernelSyncVMDomain` (zero `kubridge` imports), added `NO_DEBUG=1` OOM/signed-overflow guards, and fixed `glReadPixels`/`glBlitNamedFramebuffer`/16-bit subimage alignment and empty-GC wakeup skips.
+
+### Vita Platform, Runtime, Power & Audio Stability
+- **`kubridge_guard` & Runtime Safety:** Wrapped all `kuKernel*`/`kuPower*` calls in `kubridge_guard.cpp` (strictly inside `INFECTED_AOT_ONLY=ON`, keeping static PC builds 100% zero-`kubridge`), strongly linked `pthread_rwlock_*`, fixed null-FD `0x4` data abort in `__wrap__lseek_r`, enforced a `>= 128 KiB` stack floor in `__wrap_pthread_create`, and added `SCE_KERNEL_ATTR_THREAD_PRIO` + 3 s bounded timeout to the stdio lock.
+- **Sleep/Resume, Clocks, Audio & Diagnostics:** Fixed 36–72 min sleep clock wraparound (2 s lag window + lock-free resume reseed), suppressed spurious boot-time `AFTER_SYSTEM_RESUME` events, kept a `444 MHz` clock floor under `500 MHz` profiles so post-sleep resume never stays stuck at `333 MHz`, narrowed PSVshellPlus detection to `PSVshellPlus_Kernel.skprx`, preserved `log.crash.txt` on unclean exit, recycled thread registry slots on join, fixed strict-aliasing in `audio_resample.h`, added a 150 ms post-resume audio drain-stall watchdog, hardened `app_movie_hwdec.cpp`, set explicit thread priorities (`ge-walker -12`, `io 8`, `hd 16`), and updated `gen_order_ld.py` hot-runtime pins (excluding `.text.unlikely.*`).
+
+---
+
 ## Version 2.1.1 — Controls, Shooting & Camera Pitch Hotfix (December 2026)
 
 **Fixes semi-auto shooting on `R` and `Cross`, fixes Right Stick vertical camera pitch & yaw-lag tightening, and hardens PS Vita handheld/virtual-pad port selection — hardware-verified in live Mission 1 gameplay on PS Vita with all `264` pre-compiled shaders (`0` runtime compiles).**

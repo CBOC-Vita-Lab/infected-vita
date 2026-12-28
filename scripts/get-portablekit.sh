@@ -10,7 +10,7 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 dest=${1:-$here/third_party/PortableKit}
 url=${PORTABLEKIT_URL:-https://github.com/TeamGDB/PortableKit.git}
 base=33800c4060c53f3233e08f8ab2cc4590a0872063          # upstream main when the port was last synchronised
-tree=8089ed9ba8f592616104da31f3d9ec4a4ea59c84          # the tree the patched checkout must have
+tree=c4a667e7df6324386db3bd85855fdc3f6f89a1fc          # the tree the patched checkout must have
 
 if [ -e "$dest/.git" ]; then
   echo "$dest already holds a checkout; remove it first to start again" >&2; exit 1

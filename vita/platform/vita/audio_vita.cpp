@@ -66,6 +66,16 @@ struct Audio {
     std::atomic<uint32_t> max_out_us{0};
     std::atomic<uint32_t> reopens{0}, reopen_failures{0}, late_periods{0}, fades{0};
     std::atomic<bool> resumed{false};   // the console slept: the port is checked at the next period
+    std::atomic<uint32_t> resume_epoch{0}; // bumped on resume to arm the 150 ms drain-stall watchdog
+    std::atomic<uint32_t> out_seq{0};      // incremented after each sceAudioOutOutput returns
+    std::atomic<int> live_port{-1};        // atomic mirror of port for safe watchdog release if output wedges
+    std::atomic<uint32_t> port_gen{0};     // incremented on every reopen_port() so watchdog never kills a fresh port
+    std::atomic<uint32_t> watch_trips{0};
+    uint32_t watch_seen_epoch = 0;
+    uint32_t watch_seq = 0;
+    uint32_t watch_gen = 0;
+    uint64_t watch_start_us = 0;
+    bool watch_active = false;
     SceAudioOutPortType type = SCE_AUDIO_OUT_PORT_TYPE_MAIN;   // what was opened, to open it again
     int open_rate = 48000;
     AudioStats st_static;            // port_rate/type/grain/open_rc/resampling filled at open
@@ -98,19 +108,27 @@ void apply_fade_in(int16_t* out, uint32_t frames) {
 }
 
 void release_port_drained() {
-    if (g.port >= 0) {
-        sceAudioOutOutput(g.port, nullptr);   // drain live DMA before releasing port to avoid hang/pop
-        sceAudioOutReleasePort(g.port);
-        g.port = -1;
+    const int p = g.live_port.exchange(-1, std::memory_order_acq_rel);
+    g.port = -1;
+    if (p >= 0) {
+        sceAudioOutOutput(p, nullptr);   // drain live DMA before releasing port to avoid hang/pop
+        sceAudioOutReleasePort(p);
     }
 }
 
 bool reopen_port(const char* why, int rc) {
     for (int attempt = 1; attempt <= 3; attempt++) {
-        release_port_drained();
+        const int old_p = g.live_port.exchange(-1, std::memory_order_acq_rel);
+        g.port = -1;
+        if (old_p >= 0) {
+            // Never call sceAudioOutOutput(old_p, nullptr) on a dead/wedged port: release directly.
+            sceAudioOutReleasePort(old_p);
+        }
         const int port = sceAudioOutOpenPort(g.type, g.grain, g.open_rate, SCE_AUDIO_OUT_MODE_STEREO);
         if (port >= 0) {
+            g.port_gen.fetch_add(1u, std::memory_order_release);
             g.port = port;
+            g.live_port.store(port, std::memory_order_release);
             g.fade_q16 = 0;
             g.last_l = g.last_r = 0;
             g.reopens.fetch_add(1, std::memory_order_relaxed);
@@ -322,15 +340,21 @@ void pump_main(void*) {
         bool submitted = false;
         uint64_t t0 = now_us();
         int rc = -1;
-        if (g.port >= 0) {
+        const int active_port = g.live_port.load(std::memory_order_acquire);
+        if (active_port >= 0) {
             submitted = true;
             beat(kBeatAudio, "audio-out");
-            rc = sceAudioOutOutput(g.port, out);
+            rc = sceAudioOutOutput(active_port, out);
             beat(kBeatAudio, "audio-done");
+            g.out_seq.fetch_add(1, std::memory_order_release);
         }
         uint64_t done = now_us();
         uint32_t dt = (uint32_t)(done - t0);
-        if (rc < 0) {
+        if (rc >= 0 && gap_recovery && dt >= 150000u && retry_on) {
+            // Post-resume drain-stall (> 150 ms): reopen the port cleanly so playback does not stay wedged.
+            logf("audio: post-resume sceAudioOutOutput stalled %u ms; reopening port", (unsigned)(dt / 1000u));
+            reopen_port("post-resume stall", 0);
+        } else if (rc < 0) {
             g.out_errors.fetch_add(1, std::memory_order_relaxed);
             // Sleep or Home can take the port away: drain and release it and open it again, then play this period once more (one retry).
             if (retry_on && reopen_port("output error", rc)) {
@@ -339,6 +363,7 @@ void pump_main(void*) {
                 t0 = now_us();
                 submitted = true;
                 rc = sceAudioOutOutput(g.port, out);
+                g.out_seq.fetch_add(1, std::memory_order_release);
                 done = now_us();
                 dt = (uint32_t)(done - t0);
             }
@@ -414,6 +439,16 @@ bool audio_open(const AudioParams& p) {
     g.resample = (p.sample_rate != rate);
     g.grain = grain;
     g.port = port;
+    g.live_port.store(port, std::memory_order_release);
+    g.port_gen.store(0, std::memory_order_relaxed);
+    g.out_seq.store(0, std::memory_order_relaxed);
+    g.resume_epoch.store(0, std::memory_order_relaxed);
+    g.watch_trips.store(0, std::memory_order_relaxed);
+    g.watch_seen_epoch = 0;
+    g.watch_seq = 0;
+    g.watch_gen = 0;
+    g.watch_start_us = 0;
+    g.watch_active = false;
     g.mask = (uint32_t)ring_frames - 1;
     g.ring = (int16_t*)memalign(64, (size_t)ring_frames * 4);
     g.out[0] = (int16_t*)memalign(64, (size_t)grain * 4);
@@ -427,6 +462,7 @@ bool audio_open(const AudioParams& p) {
         g.ring = g.out[0] = g.out[1] = g.silent = g.stg = nullptr;
         sceAudioOutReleasePort(port);
         g.port = -1;
+        g.live_port.store(-1, std::memory_order_release);
         return false;
     }
     memset(g.ring, 0, (size_t)ring_frames * 4);
@@ -474,6 +510,7 @@ bool audio_open(const AudioParams& p) {
         g.ring = g.out[0] = g.out[1] = g.silent = g.stg = nullptr;
         sceAudioOutReleasePort(port);
         g.port = -1;
+        g.live_port.store(-1, std::memory_order_release);
         return false;
     }
     g.open = true;
@@ -497,7 +534,47 @@ void audio_close() {
 
 bool audio_is_open() { return g.open; }
 
-void audio_note_resume() { g.resumed.store(true); }
+void audio_note_resume() {
+    g.resumed.store(true, std::memory_order_release);
+    g.resume_epoch.fetch_add(1u, std::memory_order_release);
+}
+
+// 150 ms post-resume drain-stall watchdog (polled from plat-power every 100 ms): if the audio pump stays
+// blocked inside sceAudioOutOutput with no progress for >= 150 ms after a resume, release the wedged port
+// to unblock it so the pump reopens cleanly.
+void audio_watchdog_poll() {
+    if (!g.open || !g.run.load(std::memory_order_acquire) || !retry_on) {
+        g.watch_active = false;
+        return;
+    }
+    const uint32_t epoch = g.resume_epoch.load(std::memory_order_acquire);
+    const uint32_t seq = g.out_seq.load(std::memory_order_acquire);
+    const uint32_t gen = g.port_gen.load(std::memory_order_acquire);
+    const uint64_t now = now_us();
+    if (epoch != g.watch_seen_epoch) {
+        g.watch_seen_epoch = epoch;
+        g.watch_active = true;
+        g.watch_start_us = now;
+        g.watch_seq = seq;
+        g.watch_gen = gen;
+        return;
+    }
+    if (!g.watch_active) return;
+    if (seq != g.watch_seq || gen != g.watch_gen) {
+        g.watch_active = false;
+        return;
+    }
+    if (now >= g.watch_start_us && (now - g.watch_start_us) >= 150000ull) {
+        g.watch_active = false;
+        if (g.port_gen.load(std::memory_order_acquire) != g.watch_gen) return;
+        const int stuck = g.live_port.exchange(-1, std::memory_order_acq_rel);
+        const uint32_t trip = g.watch_trips.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        logf("audio: output thread stalled >= 150 ms after resume; releasing port %d to recover (trip #%u)",
+             stuck, (unsigned)trip);
+        if (stuck >= 0) sceAudioOutReleasePort(stuck);
+        g.resumed.store(true, std::memory_order_release);
+    }
+}
 void audio_policy_set(bool fade, bool retry) { fade_on = fade; retry_on = retry; }
 
 bool audio_set_source(AudioSource fn, AudioFill fill, AudioTarget target) {

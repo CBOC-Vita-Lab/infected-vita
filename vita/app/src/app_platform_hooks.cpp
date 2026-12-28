@@ -22,6 +22,8 @@
 #include "overlay/overlay_host.hpp"
 #include "settings/port_settings.hpp"
 
+#include <cstring>
+
 namespace app {
 namespace {
 
@@ -54,6 +56,9 @@ void* gw_thread_start(void (*fn)(void*), void* arg, const char* name, int core, 
     d.arg = arg;
     d.stack_bytes = stack_bytes;
     d.core = core;
+    if (name && std::strcmp(name, "ge-walker") == 0) {
+        d.priority = -12;
+    }
     return plat::thread_start(d);
 }
 void gw_thread_join(void* t) { plat::thread_join(static_cast<plat::Thread*>(t)); }
@@ -130,7 +135,7 @@ bool pad_read(portablekit::PadSample& out) {
 
     padlayout::Options popt;
     popt.modern = modern;
-    popt.in_gameplay = in_gameplay && !menu_open;
+    popt.in_gameplay = in_gameplay && !menu_open && (!hooks || infected::controls::hook_tick_fresh());
     popt.auto_fire = port::auto_fire();
     // Hold solid kCross ONLY when the active weapon is confirmed full-auto (MP5, Chainsaw); semi-auto weapons
     // (Pistol, Shotgun) prime on press (f_088A0904) and fire on release (f_088A0BDC), so they pulse cleanly.
@@ -151,7 +156,8 @@ bool pad_read(portablekit::PadSample& out) {
 
     // In unlocked Modern twin-stick gameplay, zero the PSP analog stick so CPSPStndController does not tank-turn
     // Officer Stevens from Left Stick X while the engine hook drives true 360-degree strafe + movement.
-    if (modern && !menu_open && hooks && infected::controls::is_unlocked_gameplay() && infected::controls::hook_drive_fresh()) {
+    if (modern && !menu_open && hooks && infected::controls::is_unlocked_gameplay() &&
+        (infected::controls::hook_drive_fresh() || infected::controls::hook_tick_fresh())) {
         out.analog_x = 128u;
         out.analog_y = 128u;
     } else {
@@ -248,7 +254,7 @@ void install_platform_hooks() {
     hd.thread_join = &gw_thread_join;
     hd.sleep_us = &hd_sleep_us;
     hd.core = plat::helper_core();
-    hd.priority = 8;   // Low priority on helper core so background texture loading does not preempt gameplay.
+    hd.priority = 16;   // Lowest priority on helper core so background HD texture builds never starve disc I/O (8) or GE walking (-12).
     portablekit::gpu::set_hd_thread_platform(hd);
     plat::logf("hdtex: the async texture loader will run on core %d at low priority", hd.core);
 

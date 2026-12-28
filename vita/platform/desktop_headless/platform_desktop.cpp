@@ -462,6 +462,7 @@ bool pad_poll(PadState* out) {
     out->time_us = now_us();
     return true;
 }
+void pad_set_fresh(bool) {}
 
 // ---------------------------------------------------------------- audio (null sink at real-time rate)
 namespace {

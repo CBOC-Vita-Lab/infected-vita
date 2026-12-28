@@ -82,13 +82,16 @@ struct Options {
     bool auto_fire = true;          // hold-to-fire enabled
     bool native_auto_fire = false;  // true ONLY for full-auto weapons (MP5/Chainsaw) -> solid kCross; false for semi-auto -> 10 Hz pulse
     bool twin_stick_hooks = false;  // true when twin-stick camera hooks are active (do not map right_y -> Map)
-    bool rear_touch = true;         // enable Vita rear touchpad Viral Gun / Speed Boost
-    bool swap_triggers = false;     // on DS3/DS4: swap L1/R1 <-> L2/R2
+    bool rear_touch = true;         // enable Vita rear touchpad Lock-On / Speed Boost
+    bool swap_triggers = false;     // handheld: swap R/L (Primary/Viral); DS3/DS4: swap L1/R1 <-> L2/R2
 };
 
 struct State {
     bool fire_down = false;          // Primary fire trigger was down at the last read
-    uint64_t fire_since_us = 0;      // When primary fire went down (fallback pulse phase)
+    uint64_t fire_since_us = 0;      // When primary fire went down (semi-auto pulse phase)
+
+    bool viral_down = false;         // Viral gun trigger was down at the last read
+    uint64_t viral_since_us = 0;     // When viral gun trigger went down (10 Hz pulse phase)
 
     bool select_down = false;        // SELECT currently held in Modern gameplay
     bool select_saw_start = false;   // START was pressed while SELECT was held (settings menu combo)
@@ -98,6 +101,8 @@ struct State {
     void reset() {
         fire_down = false;
         fire_since_us = 0;
+        viral_down = false;
+        viral_since_us = 0;
         select_down = false;
         select_saw_start = false;
         select_since_us = 0;
@@ -105,14 +110,14 @@ struct State {
     }
 };
 
-// Returns true if the player is holding Primary Fire (R1/R2 in Modern gameplay, or Cross).
+// Returns true if the player is holding Primary Fire (R/L in handheld Modern, R2/R1 on DS3/DS4, or Cross).
 inline bool is_fire_held(const Input& in, const Options& opt) {
     if (in.buttons & kCross) return true;
     if (!opt.modern || !opt.in_gameplay) return false;
     if (in.has_ext_triggers) {
         return opt.swap_triggers ? ((in.buttons & kRTrigger) != 0u) : ((in.buttons & kR2) != 0u);
     }
-    return (in.buttons & kRTrigger) != 0u;
+    return opt.swap_triggers ? ((in.buttons & kLTrigger) != 0u) : ((in.buttons & kRTrigger) != 0u);
 }
 
 inline uint32_t apply(State& st, const Input& in, const Options& opt, uint64_t now_us) {
@@ -163,20 +168,25 @@ inline uint32_t apply(State& st, const Input& in, const Options& opt, uint64_t n
     if (in.has_ext_triggers) {
         if (!opt.swap_triggers) {
             fire_trigger  = (in.buttons & kR2) != 0u;
-            lock_trigger  = (in.buttons & kL2) != 0u;
-            viral_trigger = (in.buttons & kRTrigger) != 0u;
+            viral_trigger = (in.buttons & kL2) != 0u;
+            lock_trigger  = (in.buttons & kRTrigger) != 0u;
             boost_trigger = ((in.buttons & kLTrigger) != 0u) || ((in.buttons & kL3) != 0u);
         } else {
             fire_trigger  = (in.buttons & kRTrigger) != 0u;
-            lock_trigger  = (in.buttons & kLTrigger) != 0u;
-            viral_trigger = (in.buttons & kR2) != 0u;
+            viral_trigger = (in.buttons & kLTrigger) != 0u;
+            lock_trigger  = (in.buttons & kR2) != 0u;
             boost_trigger = ((in.buttons & kL2) != 0u) || ((in.buttons & kL3) != 0u);
         }
         if (in.buttons & kR3) map_trigger = true;
     } else {
-        fire_trigger  = (in.buttons & kRTrigger) != 0u;
-        lock_trigger  = (in.buttons & kLTrigger) != 0u;
-        viral_trigger = opt.rear_touch && in.rear_right;
+        if (!opt.swap_triggers) {
+            fire_trigger  = (in.buttons & kRTrigger) != 0u;
+            viral_trigger = (in.buttons & kLTrigger) != 0u;
+        } else {
+            fire_trigger  = (in.buttons & kLTrigger) != 0u;
+            viral_trigger = (in.buttons & kRTrigger) != 0u;
+        }
+        lock_trigger  = opt.rear_touch && in.rear_right;
         boost_trigger = opt.rear_touch && in.rear_left;
         if (!opt.twin_stick_hooks && (in.right_y <= kStickLow || in.right_y >= kStickHigh)) {
             map_trigger = true;
@@ -184,9 +194,23 @@ inline uint32_t apply(State& st, const Input& in, const Options& opt, uint64_t n
     }
 
     if (lock_trigger)  out |= kRTrigger;
-    if (viral_trigger) out |= kSquare;
     if (boost_trigger) out |= kCircle;
     if (map_trigger)   out |= kLTrigger;
+
+    if (viral_trigger) {
+        if (!st.viral_down) {
+            st.viral_down = true;
+            st.viral_since_us = now_us;
+        }
+        if (!opt.auto_fire) {
+            out |= kSquare;
+        } else {
+            const uint64_t held = now_us >= st.viral_since_us ? now_us - st.viral_since_us : 0;
+            if (((held / kAutoFireHalfPeriodUs) & 1u) == 0u) out |= kSquare;
+        }
+    } else {
+        st.viral_down = false;
+    }
 
     if (fire_trigger) {
         if (!st.fire_down) {

@@ -1,6 +1,8 @@
 #include "app_stdio_lock.h"
+#include "vita_rend_arena.h"
 
 #include <atomic>
+#include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
 
@@ -23,6 +25,7 @@ int __real_fflush(FILE*);
 FILE* __real_fopen(const char*, const char*);
 FILE* __real_freopen(const char*, const char*, FILE*);
 FILE* __real_fdopen(int, const char*);
+FILE* __real_tmpfile(void);
 int __real_fclose(FILE*);
 }
 
@@ -31,15 +34,19 @@ namespace {
 
 // A recursive lock made of a light-weight mutex and the owner's thread id (libc calls that are themselves wrapped, such as
 // assert's fprintf, may nest). Created on first use: stdio is used before main() runs.
-SceKernelLwMutexWork g_mtx;
-std::atomic<int> g_state{0};
+// Uses priority-ordered waiters (SCE_KERNEL_ATTR_THREAD_PRIO) and a bounded 3-second timeout so a thread that crashes
+// while holding the lock can never deadlock app_fatal / crash logging.
+constexpr SceUInt kStdioLockTimeoutUs = 3000000u;
+alignas(8) SceKernelLwMutexWork g_mtx;
+std::atomic<int> g_state{0};   // 0 not made, 1 being made, 2 ready, 3 could not be made (no locking then)
 std::atomic<int> g_owner{0};   // thread id of the holder: the lock is made recursive here, not left to the attribute
-int g_depth = 0;   // 0 not made, 1 being made, 2 ready, 3 could not be made (no locking then)
+int g_depth = 0;
 bool g_stdio_on = true;
 bool g_fopen_on = true;
 bool g_timing_on = false;
+std::atomic<bool> g_fatal_bypass{false};
 std::atomic<uint64_t> g_locked{0}, g_opens{0};
-std::atomic<uint32_t> g_max_wait{0}, g_max_hold_open{0};
+std::atomic<uint32_t> g_max_wait{0}, g_max_hold_open{0}, g_lock_timeouts{0};
 
 bool ready() {
     int st = g_state.load(std::memory_order_acquire);
@@ -47,20 +54,31 @@ bool ready() {
     if (st == 3) return false;
     int zero = 0;
     if (g_state.compare_exchange_strong(zero, 1)) {
-        g_state.store(sceKernelCreateLwMutex(&g_mtx, "app-stdio", 0, 0, nullptr) >= 0 ? 2 : 3, std::memory_order_release);
+        int rc = sceKernelCreateLwMutex(&g_mtx, "app-stdio", SCE_KERNEL_ATTR_THREAD_PRIO, 0, nullptr);
+        if (rc < 0) rc = sceKernelCreateLwMutex(&g_mtx, "app-stdio", 0, 0, nullptr);
+        g_state.store(rc >= 0 ? 2 : 3, std::memory_order_release);
     } else {
         while (g_state.load(std::memory_order_acquire) == 1) sceKernelDelayThread(10);
     }
     return g_state.load(std::memory_order_acquire) == 2;
 }
 
+bool lock_bounded() {
+    if (sceKernelTryLockLwMutex(&g_mtx, 1) >= 0) return true;
+    SceUInt timeout = kStdioLockTimeoutUs;
+    if (sceKernelLockLwMutex(&g_mtx, 1, &timeout) >= 0) return true;
+    g_lock_timeouts.fetch_add(1, std::memory_order_relaxed);
+    return false;
+}
+
 struct Guard {
     bool held = false;
     bool nested = false;
+    bool timed_out = false;
     uint64_t t0 = 0;
     bool timed;
     explicit Guard(bool enabled, bool time_hold = false) : timed(time_hold && g_timing_on) {
-        if (!enabled || !ready()) return;
+        if (!enabled || g_fatal_bypass.load(std::memory_order_acquire) || !ready()) return;
         const int me = (int)sceKernelGetThreadId();
         if (g_owner.load(std::memory_order_acquire) == me) {   // nested (a wrapped call inside a wrapped call)
             g_depth++;
@@ -69,7 +87,10 @@ struct Guard {
             return;
         }
         const uint64_t w0 = g_timing_on ? sceKernelGetProcessTimeWide() : 0;
-        sceKernelLockLwMutex(&g_mtx, 1, nullptr);
+        if (!lock_bounded()) {
+            timed_out = true;
+            return;
+        }
         g_owner.store(me, std::memory_order_release);
         g_depth = 1;
         if (g_timing_on) {
@@ -97,6 +118,11 @@ struct Guard {
 };
 
 
+struct RendArenaBypassGuard {
+    RendArenaBypassGuard() { infected_rend_arena_bypass_push(); }
+    ~RendArenaBypassGuard() { infected_rend_arena_bypass_pop(); }
+};
+
 bool stdio_on() { return g_stdio_on; }
 bool fopen_on() { return g_fopen_on; }
 void count_locked() { g_locked.fetch_add(1, std::memory_order_relaxed); }
@@ -109,16 +135,20 @@ void stdio_lock_configure(bool stdio_on, bool fopen_on, bool timing_on) {
     g_fopen_on = fopen_on;
     g_timing_on = timing_on;
 }
-void stdio_lock_acquire() {
-    if (!g_fopen_on || !ready()) return;
+void stdio_lock_set_fatal_bypass(bool bypass) {
+    g_fatal_bypass.store(bypass, std::memory_order_release);
+}
+bool stdio_lock_acquire() {
+    if (!g_fopen_on || g_fatal_bypass.load(std::memory_order_acquire) || !ready()) return true;
     const int me = (int)sceKernelGetThreadId();
     if (g_owner.load(std::memory_order_acquire) == me) {
         g_depth++;
-        return;
+        return true;
     }
-    sceKernelLockLwMutex(&g_mtx, 1, nullptr);
+    if (!lock_bounded()) return false;
     g_owner.store(me, std::memory_order_release);
     g_depth = 1;
+    return true;
 }
 void stdio_lock_release() {
     if (!g_fopen_on || !ready()) return;
@@ -168,8 +198,33 @@ int __wrap_fputc(int c, FILE* f) { W; return __real_fputc(c, f); }
 int __wrap_putc(int c, FILE* f) { W; return __real_putc(c, f); }
 size_t __wrap_fwrite(const void* p, size_t size, size_t n, FILE* f) { W; return __real_fwrite(p, size, n, f); }
 int __wrap_fflush(FILE* f) { W; return __real_fflush(f); }
-FILE* __wrap_fopen(const char* path, const char* mode) { O; return __real_fopen(path, mode); }
-FILE* __wrap_freopen(const char* path, const char* mode, FILE* f) { O; return __real_freopen(path, mode, f); }
-FILE* __wrap_fdopen(int fd, const char* mode) { O; return __real_fdopen(fd, mode); }
-int __wrap_fclose(FILE* f) { O; return __real_fclose(f); }
+FILE* __wrap_fopen(const char* path, const char* mode) {
+    O;
+    if (guard.timed_out) { errno = EBUSY; return nullptr; }
+    app::RendArenaBypassGuard arena_bypass;
+    return __real_fopen(path, mode);
+}
+FILE* __wrap_freopen(const char* path, const char* mode, FILE* f) {
+    O;
+    if (guard.timed_out) { errno = EBUSY; return nullptr; }
+    app::RendArenaBypassGuard arena_bypass;
+    return __real_freopen(path, mode, f);
+}
+FILE* __wrap_fdopen(int fd, const char* mode) {
+    O;
+    if (guard.timed_out) { errno = EBUSY; return nullptr; }
+    app::RendArenaBypassGuard arena_bypass;
+    return __real_fdopen(fd, mode);
+}
+FILE* __wrap_tmpfile(void) {
+    O;
+    if (guard.timed_out) { errno = EBUSY; return nullptr; }
+    app::RendArenaBypassGuard arena_bypass;
+    return __real_tmpfile();
+}
+int __wrap_fclose(FILE* f) {
+    O;
+    app::RendArenaBypassGuard arena_bypass;
+    return __real_fclose(f);
+}
 }

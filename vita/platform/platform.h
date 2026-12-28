@@ -118,7 +118,7 @@ ClockReport clocks_set_max();
 int clock_set_arm(int mhz, int* applied_mhz);
 // 500 MHz comes from a PSVshellPlus profile for this title (ur0:data/PSVshell/profiles/INFC00001, 28 bytes), which PSVshellPlus applies when the
 // application becomes active: a profile written now acts from the next start.
-// psvshell_installed(): ur0:tai/PSVshellPlus_Kernel.skprx exists or the folder ur0:data/PSVshell/profiles/ does (always false on the desktop).
+// psvshell_installed(): ur0:tai/PSVshellPlus_Kernel.skprx or ux0:tai/PSVshellPlus_Kernel.skprx exists (always false on the desktop).
 bool psvshell_installed();
 // Makes the profile say `mhz` (500 or 444): 500 writes ours when there is none or ours at 444; 444 changes ours at 500 and never creates one. The write
 // goes to a temporary file that is then renamed. Returns 1 written (acts from the next start), 0 already as wanted (or 444 and no profile of ours),
@@ -329,6 +329,8 @@ struct PadState {
 // passed raw (0..255) so pad_layout applies the player's configurable radial deadzone. SCE_CTRL_PSBUTTON maps to PAD_HOME.
 // Returns false if the pad could not be read (state is then neutral).
 bool pad_poll(PadState* out);
+// When true (config.txt pad_fresh=1), bypasses the 2 ms hardware pad poll cache in pad_poll().
+void pad_set_fresh(bool on);
 // The front touch screen as a button for the settings menu: true once per finger-down inside the top-right corner (about the
 // right 16 % of the width and the top 20 % of the height of the 1920 x 1088 panel). Edge triggered: a finger that stays down
 // does not repeat. Call from the thread that polls the pad. Desktop: always false.

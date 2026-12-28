@@ -117,9 +117,10 @@ std::atomic<float> g_pitch_bias_deg{0.0f};
 std::atomic<std::uint32_t> g_last_cam{0u};
 std::atomic<bool> g_last_unlocked{false};
 
-// Lock-on target cycle edge-trigger state (guest thread only).
+// Lock-on target cycle edge-trigger & pitch auto-center idle state (guest thread only).
 bool g_flick_armed{true};
 float g_flick_cooldown{0.0f};
+float g_pitch_idle_s{0.0f};
 
 constexpr std::uint32_t kFreshFrames = 2u;
 constexpr float kPitchMinDeg = -10.0f;
@@ -129,7 +130,7 @@ constexpr float kPitchSensScale = 0.55f;
 
 inline float aim_curve(float v) noexcept {
     const float av = std::fabs(v);
-    return (v >= 0.0f ? 1.0f : -1.0f) * (0.35f * av + 0.65f * v * v);
+    return (v >= 0.0f ? 1.0f : -1.0f) * (0.55f * av + 0.45f * v * v);
 }
 
 inline float aim_sens_deg_per_sec() noexcept {
@@ -210,6 +211,7 @@ void player_ctrl_wrapper(psprecomp::CorpusRuntime &, psprecomp::AllegrexContext 
             const std::uint32_t flip_state = rd32(ctrl + 0x120u);
             const bool unlocked = (lock_state == 0u || lock_state == 3u) && flip_state == 0u;
             g_last_unlocked.store(unlocked, std::memory_order_relaxed);
+            g_unlocked_gameplay.store(unlocked, std::memory_order_release);
             const float dt = read_msg_dt(msg);
 
             const float lx = g_lx.load(std::memory_order_relaxed);
@@ -227,8 +229,9 @@ void player_ctrl_wrapper(psprecomp::CorpusRuntime &, psprecomp::AllegrexContext 
                 // 1. Right Stick X -> Smooth Yaw Turning
                 const float rx_c = aim_curve(rx);
                 const float sens_deg_s = aim_sens_deg_per_sec();
+                const bool turning = std::fabs(rx_c) > 0.001f;
 
-                if (std::fabs(rx_c) > 0.001f && dt > 0.0f) {
+                if (turning && dt > 0.0f) {
                     const float delta_deg = -rx_c * sens_deg_s * dt;
                     const float orig_max_turn = rdf(player + 0x478u);
                     if (std::fabs(delta_deg) > orig_max_turn) {
@@ -240,12 +243,13 @@ void player_ctrl_wrapper(psprecomp::CorpusRuntime &, psprecomp::AllegrexContext 
                     call_guest_fast_or_dispatch(g_turn_fn, kTurnPlayerFn);
                     ctx = saved;
                     wrf(player + 0x478u, orig_max_turn);
+                }
 
-                    const std::uint32_t cam = g_last_cam.load(std::memory_order_relaxed);
-                    if (in_ram(cam) && rd32(cam + 4u) == kCamLookAtVtable) {
-                        wrf(cam + 0xF8u, rdf(cam + 0xF8u) * 0.25f);
-                        wrf(cam + 0x108u, 0.0f);
-                    }
+                // Keep camera yaw-lag tightening smoothly active while unlocked (tighter while turning, gentle decay on release).
+                const std::uint32_t cam = g_last_cam.load(std::memory_order_relaxed);
+                if (in_ram(cam) && rd32(cam + 4u) == kCamLookAtVtable) {
+                    wrf(cam + 0xF8u, rdf(cam + 0xF8u) * (turning ? 0.25f : 0.60f));
+                    wrf(cam + 0x108u, 0.0f);
                 }
 
                 // 2. Left Stick -> True 360-degree Strafe + Move (analog speed)
@@ -322,7 +326,12 @@ void camera_handle_events_wrapper(psprecomp::CorpusRuntime &, psprecomp::Allegre
         }
     }
 
-    if (is_cam_tick && live_gate()) {
+    const bool live = live_gate();
+    if (!live) {
+        g_pitch_idle_s = 0.0f;
+    }
+
+    if (is_cam_tick && live) {
         const std::uint32_t ctrl = rd32(kPlayerCtrlSingleton);
         const bool unlocked = (in_ram(ctrl) && rd32(ctrl + 4u) == kPlayerCtrlVtable)
                                   ? is_ctrl_unlocked(ctrl)
@@ -336,13 +345,33 @@ void camera_handle_events_wrapper(psprecomp::CorpusRuntime &, psprecomp::Allegre
         float bias = std::clamp(g_pitch_bias_deg.load(std::memory_order_relaxed), min_bias, max_bias);
         if (unlocked) {
             const float dt = read_msg_dt(msg);
+            const float rx = g_rx.load(std::memory_order_relaxed);
             const float ry = g_ry.load(std::memory_order_relaxed);
-            const float pitch_in = portablekit::port::invert_y() ? -ry : ry;
-            const float ry_c = aim_curve(pitch_in);
-            if (dt > 0.0f && std::fabs(ry_c) > 0.001f) {
-                const float pitch_deg_s = kPitchSensScale * aim_sens_deg_per_sec();
-                bias = std::clamp(bias + ry_c * pitch_deg_s * dt, min_bias, max_bias);
-                g_pitch_bias_deg.store(bias, std::memory_order_relaxed);
+            const float y_thresh = std::max(0.22f, 0.35f * std::fabs(rx));
+            const float abs_ry = std::fabs(ry);
+            const float effective_ry = (abs_ry <= y_thresh)
+                ? 0.0f
+                : ((ry >= 0.0f ? 1.0f : -1.0f) * (abs_ry - y_thresh) / (1.0f - y_thresh));
+            if (effective_ry != 0.0f) {
+                g_pitch_idle_s = 0.0f;
+                const float pitch_in = portablekit::port::invert_y() ? -effective_ry : effective_ry;
+                const float ry_c = aim_curve(pitch_in);
+                if (dt > 0.0f && std::fabs(ry_c) > 0.001f) {
+                    const float pitch_deg_s = kPitchSensScale * aim_sens_deg_per_sec();
+                    bias = std::clamp(bias + ry_c * pitch_deg_s * dt, min_bias, max_bias);
+                    g_pitch_bias_deg.store(bias, std::memory_order_relaxed);
+                }
+            } else if (dt > 0.0f) {
+                g_pitch_idle_s = std::min(1.0f, g_pitch_idle_s + dt);
+                if (g_pitch_idle_s >= 0.60f && bias != 0.0f) {
+                    const float step = 18.0f * dt;
+                    if (std::fabs(bias) <= step) {
+                        bias = 0.0f;
+                    } else {
+                        bias += (bias > 0.0f ? -step : step);
+                    }
+                    g_pitch_bias_deg.store(bias, std::memory_order_relaxed);
+                }
             }
         }
 
@@ -382,6 +411,7 @@ void install(psprecomp::Runtime &runtime) {
     g_last_unlocked.store(false, std::memory_order_relaxed);
     g_flick_armed = true;
     g_flick_cooldown = 0.0f;
+    g_pitch_idle_s = 0.0f;
 
     if (bot_or_script_active()) {
         std::fprintf(stderr, "[controls] twin-stick hooks NOT installed: bot/script active (the stick passes through to the game)\n");

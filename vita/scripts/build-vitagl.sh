@@ -50,6 +50,15 @@ if [ "$variant" = debug ] || [ "$variant" = profile ]; then CCX="$CCX -DsceClibP
 
 rm -rf "$dir"; cp -r "$VITA_WS/third_party/vitaGL" "$dir"
 cd "$dir"
+for p in "$VITA_WS"/scripts/patches/vitagl-*.patch; do
+  [ -f "$p" ] || continue
+  if git apply --reverse --check "$p" >/dev/null 2>&1; then
+    continue
+  elif git apply --check "$p" >/dev/null 2>&1; then
+    echo "Applying $(basename "$p")..."
+    git apply "$p"
+  fi
+done
 nice -n 10 make -j${VGL_JOBS:-2} CC="$CCX" CXX="$CXXX" $FLAGS 2>&1 | tail -25
 cp libvitaGL.a "$VITA_SYSROOT/lib/libvitaGL$SUFFIX.a"
 cp source/vitaGL.h "$VITA_SYSROOT/include/vitaGL.h"

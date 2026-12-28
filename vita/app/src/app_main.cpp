@@ -58,6 +58,7 @@
 #if defined(INFECTED_AOT_ONLY)
 #include "psprecomp/arm_aot.hpp"
 #include "psprecomp/exec.hpp"
+extern "C" bool infected_kubridge_available(void);
 #include "psprecomp/sha256.hpp"
 #endif
 #include "gpu/ge_worker.hpp"
@@ -307,6 +308,7 @@ int main(int, char**) {
     plat::core3_retry_set((int)app::cfg_int("core3_retries", 20));   // tries of the core-3 probe
     plat::core3_watch_set(app::cfg_bool("core3_watchdog", true));
     plat::power_tick_set(app::cfg_bool("power_tick", true));
+    plat::pad_set_fresh(app::cfg_bool("pad_fresh", false));
     plat::audio_policy_set(app::cfg_bool("audio_fade", true), app::cfg_bool("audio_retry", true));
     plat::core3_allow(!safe_mode && app::cfg_bool("core3", true));
     plat::core3_unlock_allow(!safe_mode && app::cfg_bool("core3_unlock", true));
@@ -400,6 +402,7 @@ int main(int, char**) {
     const std::string mode = app::bench_mode();
     if (mode == "ge_replay") {
         const int rc = app::bench_ge_replay();
+        app::boot_guard_mark_healthy();
         plat::shutdown();
         plat::exit_process(rc);
     }
@@ -414,6 +417,7 @@ int main(int, char**) {
         app::fatal("Game data not usable", iso.message);
     }
 
+    bool shader_harvest_early_exit = false;
     try {
         // ---- guest memory, runtime, executable
         app::ui::loading_phase("Preparing memory", 0.14f, 0.16f, false, 2.0f);
@@ -443,7 +447,7 @@ int main(int, char**) {
         for (const EmbeddedNid& entry : kEmbeddedNids) runtime.nids().add(entry.library, entry.nid, entry.name);
         (void)elf.load_and_relocate(runtime.memory(), load_base);
 #if defined(INFECTED_AOT_ONLY)
-        if (!psprecomp::arm_aot::ExecCodeBuffer::available()) {
+        if (!psprecomp::arm_aot::ExecCodeBuffer::available() || !infected_kubridge_available()) {
             static constexpr char kNoKubridge[] =
                 "kubridge.skprx is required for Vita-only AOT mode. "
                 "Install kubridge.skprx under *KERNEL in ur0:tai/config.txt and reboot.";
@@ -618,40 +622,67 @@ int main(int, char**) {
         plat::logf("%s", app::memory_line().c_str());
         plat::log_request_flush();
 
-        // ---- run: the guest on core 0, the GE list walk + GL submission on core 1 (this thread owns the GL context);
-        // perf.threaded_renderer=off (settings.txt) or threaded_renderer=0 (config.txt) runs everything on this thread as before.
-        const bool want_threaded = portablekit::gpu::ge_worker_setting_enabled() && mode != "ge_replay";
-        bool ran_threaded = false;
-        if (want_threaded) {
-            GuestRun guest{};
-            if (portablekit::gpu::SplitRenderer* split = portablekit::gpu::split_of(portablekit::media_renderer())) {
-                // config.txt ge_split=1: the list walk and vertex decode on core 2, GL submission on core 1 (this thread).
-                plat::logf("threaded renderer: guest executor on core 0, GE list walker on core 2, GL thread on core 1");
-                ran_threaded = split->run(portablekit::gpu::ge_worker(), &guest_thread_main, &guest, 0, 1024 * 1024, 2, 1024 * 1024, 1);
-            } else {
-                plat::logf("threaded renderer: guest executor on core 0, GE thread on core 1");
-                ran_threaded = portablekit::gpu::ge_worker().run_with_guest_thread(&guest_thread_main, &guest, 0, 1024 * 1024, 1);
+        if (app::cfg_int("shader_harvest", 0) != 0) {
+            plat::logf("shader_harvest: precompiling all listed variants and post passes on GL thread...");
+            if (portablekit::gpu::Renderer* r = portablekit::gpu::innermost(portablekit::media_renderer())) {
+                int steps = 0;
+                while (r->warm_up_step(1000000u)) {
+                    if ((++steps % 25) == 0) {
+                        plat::logf("shader_harvest: %d steps done...", steps);
+                        plat::log_request_flush();
+                    }
+                }
+                plat::logf("shader_harvest: complete (%d steps)", steps);
+                plat::log_request_flush();
             }
-            if (ran_threaded && !guest.error.empty()) throw std::runtime_error(guest.error);
-            if (!ran_threaded) plat::logf("threaded renderer: the guest thread could not be started; running on this thread");
-        } else {
-            plat::logf("threaded renderer: off");
+            if (app::cfg_int("shader_harvest_exit", 0) != 0) {
+                shader_harvest_early_exit = true;
+            }
         }
-        if (!ran_threaded) portablekit::kernel().run_main();
-        const std::string reason = runtime.stop_reason();
-        plat::logf("runtime stopped: %s", reason.empty() ? "(no reason)" : reason.c_str());
-        app::status::report("final");
-        plat::logf("%s", app::memory_line().c_str());
-        if (mode == "cpu") app::bench_cpu_report(reason.c_str());
-        if (!is_normal_stop(reason)) {
-            app::status::set_runtime(nullptr);
-            app::status::shutdown();
-            app::fatal("The game stopped", reason, true, g_cpu.pc);
+
+        if (!shader_harvest_early_exit) {
+            // ---- run: the guest on core 0, the GE list walk + GL submission on core 1 (this thread owns the GL context);
+            // perf.threaded_renderer=off (settings.txt) or threaded_renderer=0 (config.txt) runs everything on this thread as before.
+            const bool want_threaded = portablekit::gpu::ge_worker_setting_enabled() && mode != "ge_replay";
+            bool ran_threaded = false;
+            if (want_threaded) {
+                GuestRun guest{};
+                if (portablekit::gpu::SplitRenderer* split = portablekit::gpu::split_of(portablekit::media_renderer())) {
+                    // config.txt ge_split=1: the list walk and vertex decode on core 2, GL submission on core 1 (this thread).
+                    plat::logf("threaded renderer: guest executor on core 0, GE list walker on core 2, GL thread on core 1");
+                    ran_threaded = split->run(portablekit::gpu::ge_worker(), &guest_thread_main, &guest, 0, 1024 * 1024, 2, 1024 * 1024, 1);
+                } else {
+                    plat::logf("threaded renderer: guest executor on core 0, GE thread on core 1");
+                    ran_threaded = portablekit::gpu::ge_worker().run_with_guest_thread(&guest_thread_main, &guest, 0, 1024 * 1024, 1);
+                }
+                if (ran_threaded && !guest.error.empty()) throw std::runtime_error(guest.error);
+                if (!ran_threaded) plat::logf("threaded renderer: the guest thread could not be started; running on this thread");
+            } else {
+                plat::logf("threaded renderer: off");
+            }
+            if (!ran_threaded) portablekit::kernel().run_main();
+            const std::string reason = runtime.stop_reason();
+            plat::logf("runtime stopped: %s", reason.empty() ? "(no reason)" : reason.c_str());
+            app::status::report("final");
+            plat::logf("%s", app::memory_line().c_str());
+            if (mode == "cpu") app::bench_cpu_report(reason.c_str());
+            if (!is_normal_stop(reason)) {
+                app::status::set_runtime(nullptr);
+                app::status::shutdown();
+                app::fatal("The game stopped", reason, true, g_cpu.pc);
+            }
         }
     } catch (const std::exception& e) {
         app::status::set_runtime(nullptr);
         app::status::shutdown();
         app::fatal("Infected stopped", std::string("exception: ") + e.what(), true, g_cpu.pc);
+    }
+
+    if (shader_harvest_early_exit) {
+        app::boot_guard_mark_healthy();
+        plat::log_request_flush();
+        plat::shutdown();
+        plat::exit_process(0);
     }
 
     {

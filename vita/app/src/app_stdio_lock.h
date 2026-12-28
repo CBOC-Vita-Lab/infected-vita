@@ -18,7 +18,8 @@ struct StdioLockStats {
     uint32_t max_hold_open_us = 0;   // the longest an open or close held it
 };
 void stdio_lock_configure(bool stdio_on, bool fopen_on, bool timing_on = false);
-void stdio_lock_acquire();
+void stdio_lock_set_fatal_bypass(bool bypass);
+bool stdio_lock_acquire();
 void stdio_lock_release();
 StdioLockStats stdio_lock_stats();
 }  // namespace app

@@ -90,13 +90,13 @@ The heavier optional visuals are **Pixel lighting**, **MSAA 4x**, **Sharpen / De
 
 | Option | Values (default in bold) | What it does |
 | --- | --- | --- |
-| **Button layout** | **Modern**, Classic | **Modern** turns live gameplay into a twin-stick shooter (while game menus keep the standard PSP buttons): the **left stick** moves and strafes in 360°, the **right stick** aims the camera, **R** (or **R2** on PSTV/DS3/DS4) fires, **L** (or **L2**) locks on and strafes, and tapping **SELECT** (or **R3**) opens the map. **Classic** is the PSP layout unchanged. |
-| **Hold to fire** | **On**, Off | With the Modern layout, holding the fire button keeps shooting continuously instead of requiring a tap per shot. |
+| **Button layout** | **Modern**, Classic | **Modern** turns live gameplay into a twin-stick shooter (while game menus keep the standard PSP buttons): the **left stick** moves and strafes in 360°, the **right stick** aims the camera, **R** (or **R2** on PSTV/DS3/DS4) fires the Primary Gun (**Cross**), **L** (or **L2**) fires the Viral Gun (**Square**), **Rear touch Right** (or **R1**) locks on and strafes, **Rear touch Left** (or **L1/L3**) activates Speed Boost, and tapping **SELECT** (or **R3**) opens the map. **Classic** is the PSP layout unchanged. |
+| **Hold to fire** | **On**, Off | With the Modern layout, holding the Primary or Viral gun trigger keeps shooting continuously instead of requiring a tap per shot. |
 | **Aim sensitivity** | 1–10 (default **4**) | How quickly the right stick turns and pitches the camera in Modern twin-stick gameplay (`95–405 deg/s`). |
 | **Invert Y** | **Off**, On | Flips the vertical (pitch) direction of the right stick in Modern twin-stick gameplay. |
 | **Stick deadzone** | 5%, **10%**, 15%, 20% | Circular radial deadzone with smooth rescaling applied to both sticks in all modes, eliminating stick drift without square-axis snapping. |
-| **Rear touch** | **On**, Off | On a handheld PS Vita in Modern gameplay, tapping the upper-right rear touchpad fires the viral gun (**Square**) and the upper-left activates speed boost (**Circle**). Outer and lower edges are ignored to avoid accidental palm touches. |
-| **Swap triggers** | **Off**, On | On PSTV or a paired DS3/DS4 controller in Modern gameplay, swaps **L1/R1** and **L2/R2** so the bumpers fire and lock on while the triggers activate viral gun and speed boost. |
+| **Rear touch** | **On**, Off | On a handheld PS Vita in Modern gameplay, touching the upper-right rear touchpad locks on and strafes (**PSP R**) and the upper-left activates speed boost (**Circle**). Outer and lower edges are ignored to avoid accidental palm touches. If turned **Off**, Speed Boost remains on **Circle** and free-aim replaces Lock-On. |
+| **Swap triggers** | **Off**, On | Works on both handheld PS Vita and PSTV / paired DS3/DS4 controllers in Modern gameplay: on handheld, swaps **R** and **L** between Primary Gun and Viral Gun; on DS3/DS4, swaps **L1/R1** and **L2/R2** so the bumpers fire the Primary and Viral guns while the triggers lock on and boost. |
 
 See [CONTROLS.md](CONTROLS.md) for the full handheld and PSTV/DS3/DS4 button tables. None of the controls options cost any speed.
 
