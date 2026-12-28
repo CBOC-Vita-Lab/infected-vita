@@ -16,7 +16,7 @@
 
 ### GPU, `vitaGL 0016` & PortableKit `0104` Upgrades
 - **Freshly Harvested v2.2 Shaders (`221` Packed `.gxp` Binaries, `284 / 284` FP16 Variants, `0` Runtime Compiles):**
-  - Added SGX543 FP16 `6.2e-5` `inversesqrt` NaN guards, `gl_FragColor` `[0, 1]` clamp, and `!defined(MIPPED_TEXTURE)` pre-fetch discard guards in `gl_shaders.cpp`, then re-harvested all `284 / 284` variants (+ `blit`, `sharpen`/`deband`, `fxaa-fast`, `overlay`) on retail PS Vita (`0` compile failures) and packed them into `shaders.vgxpack`.
+  - Added SGX543 FP16 `6.2e-5` `inversesqrt` NaN guards, and `gl_FragColor` `[0, 1]` clamp in `gl_shaders.cpp`, then re-harvested all `284 / 284` variants (+ `blit`, `sharpen`/`deband`, `fxaa-fast`, `overlay`) on retail PS Vita (`0` compile failures) and packed them into `shaders.vgxpack`.
 - **Native 16-bit SGX543 Textures & GE Correctness (`PortableKit 0104`):**
   - Enabled native 16-bit SGX543 texture uploads (`5650`/`5551`/`4444`, promoting mipped `5551` to `RGBA8888` safely), fixed SGX543 `MASKFULL` (`7 -> 15`), added `GE CLEARMODE` handling, excluded 2D feedback draws from MSAA, and added audio sink startup/stall pre-roll guards.
   - Hardened On-Vita AOT (`arm_aot_mem`, `arm_aot`, `arm_aot_vfpu`, `arm_aot_hooks`, `fast_inflate`): native `USER_MAIN_RX` (`0x0C20D050`) + `kuKernelCpuUnrestrictedMemcpy`/`kuKernelFlushCaches`, 32-bit ARM `fast_inflate` dual-refill fix, overlapping `src_len==0` inflate fix, `pinned_dirty_` bitmask fix, and VFPU swapped-halfword peephole guard.
