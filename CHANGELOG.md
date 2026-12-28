@@ -1,31 +1,29 @@
 # What's New
 
-## Version 2.2 — Two-Gun Controls Overhaul, SGX543 GPU & Platform Hardening (December 2026)
+## Version 2.2 — (unreleased)
 
-**Dedicated two-gun trigger controls (`R` = Primary Gun, `L` = Viral Gun with 10 Hz hold-to-fire) and refined twin-stick aiming, paired with a full cross-port engine, `vitaGL` (`0016`), PortableKit (`0104`), and Vita platform stability sweep — hardware-verified on retail PS Vita at `57.0 fps` avg (`57.8 fps` steady-state, `60 fps` peak) in Mission 1 on Zero-PC AOT (`+3.1 fps` over v2.1) with `221` packed `.gxp` shaders (`284 / 284` FP16 variants, `0` runtime compiles), `0` arena fallbacks, and `0` crashes.**
+**Fire both guns from the shoulder buttons, and get a steadier, more dependable game.**
 
-### Two-Gun Controls & Aim Feel Overhaul (`infected_controls`, `pad_layout`, `app_platform_hooks`, `CONTROLS.md`)
-- **Dedicated Two-Gun Triggers on Handheld & Controller:**
-  - **Handheld Modern default:** **`R` = Primary Gun** (weapon-aware solid full-auto / 10 Hz semi-auto) and **`L` = Viral Gun** (with new **10 Hz hold-to-fire pulsing** so holding `L` sprays viral shots effortlessly; direct face `Cross` and `Square` remain unmodified).
-  - **`Swap triggers` now works on Handheld too:** Toggling **Swap triggers** in Settings swaps `L` and `R` (`L` = Primary Gun, `R` = Viral Gun) on handheld Vitas as well as swapping `L1/R1 <-> L2/R2` on DS3/DS4/PSTV.
-  - **Rear Touch & DualShock:** Handheld Rear Touch Left (`y` tightened to `[80..520]`) = **Speed Boost** (`Circle`), Rear Touch Right = **Lock-On & Strafe** (`PSP R`). DS3/DS4/PSTV defaults to **`R2` = Primary**, **`L2` = Viral**, **`R1` = Lock-On**, **`L1`/`L3` = Boost**, **`R3`/SELECT tap = Map**.
-- **Smoother Twin-Stick Aiming & Camera Feel:**
-  - Tuned `aim_curve` to `0.55*|v| + 0.45*v^2` for finer micro-aim control at small stick deflections while keeping crisp full-speed turns.
-  - Added Right Stick Y axial/cross deadzone (`|ry| < 0.22 || |ry| < 0.35*|rx|`) and gentle pitch auto-center (`18 deg/s` decay after `0.60 s` idle) so horizontal sweeps never drift the vertical pitch.
-  - Kept yaw-lag tightening (`cam + 0xF8` / `cam + 0x108`) active while unlocked, updated `g_unlocked_gameplay` immediately inside `player_ctrl_wrapper()`, and eliminated the 1-frame Lock-On release tank-turn glitch.
+### What you will notice
 
-### GPU, `vitaGL 0016` & PortableKit `0104` Upgrades
-- **Freshly Harvested v2.2 Shaders (`221` Packed `.gxp` Binaries, `284 / 284` FP16 Variants, `0` Runtime Compiles):**
-  - Added SGX543 FP16 `6.2e-5` `inversesqrt` NaN guards, and `gl_FragColor` `[0, 1]` clamp in `gl_shaders.cpp`, then re-harvested all `284 / 284` variants (+ `blit`, `sharpen`/`deband`, `fxaa-fast`, `overlay`) on retail PS Vita (`0` compile failures) and packed them into `shaders.vgxpack`.
-- **Native 16-bit SGX543 Textures & GE Correctness (`PortableKit 0104`):**
-  - Enabled native 16-bit SGX543 texture uploads (`5650`/`5551`/`4444`, promoting mipped `5551` to `RGBA8888` safely), fixed SGX543 `MASKFULL` (`7 -> 15`), added `GE CLEARMODE` handling, excluded 2D feedback draws from MSAA, and added audio sink startup/stall pre-roll guards.
-  - Hardened On-Vita AOT (`arm_aot_mem`, `arm_aot`, `arm_aot_vfpu`, `arm_aot_hooks`, `fast_inflate`): native `USER_MAIN_RX` (`0x0C20D050`) + `kuKernelCpuUnrestrictedMemcpy`/`kuKernelFlushCaches`, 32-bit ARM `fast_inflate` dual-refill fix, overlapping `src_len==0` inflate fix, `pinned_dirty_` bitmask fix, and VFPU swapped-halfword peephole guard.
-- **`vitaGL` Patch `0016` & Rebuilt `libvitaGL.a` (Zero `ku*` Imports):**
-  - Replaced per-program uniform history with a global 512 KiB open-addressed `uni_hist` slab (`1024` entries, `2048` buckets, NEON hash), widened the uniform circular pool to 4 MiB (16 B-aligned with wraparound fence), added `sceGxmTransferFinish` mipmap sync + `1xN`/`Nx1`/`mipCount` `0->1` underflow guards, added `vgl_dcache_flush()` via `sceKernelSyncVMDomain` (zero `kubridge` imports), added `NO_DEBUG=1` OOM/signed-overflow guards, and fixed `glReadPixels`/`glBlitNamedFramebuffer`/16-bit subimage alignment and empty-GC wakeup skips.
+- **The buttons have changed.** **R** fires the primary gun and **L** now fires the viral gun. Hold either to keep shooting.
+- **Lock-on moved to the back of the Vita:** touch the upper right of the rear pad. The upper left gives a speed boost.
+  With **Rear touch actions** off there is no lock-on button; choose the **Classic** layout if you want it on a button.
+- **DualShock and PS TV:** R2 primary gun, L2 viral gun, R1 lock-on, L1 or L3 boost.
+- Prefer the guns the other way round? **Swap triggers** now works on the handheld too. If you had turned it on before, check it:
+  it now swaps **R** and **L**.
+- **Camera:** looking left or right no longer drags the view up or down. A look up or down stays while you stand still, and
+  drifts back to level only while you walk.
+- A finger resting on the rear pad with nothing to lock on to no longer takes the right stick away.
+- **The screen stays on** in missions and movies, and may dim in menus and pause.
+- Fixes for sleep and resume, for picture glitches and for possible crashes.
 
-### Vita Platform, Runtime, Power & Audio Stability
-- **`kubridge_guard` & Runtime Safety:** Wrapped all `kuKernel*`/`kuPower*` calls in `kubridge_guard.cpp` (strictly inside `INFECTED_AOT_ONLY=ON`, keeping static PC builds 100% zero-`kubridge`), strongly linked `pthread_rwlock_*`, fixed null-FD `0x4` data abort in `__wrap__lseek_r`, enforced a `>= 128 KiB` stack floor in `__wrap_pthread_create`, and added `SCE_KERNEL_ATTR_THREAD_PRIO` + 3 s bounded timeout to the stdio lock.
-- **Sleep/Resume, Clocks, Audio & Diagnostics:** Fixed 36–72 min sleep clock wraparound (2 s lag window + lock-free resume reseed), suppressed spurious boot-time `AFTER_SYSTEM_RESUME` events, kept a `444 MHz` clock floor under `500 MHz` profiles so post-sleep resume never stays stuck at `333 MHz`, narrowed PSVshellPlus detection to `PSVshellPlus_Kernel.skprx`, preserved `log.crash.txt` on unclean exit, recycled thread registry slots on join, fixed strict-aliasing in `audio_resample.h`, added a 150 ms post-resume audio drain-stall watchdog, hardened `app_movie_hwdec.cpp`, set explicit thread priorities (`ge-walker -12`, `io 8`, `hd 16`), and updated `gen_order_ld.py` hot-runtime pins (excluding `.text.unlikely.*`).
+**Updating:** install the new version over the old one. Your saves and settings are kept. If you use the on-Vita version, the
+first start after updating may take longer while the game is prepared again.
+
+**Speed (measured on 2.2):** TBD-FPS in mission 1, TBD-BOOT to start.
+
+Technical changes: [docs/CHANGES-2.2.md](https://github.com/CBOC-Vita-Lab/infected-vita/blob/main/docs/CHANGES-2.2.md).
 
 ---
 
@@ -51,7 +49,7 @@
 
 **Controls reliability fixes, 44% faster warm boots, zero-fallback arena & crash elimination, full real-Vita GCC 15 PGO across the app/PortableKit/`vitaGL`, 264 harvested shaders (`0` runtime compiles), and verified Stock-Vita (`444 MHz`, no Core 3) & Heavy Horde `200%` stability (`9/9` hardware runs, `psp2core delta = 0`).**
 
-### Real-Vita Hardware Highlights (`dist/2.1-ready/infected-aot-v2.1.vpk`)
+### Real-Vita Hardware Highlights (`infected-aot-v2.1.vpk`)
 - **Warm Boot Cut by 44% (`4.72 s -> 2.63 s`):** Direct `USER_RW` AOT reload (`1,001 ms -> 696 ms`), lazy `SceShaccCg` (`libshacccg.suprx` skipped completely on warm boots), pre-baked `boot_plate.bin`, and `264`-shader `VGXPACK1` (`142 ms` RAM load).
 - **264 Harvested Shaders (`0` Runtime Compiles) & Direct FBO 0 `2× Hardware MSAA` Default:** Covers `284 / 284` FP16 variants in `variants.txt` (vertex-lit, pixel-lit `LIGHT_PIXEL`, bicubic `sharp`, edge-adaptive `edge`, `skin4`/`skin8`) plus `fxaa`, `sharpen`, `deband`, and `overlay` — verified with loose disk `shader_cache/v3/` cleared. Fresh installs now default `gfx.antialiasing` to **`msaa2`** (with one-time `aa_msaa2.done` migration from untouched `auto`) so players immediately get 1-scene Direct FBO 0 `2× Hardware MSAA` (`54–59 fps`) without an extra offscreen FBO resolve pass.
 - **Full Real-Vita GCC 15 PGO + `order.ld` (`58` `.gcda` Units):** Profiled on real PS Vita hardware in Heavy Horde `200%/200%` across `infected`, `pk_runtime`, `gl_renderer`, platform (`28` units), and `libvitaGL.a` (`30` units), linked with `--section-ordering-file` hot-runtime pinning (`order.ld`).

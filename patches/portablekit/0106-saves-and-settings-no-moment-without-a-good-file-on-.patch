@@ -1,0 +1,856 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 11:14:55 -0500
+Subject: [PATCH 106/116] saves and settings: no moment without a good file on
+ the Vita
+
+The Vita's C library makes rename() onto an existing file by deleting it first, so the .bak path, which waited for rename() to refuse,
+was never taken: a run killed between the two steps left no save at all.
+
+- file_replace: a target that exists always goes to .bak first (unless rename() replaces in one step), and the Vita calls
+  sceIoRename, which never deletes.
+- A save keeps the old data file as .bak until PARAM.SFO, which holds the data file's hash, is in place. Loading falls back to the pair
+  that belongs together, so a cut between the two files gives the save before it instead of a broken one. A failed PARAM.SFO puts
+  the old data file back.
+- The temporary file's close is checked: a full card may report only there.
+- Only a missing file is "no save": a read error is the PSP's access error, never an empty slot. settings.txt that is there but cannot
+  be read is tried again, then set aside instead of being written over.
+- Test: file_replace_tests cuts the power at every step under three rename rules, for the helper, the saves and the settings.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt                    |  16 ++
+ host/file_replace.hpp             |  79 +++++---
+ host/hle/hle_savedata.cpp         |   8 +
+ host/save_data/savedata_store.cpp | 132 ++++++++++---
+ host/save_data/savedata_store.hpp |  12 +-
+ host/settings/port_settings.cpp   |  17 +-
+ host/settings/port_settings.hpp   |   3 +-
+ tests/file_replace_tests.cpp      | 304 ++++++++++++++++++++++++++++++
+ tests/savedata_tests.cpp          |   2 +-
+ 9 files changed, 515 insertions(+), 58 deletions(-)
+ create mode 100644 tests/file_replace_tests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index e8cd081..eb4bd51 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -291,6 +291,22 @@ if(PSPRECOMP_BUILD_TESTS)
+     set_target_properties(portablekit_savedata_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+     add_test(NAME portablekit_savedata_tests COMMAND portablekit_savedata_tests)
+ 
++    # Replacing a file with the power cut at every step, under the Vita's rename rules: file_replace.hpp, the saves, the settings.
++    add_executable(portablekit_file_replace_tests
++        "${PORTABLEKIT_ROOT}/tests/file_replace_tests.cpp"
++        "${PORTABLEKIT_ROOT}/host/save_data/aes128.cpp"
++        "${PORTABLEKIT_ROOT}/host/save_data/param_sfo.cpp"
++        "${PORTABLEKIT_ROOT}/host/save_data/savedata_crypto.cpp"
++        "${PORTABLEKIT_ROOT}/host/crypto_keys_builtin.cpp"
++        "${PORTABLEKIT_ROOT}/host/save_data/savedata_store.cpp"
++        "${PORTABLEKIT_ROOT}/host/settings/port_settings.cpp"
++        "${PORTABLEKIT_ROOT}/third_party/tiny_aes/aes.c")
++    target_compile_features(portablekit_file_replace_tests PRIVATE cxx_std_20)
++    target_include_directories(portablekit_file_replace_tests PRIVATE
++        "${PORTABLEKIT_ROOT}/host" "${PORTABLEKIT_ROOT}/third_party" "${PORTABLEKIT_ROOT}/include")
++    set_target_properties(portablekit_file_replace_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
++    add_test(NAME portablekit_file_replace_tests COMMAND portablekit_file_replace_tests)
++
+     add_executable(portablekit_adhoc_tests
+         "${PORTABLEKIT_ROOT}/tests/adhoc_tests.cpp"
+         "${PORTABLEKIT_ROOT}/tests/test_profile.cpp"
+diff --git a/host/file_replace.hpp b/host/file_replace.hpp
+index 28ed4f1..f8cbb5a 100644
+--- a/host/file_replace.hpp
++++ b/host/file_replace.hpp
+@@ -1,42 +1,62 @@
+ #pragma once
+ 
+-// Replacing a file that already exists, where rename() may refuse to.
++// Replacing a file that already exists, so that a power cut at any moment leaves the old file or the new one.
+ //
+-// A writer puts the new contents in `<target>.tmp` and renames that over the target, so an interrupted write never leaves a half
+-// file in place of a good one. POSIX rename() replaces the target in one step, but sceIoRename on the PS Vita (and rename() on
+-// Windows) refuses when the target exists, and the old fix (remove the target, then rename) leaves a window with no file at all.
++// A writer puts the new contents in `<target>.tmp` and then calls replace():
++//   * where rename() replaces an existing target in one step (POSIX): that one rename;
++//   * everywhere else: target -> target.bak, temp -> target, remove target.bak. A failure after the first of those puts the old
++//     file back.
++// The Vita is the second kind, and in a nasty way: sceIoRename refuses an existing target, and the C library's rename() hides that by
++// DELETING the target first (sceIoRemove, then sceIoRename). A run killed between the two, or a rename the card refuses, left no file
++// at all. So "try rename() and go through .bak when it refuses" never went through .bak there; replace() must not call rename() onto a
++// target that exists, and does not.
+ //
+-// replace() therefore does:
+-//   1. rename(temp, target). Done when it works.
+-//   2. When it fails and the target exists: rename(target, target.bak), rename(temp, target), remove(target.bak).
+-//      A failure after the first of those puts the old file back.
+ // recover() is for the start of the next run: when the target is missing and `target.bak` is there (the run was killed between the
+ // two renames), the old file is put back, so the player has the last good save instead of none.
+ //
+-// The file system calls go through Ops so a test can make rename() refuse an existing target, or fail at a chosen step.
++// A set of files that belong together (a save's data file and the PARAM.SFO with its hash) passes keep_backup for the first one, so the
++// old one stays until the last is in place, and then calls drop_backup() or restore_backup().
++//
++// Nothing here syncs the card: other ports measured seconds for sceIoSync / sceIoSyncByFd in play.
++//
++// The file system calls go through Ops so a test can play the Vita's rules and cut the power at any step (tests/file_replace_tests.cpp).
+ 
+ #include <cstdio>
+ #include <filesystem>
+ #include <string>
+ #include <system_error>
++#if defined(__vita__)
++#include <psp2/io/fcntl.h>
++#endif
+ 
+ namespace portablekit::filereplace {
+ 
+ struct Ops {
+     bool (*rename)(const char *from, const char *to){nullptr};   // true when `from` is now `to`
+     bool (*remove)(const char *path){nullptr};
+-    bool (*exists)(const char *path){nullptr};
++    bool (*exists)(const char *path){nullptr};                    // true also when the card cannot say: only "no such file" is false
++    bool rename_replaces{false};                                  // rename() replaces an existing target in one step
+ };
+ 
+-inline bool default_rename(const char *from, const char *to) { return std::rename(from, to) == 0; }
++inline bool default_rename(const char *from, const char *to) {
++#if defined(__vita__)
++    return sceIoRename(from, to) >= 0;   // not std::rename(): that deletes an existing target first
++#else
++    return std::rename(from, to) == 0;
++#endif
++}
+ inline bool default_remove(const char *path) { return std::remove(path) == 0; }
+ inline bool default_exists(const char *path) {
+     std::error_code ec;
+-    return std::filesystem::exists(path, ec);
++    return std::filesystem::exists(path, ec) || ec;   // a missing file sets no error
+ }
+ 
+ inline const Ops &system_ops() {
+-    static const Ops ops{&default_rename, &default_remove, &default_exists};
++#if defined(__vita__) || defined(_WIN32)
++    static const Ops ops{&default_rename, &default_remove, &default_exists, false};
++#else
++    static const Ops ops{&default_rename, &default_remove, &default_exists, true};
++#endif
+     return ops;
+ }
+ 
+@@ -49,33 +69,48 @@ inline void set_ops_for_test(const Ops *ops) { override_slot() = ops; }
+ inline const Ops &ops() { return override_slot() != nullptr ? *override_slot() : system_ops(); }
+ 
+ enum class Result {
+-    Renamed,            // the plain rename worked
+-    ReplacedViaBackup,  // the rename refused an existing target; the old file went to .bak, the new one in, the .bak was deleted
++    Renamed,            // one rename: there was no target, or rename() replaces it
++    ReplacedViaBackup,  // the old file went to .bak, the new one in; the .bak was deleted unless keep_backup was asked for
+     Failed,             // the target is as it was; the temporary file is still there (the caller removes it)
+ };
+ 
+-inline Result replace(const Ops &o, const std::string &temp, const std::string &target) {
+-    if (o.rename(temp.c_str(), target.c_str())) return Result::Renamed;
+-    if (!o.exists(target.c_str())) return Result::Failed;   // not "the target is in the way": nothing more to try
+-    const std::string backup = target + ".bak";
++inline std::string backup_name(const std::string &target) { return target + ".bak"; }
++
++inline Result replace(const Ops &o, const std::string &temp, const std::string &target, bool keep_backup = false) {
++    if (o.rename_replaces && !keep_backup && o.rename(temp.c_str(), target.c_str())) return Result::Renamed;
++    if (!o.exists(target.c_str())) return o.rename(temp.c_str(), target.c_str()) ? Result::Renamed : Result::Failed;
++    const std::string backup = backup_name(target);
+     if (o.exists(backup.c_str())) o.remove(backup.c_str());   // a leftover of an earlier run
+     if (!o.rename(target.c_str(), backup.c_str())) return Result::Failed;
+     if (!o.rename(temp.c_str(), target.c_str())) {
+         (void)o.rename(backup.c_str(), target.c_str());       // put the old one back
+         return Result::Failed;
+     }
+-    o.remove(backup.c_str());
++    if (!keep_backup) o.remove(backup.c_str());
+     return Result::ReplacedViaBackup;
+ }
+-inline Result replace(const std::string &temp, const std::string &target) { return replace(ops(), temp, target); }
++inline Result replace(const std::string &temp, const std::string &target, bool keep_backup = false) {
++    return replace(ops(), temp, target, keep_backup);
++}
+ 
+ // True when the target was missing and `target.bak` has been put back in its place.
+ inline bool recover(const Ops &o, const std::string &target) {
+     if (o.exists(target.c_str())) return false;
+-    const std::string backup = target + ".bak";
++    const std::string backup = backup_name(target);
+     if (!o.exists(backup.c_str())) return false;
+     return o.rename(backup.c_str(), target.c_str());
+ }
+ inline bool recover(const std::string &target) { return recover(ops(), target); }
+ 
++inline void drop_backup(const std::string &target) {
++    const std::string backup = backup_name(target);
++    if (ops().exists(backup.c_str())) ops().remove(backup.c_str());
++}
++// The old file back in place of a new one that turned out to be of no use. Killed in between, recover() finishes it.
++inline bool restore_backup(const std::string &target) {
++    if (!ops().exists(backup_name(target).c_str())) return false;
++    ops().remove(target.c_str());
++    return recover(target);
++}
++
+ } // namespace portablekit::filereplace
+diff --git a/host/hle/hle_savedata.cpp b/host/hle/hle_savedata.cpp
+index 031addf..774a824 100644
+--- a/host/hle/hle_savedata.cpp
++++ b/host/hle/hle_savedata.cpp
+@@ -103,6 +103,7 @@ const char *mode_name(std::uint32_t mode) {
+ namespace result {
+ constexpr std::uint32_t kOk = 0u;
+ constexpr std::uint32_t kDialogCancelled = 1u;  // SceUtilityDialogCommon.result, not a storage error
++constexpr std::uint32_t kLoadAccessError = 0x80110305u;
+ constexpr std::uint32_t kLoadDataBroken = 0x80110306u;
+ constexpr std::uint32_t kLoadNoData = 0x80110307u;
+ constexpr std::uint32_t kLoadParam = 0x80110308u;
+@@ -242,6 +243,13 @@ std::uint32_t do_load(psprecomp::GuestMemory &memory, std::uint32_t params, cons
+                   << ": " << loaded.reason << "\n";
+         return result::kLoadDataBroken;
+     }
++    if (loaded.status == savedata::LoadStatus::Unreadable) {
++        std::cerr << "[savedata] the save in " << savedata::save_folder(state().memory_stick, files).string()
++                  << " could not be read: " << loaded.reason << "\n";
++        return result::kLoadAccessError;
++    }
++    if (loaded.restored)
++        std::cerr << "[savedata] the last save was cut short (" << loaded.reason << "): the one before it is loaded\n";
+     const auto &data = loaded.contents.data;
+     const auto count = static_cast<std::uint32_t>(std::min<std::size_t>(data.size(), capacity));
+     memory.copy_in(buffer, std::span<const std::uint8_t>(data.data(), count));
+diff --git a/host/save_data/savedata_store.cpp b/host/save_data/savedata_store.cpp
+index cacb9c0..281c8c6 100644
+--- a/host/save_data/savedata_store.cpp
++++ b/host/save_data/savedata_store.cpp
+@@ -28,28 +28,38 @@ constexpr std::size_t kFileListNameSize = 13u;
+ // key, which is what this game does.
+ constexpr CryptMode kSaveMode = CryptMode::Mode5;
+ 
+-std::optional<std::vector<std::uint8_t>> read_file(const std::filesystem::path &path) {
++enum class Read { Ok, Missing, Error };
++
++// Missing only when the system says there is no such file; anything else that goes wrong is Error.
++Read read_file(const std::filesystem::path &path, std::vector<std::uint8_t> &bytes) {
++    bytes.clear();
+     std::ifstream in(path, std::ios::binary);
+-    if (!in) return std::nullopt;
+-    return std::vector<std::uint8_t>(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
++    if (!in) return filereplace::ops().exists(path.string().c_str()) ? Read::Error : Read::Missing;
++    std::error_code ec;
++    const std::uintmax_t size = std::filesystem::file_size(path, ec);   // an error for anything but a regular file
++    if (ec) return Read::Error;
++    bytes.resize(static_cast<std::size_t>(size));
++    if (size != 0u) in.read(reinterpret_cast<char *>(bytes.data()), static_cast<std::streamsize>(size));
++    return in && (size == 0u || static_cast<std::uintmax_t>(in.gcount()) == size) ? Read::Ok : Read::Error;
+ }
+ 
+-bool write_file(const std::filesystem::path &path, const std::vector<std::uint8_t> &bytes) {
++// `keep_backup`: the file that was there stays as <name>.bak (file_replace.hpp).
++bool write_file(const std::filesystem::path &path, const std::vector<std::uint8_t> &bytes, bool keep_backup = false) {
+     // Write beside the target and rename, so an interrupted save never leaves
+     // a half-written file in place of a good one.
+     const std::filesystem::path temporary = path.string() + ".tmp";
++    std::error_code ec;
++    std::filesystem::remove(temporary, ec);   // Vita3K does not always honour trunc on an existing shorter file
++    bool written = false;
+     {
+-        std::error_code ec;
+-        std::filesystem::remove(temporary, ec);   // Vita3K does not always honour trunc on an existing shorter file
+         std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+-        if (!out) return false;
+-        out.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+-        if (!out) return false;
++        if (out) {
++            out.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
++            out.close();   // a full or failing card may say so only here; a short file must not replace the good one
++            written = !out.fail();
++        }
+     }
+-    // rename() may refuse an existing target (the Vita's does): file_replace goes through a .bak in that case.
+-    const auto replaced = filereplace::replace(temporary.string(), path.string());
+-    if (replaced == filereplace::Result::Failed) {
+-        std::error_code ec;
++    if (!written || filereplace::replace(temporary.string(), path.string(), keep_backup) == filereplace::Result::Failed) {
+         std::filesystem::remove(temporary, ec);
+         return false;
+     }
+@@ -113,20 +123,28 @@ std::filesystem::path save_folder(const std::filesystem::path &memory_stick, con
+ }
+ 
+ bool save_exists(const std::filesystem::path &memory_stick, const SaveFiles &files) {
+-    std::error_code ec;
+     const auto folder = save_folder(memory_stick, files);
+     recover_folder(folder);
+-    return std::filesystem::is_directory(folder, ec) && std::filesystem::is_regular_file(folder / kParamSfo, ec);
++    std::error_code ec;
++    const auto type = std::filesystem::status(folder / kParamSfo, ec).type();
++    if (type == std::filesystem::file_type::regular) return true;
++    return type == std::filesystem::file_type::none || type == std::filesystem::file_type::unknown;
+ }
+ 
+-LoadResult load_save(const std::filesystem::path &memory_stick, const SaveFiles &files) {
++namespace {
++
++// The save made of these two files. NoData when one is missing.
++LoadResult load_pair(const std::filesystem::path &sfo_path, const std::filesystem::path &file_path, const SaveFiles &files) {
+     LoadResult result;
+-    const auto folder = save_folder(memory_stick, files);
+-    if (!save_exists(memory_stick, files)) return result;
+-    const auto sfo_bytes = read_file(folder / kParamSfo);
+-    const auto sfo = sfo_bytes ? ParamSfo::parse(*sfo_bytes) : std::nullopt;
+-    const auto file = read_file(folder / files.file_name);
+-    if (!file) return result;  // the folder exists but the game's file does not
++    std::vector<std::uint8_t> sfo_bytes, file;
++    const Read sfo_read = read_file(sfo_path, sfo_bytes), file_read = read_file(file_path, file);
++    if (sfo_read == Read::Error || file_read == Read::Error) {
++        result.status = LoadStatus::Unreadable;
++        result.reason = (sfo_read == Read::Error ? sfo_path : file_path).filename().string() + " cannot be read from the card";
++        return result;
++    }
++    if (sfo_read == Read::Missing || file_read == Read::Missing) return result;
++    const auto sfo = ParamSfo::parse(sfo_bytes);
+     result.status = LoadStatus::Broken;
+     if (!sfo) {
+         result.reason = "PARAM.SFO is unreadable";
+@@ -151,18 +169,18 @@ LoadResult load_save(const std::filesystem::path &memory_stick, const SaveFiles
+             return result;
+         }
+         if (const auto expected = listed_hash(*sfo, files.file_name);
+-            expected && *expected != data_file_hash(*file, *mode, key)) {
++            expected && *expected != data_file_hash(file, *mode, key)) {
+             result.reason = files.file_name + " does not match its hash in PARAM.SFO";
+             return result;
+         }
+-        auto plain = decrypt_data(*file, *mode, key);
++        auto plain = decrypt_data(file, *mode, key);
+         if (!plain) {
+             result.reason = files.file_name + " is too short to be encrypted";
+             return result;
+         }
+         result.contents.data = std::move(*plain);
+     } else {
+-        result.contents.data = *file;
++        result.contents.data = std::move(file);
+     }
+     result.contents.title = sfo->string("TITLE").value_or("");
+     result.contents.savedata_title = sfo->string("SAVEDATA_TITLE").value_or("");
+@@ -172,6 +190,45 @@ LoadResult load_save(const std::filesystem::path &memory_stick, const SaveFiles
+     return result;
+ }
+ 
++// Whether the folder holds a data file besides `files.file_name`, or cannot be listed.
++bool other_data_files(const std::filesystem::path &folder, const SaveFiles &files) {
++    std::error_code ec;
++    std::filesystem::directory_iterator it(folder, ec);
++    for (; !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
++        const std::string name = it->path().filename().string(), extension = it->path().extension().string();
++        if (name == kParamSfo || name == "ICON0.PNG" || name == "ICON1.PMF" || name == "PIC1.PNG" || name == "SND0.AT3" ||
++            name == files.file_name || extension == ".tmp" || extension == ".bak")
++            continue;
++        return true;
++    }
++    return static_cast<bool>(ec);
++}
++
++} // namespace
++
++LoadResult load_save(const std::filesystem::path &memory_stick, const SaveFiles &files) {
++    const auto folder = save_folder(memory_stick, files);
++    recover_folder(folder);
++    const auto sfo = folder / kParamSfo, data = folder / files.file_name;
++    LoadResult result = load_pair(sfo, data, files);
++    if (result.status == LoadStatus::Ok) return result;
++    // A save killed after the new data file went in and before PARAM.SFO did leaves the old data file as .bak: it is the one PARAM.SFO
++    // describes. (A .bak also stays when recover_folder could not put it back.)
++    const std::filesystem::path sfo_backup = filereplace::backup_name(sfo.string()), data_backup = filereplace::backup_name(data.string());
++    for (const auto &[from_sfo, from_data] : {std::pair{&sfo, &data_backup}, std::pair{&sfo_backup, &data_backup}, std::pair{&sfo_backup, &data}}) {
++        LoadResult earlier = load_pair(*from_sfo, *from_data, files);
++        if (earlier.status != LoadStatus::Ok) continue;
++        if (result.status != LoadStatus::Unreadable) {   // what cannot be read just now is left alone: it may be fine the next time
++            if (from_sfo == &sfo_backup) (void)filereplace::restore_backup(sfo.string());
++            if (from_data == &data_backup) (void)filereplace::restore_backup(data.string());
++        }
++        earlier.reason = std::move(result.reason);
++        earlier.restored = true;
++        return earlier;
++    }
++    return result;
++}
++
+ bool write_save(const std::filesystem::path &memory_stick, const SaveFiles &files, const SaveContents &contents,
+                 std::string &error) {
+     const auto folder = save_folder(memory_stick, files);
+@@ -183,9 +240,23 @@ bool write_save(const std::filesystem::path &memory_stick, const SaveFiles &file
+         return false;
+     }
+ 
++    const std::filesystem::path data_path = folder / files.file_name;
++    // An earlier save was cut short: put its files right first, or the good copy (the .bak) would be the one replaced now.
++    if (filereplace::ops().exists(filereplace::backup_name(data_path.string()).c_str())) (void)load_save(memory_stick, files);
++
+     // Keep what an existing PARAM.SFO lists for other files.
+     std::optional<ParamSfo> previous;
+-    if (const auto bytes = read_file(folder / kParamSfo)) previous = ParamSfo::parse(*bytes);
++    std::vector<std::uint8_t> previous_bytes;
++    switch (read_file(folder / kParamSfo, previous_bytes)) {
++    case Read::Ok: previous = ParamSfo::parse(previous_bytes); break;
++    case Read::Missing: break;
++    case Read::Error:
++        if (other_data_files(folder, files)) {   // their hashes would be lost with it
++            error = "PARAM.SFO cannot be read from the card";
++            return false;
++        }
++        break;
++    }
+     std::vector<std::uint8_t> file_list(kFileListEntries * kFileListEntrySize, 0u);
+     if (previous) {
+         if (const auto *list = previous->binary("SAVEDATA_FILE_LIST"); list != nullptr)
+@@ -241,17 +312,18 @@ bool write_save(const std::filesystem::path &memory_stick, const SaveFiles &file
+             return false;
+         }
+     }
+-    // The data file first and PARAM.SFO last: PARAM.SFO carries the data
+-    // file's hash, so a save interrupted in between is reported as broken
+-    // rather than loaded with mismatched contents.
+-    if (!write_file(folder / files.file_name, stored)) {
++    // The data file first and PARAM.SFO last: PARAM.SFO carries the data file's hash. The old data file stays as .bak until PARAM.SFO is
++    // in place, so a save interrupted in between loads as the one before it.
++    if (!write_file(data_path, stored, true)) {
+         error = "cannot write " + files.file_name;
+         return false;
+     }
+     if (!write_file(folder / kParamSfo, sfo_bytes)) {
+         error = "cannot write PARAM.SFO";
++        (void)filereplace::restore_backup(data_path.string());
+         return false;
+     }
++    filereplace::drop_backup(data_path.string());
+     return true;
+ }
+ 
+diff --git a/host/save_data/savedata_store.hpp b/host/save_data/savedata_store.hpp
+index ff3e769..e1c3420 100644
+--- a/host/save_data/savedata_store.hpp
++++ b/host/save_data/savedata_store.hpp
+@@ -32,21 +32,29 @@ struct SaveContents {
+     std::vector<std::uint8_t> snd0;   // SND0.AT3
+ };
+ 
+-enum class LoadStatus { Ok, NoData, Broken };
++enum class LoadStatus {
++    Ok,
++    NoData,       // there is no such save
++    Broken,       // its files do not belong together, or need a key that is not there
++    Unreadable,   // there is one but the card would not give it: never to be taken for "no save", which a game answers with a new one
++};
+ 
+ struct LoadResult {
+     LoadStatus status{LoadStatus::NoData};
+     SaveContents contents;
+     std::string reason;  // why a save is broken, for the log
++    bool restored{};     // a save cut short had left files that do not belong together: this is the one before it
+ };
+ 
+ // PSP/SAVEDATA under the memory stick root.
+ [[nodiscard]] std::filesystem::path savedata_root(const std::filesystem::path &memory_stick);
+ [[nodiscard]] std::filesystem::path save_folder(const std::filesystem::path &memory_stick, const SaveFiles &files);
+ 
++// True also when the card cannot say: only a missing PARAM.SFO (or folder) is "no save".
+ [[nodiscard]] bool save_exists(const std::filesystem::path &memory_stick, const SaveFiles &files);
+ [[nodiscard]] LoadResult load_save(const std::filesystem::path &memory_stick, const SaveFiles &files);
+-// Writes the folder; returns false with `error` set on failure.
++// Writes the folder; returns false with `error` set on failure, and the save that was there still loads. So it does when the run is
++// killed at any moment: the next load gives the old save or the new one.
+ bool write_save(const std::filesystem::path &memory_stick, const SaveFiles &files, const SaveContents &contents,
+                 std::string &error);
+ bool delete_save(const std::filesystem::path &memory_stick, const SaveFiles &files);
+diff --git a/host/settings/port_settings.cpp b/host/settings/port_settings.cpp
+index b36f053..42dcf03 100644
+--- a/host/settings/port_settings.cpp
++++ b/host/settings/port_settings.cpp
+@@ -288,8 +288,8 @@ bool default_write_replace(const char *path, const std::string &data) {
+         std::remove(temporary.c_str());
+         return false;
+     }
+-    // rename() may refuse an existing target (the Vita, Windows): file_replace moves the old file to .bak first, so there is
+-    // never a moment with no file, and load() restores the .bak if a run was killed in between.
++    // On the Vita (and Windows) file_replace moves the old file to .bak first, so there is always one of the two, and load() reads
++    // the .bak if a run was killed in between.
+     if (filereplace::replace(temporary, path) == filereplace::Result::Failed) {
+         std::remove(temporary.c_str());
+         return false;
+@@ -589,6 +589,13 @@ bool Settings::load() {
+     try {
+         std::string text;
+         bool found = ops_.read_all(path_.c_str(), text);
++        // Only a file that is not there means "no settings yet". One that is there and cannot be read is tried once more; then this run
++        // goes on with the .bak or the defaults, and save() keeps the file.
++        unreadable_ = !found && filereplace::ops().exists(path_.c_str());
++        if (unreadable_) {
++            found = ops_.read_all(path_.c_str(), text);
++            unreadable_ = !found;
++        }
+         if (!found) {
+             // An interrupted save on the Vita (the old file renamed to .bak before the new .tmp moved into place)
+             // leaves the last complete file in .bak: prefer .bak over a potentially half-written .tmp.
+@@ -687,6 +694,12 @@ bool Settings::save() {
+     if (path_.empty()) return false;
+     const std::string text = serialize();
+     if (text.empty()) return false;
++    if (unreadable_) {   // set aside, not lost: the player's own choices may be in it
++        const std::string aside = path_ + ".unreadable";
++        if (filereplace::ops().exists(aside.c_str())) filereplace::ops().remove(aside.c_str());
++        (void)filereplace::ops().rename(path_.c_str(), aside.c_str());
++        unreadable_ = false;
++    }
+     if (!ops_.write_replace(path_.c_str(), text)) return false;
+     // The file now has every known key and the lines the next save starts from.
+     try {
+diff --git a/host/settings/port_settings.hpp b/host/settings/port_settings.hpp
+index 8572757..069ec8f 100644
+--- a/host/settings/port_settings.hpp
++++ b/host/settings/port_settings.hpp
+@@ -144,7 +144,7 @@ struct FileOps {
+     // Reads a whole file; false if it does not exist or cannot be read.
+     bool (*read_all)(const char *path, std::string &out){nullptr};
+     // Replaces `path` by `data` all at once: write a temporary file, then rename it over the target; where rename()
+-    // refuses an existing target the old file goes to .bak first (host/file_replace.hpp).
++    // cannot replace a file in one step (the Vita) the old file goes to .bak first (host/file_replace.hpp).
+     bool (*write_replace)(const char *path, const std::string &data){nullptr};
+ };
+ 
+@@ -248,6 +248,7 @@ private:
+     FileOps ops_;
+     std::atomic<std::uint32_t> generation_{1};
+     bool dirty_{};
++    bool unreadable_{};   // settings.txt is there but could not be read: the next save must not write over it
+ };
+ 
+ // The one instance of the program.
+diff --git a/tests/file_replace_tests.cpp b/tests/file_replace_tests.cpp
+new file mode 100644
+index 0000000..b17c5ef
+--- /dev/null
++++ b/tests/file_replace_tests.cpp
+@@ -0,0 +1,304 @@
++// Replacing a file with the power cut at every step, under the rules of each file system:
++//   * the Vita's sceIoRename: refuses an existing target;
++//   * the Vita's C library rename(): DELETES an existing target, then renames (two steps, and the power can go between them);
++//   * POSIX: replaces in one step.
++// First host/file_replace.hpp by itself on a file system in memory, then the two writers that use it, the save data store and the
++// settings file, on real files. After every cut the "next start" must find the whole old contents or the whole new ones.
++#include "file_replace.hpp"
++#include "save_data/param_sfo.hpp"
++#include "save_data/savedata_store.hpp"
++#include "settings/port_settings.hpp"
++
++#include <cstdio>
++#include <filesystem>
++#include <fstream>
++#include <iterator>
++#include <map>
++#include <optional>
++#include <string>
++#include <vector>
++
++namespace fr = portablekit::filereplace;
++namespace sd = portablekit::savedata;
++namespace port = portablekit::port;
++
++namespace {
++
++int failures = 0;
++void check(bool ok, const std::string &what) {
++    if (!ok) {
++        ++failures;
++        std::printf("FAILED: %s\n", what.c_str());
++    }
++}
++
++// The power: every change of the file system uses up one step, and with none left nothing happens any more.
++int steps_left = -1;   // -1: never cut
++int steps_done = 0;
++bool step() {
++    if (steps_left == 0) return false;
++    if (steps_left > 0) --steps_left;
++    ++steps_done;
++    return true;
++}
++
++// ---- in memory --------------------------------------------------------------------------------------------------------
++
++std::map<std::string, std::string> disk;
++bool m_exists(const char *p) { return disk.count(p) != 0u; }
++bool m_remove(const char *p) { return step() && disk.erase(p) != 0u; }
++bool m_move(const char *from, const char *to) {
++    if (disk.count(from) == 0u || !step()) return false;
++    disk[to] = disk[from];
++    disk.erase(from);
++    return true;
++}
++bool m_rename_refuses(const char *from, const char *to) { return disk.count(to) == 0u && m_move(from, to); }
++bool m_rename_deletes_first(const char *from, const char *to) {
++    if (disk.count(from) == 0u) return false;
++    if (disk.count(to) != 0u && !m_remove(to)) return false;
++    return m_move(from, to);
++}
++
++const fr::Ops kRefuses{&m_rename_refuses, &m_remove, &m_exists, false};
++const fr::Ops kDeletesFirst{&m_rename_deletes_first, &m_remove, &m_exists, false};
++const fr::Ops kPosix{&m_move, &m_remove, &m_exists, true};
++const fr::Ops kTrap{&m_rename_deletes_first, &m_remove, &m_exists, true};   // what using std::rename() on the Vita amounted to
++
++std::map<std::string, std::string> start_state(bool leftover_backup) {
++    std::map<std::string, std::string> files{{"save", "old"}, {"save.tmp", "new"}};
++    if (leftover_backup) files["save.bak"] = "older";
++    return files;
++}
++
++// Cuts at every step; returns how many of the cuts lost the file (neither the old nor the new contents after recover()).
++int lost_after_cuts(const fr::Ops &ops, bool leftover_backup, bool keep_backup) {
++    disk = start_state(leftover_backup);
++    steps_left = -1;
++    steps_done = 0;
++    check(fr::replace(ops, "save.tmp", "save", keep_backup) != fr::Result::Failed && disk["save"] == "new" && disk.count("save.tmp") == 0u,
++          "an uncut replace puts the new file in");
++    if (keep_backup || !(ops.rename_replaces && leftover_backup))   // (one POSIX rename does not look for an old .bak)
++        check((disk.count("save.bak") != 0u) == keep_backup, "the .bak stays only when asked for");
++    if (keep_backup) check(disk["save.bak"] == "old", "the .bak is the file that was replaced");
++    const int total = steps_done;
++    int lost = 0;
++    for (int cut = 0; cut <= total; ++cut) {
++        disk = start_state(leftover_backup);
++        steps_left = cut;
++        (void)fr::replace(ops, "save.tmp", "save", keep_backup);
++        steps_left = -1;
++        (void)fr::recover(ops, "save");
++        const auto found = disk.find("save");
++        if (found == disk.end() || (found->second != "old" && found->second != "new")) ++lost;
++        if (cut == 0) check(found != disk.end() && found->second == "old", "a cut before the first step leaves the old file");
++    }
++    return lost;
++}
++
++void test_replace() {
++    const std::pair<const char *, const fr::Ops *> systems[] = {
++        {"a rename that refuses", &kRefuses}, {"a rename that deletes first", &kDeletesFirst}, {"a POSIX rename", &kPosix}};
++    for (const auto &[name, ops] : systems)
++        for (const bool leftover : {false, true})
++            for (const bool keep : {false, true})
++                check(lost_after_cuts(*ops, leftover, keep) == 0,
++                      std::string(name) + (leftover ? ", an old .bak lying there" : "") + (keep ? ", keeping the .bak" : "") + ": no cut loses the file");
++    check(lost_after_cuts(kTrap, false, false) > 0, "(the model shows the loss when a rename that deletes first is trusted to replace)");
++
++    // The first file of all: nothing to lose, and no .bak.
++    disk = {{"save.tmp", "new"}};
++    check(fr::replace(kRefuses, "save.tmp", "save") == fr::Result::Renamed && disk == std::map<std::string, std::string>{{"save", "new"}}, "the first file");
++    // The card refuses the second rename: the old file is back, the caller is told.
++    static int calls;
++    calls = 0;
++    const fr::Ops second_fails{[](const char *a, const char *b) { return ++calls != 2 && m_rename_refuses(a, b); }, &m_remove, &m_exists, false};
++    disk = start_state(false);
++    check(fr::replace(second_fails, "save.tmp", "save") == fr::Result::Failed && disk["save"] == "old" && disk.count("save.bak") == 0u,
++          "a refused rename puts the old file back");
++    // The put-back fails too: recover() has it at the next start.
++    calls = 0;
++    const fr::Ops rest_fails{[](const char *a, const char *b) { return ++calls == 1 && m_rename_refuses(a, b); }, &m_remove, &m_exists, false};
++    disk = start_state(false);
++    check(fr::replace(rest_fails, "save.tmp", "save") == fr::Result::Failed && fr::recover(kRefuses, "save") && disk["save"] == "old",
++          "... and when even that fails, the next start does it");
++}
++
++// ---- real files ---------------------------------------------------------------------------------------------------------
++
++bool unreadable = false;   // the card gives no answer about any file
++bool f_exists(const char *p) { return unreadable || std::filesystem::exists(p); }
++bool f_remove(const char *p) { return step() && std::remove(p) == 0; }
++bool f_move(const char *from, const char *to) { return std::filesystem::exists(from) && step() && std::rename(from, to) == 0; }
++bool f_rename_refuses(const char *from, const char *to) { return !std::filesystem::exists(to) && f_move(from, to); }
++bool f_rename_deletes_first(const char *from, const char *to) {
++    if (std::filesystem::exists(to) && !f_remove(to)) return false;
++    return f_move(from, to);
++}
++const fr::Ops kFileRefuses{&f_rename_refuses, &f_remove, &f_exists, false};
++const fr::Ops kFileDeletesFirst{&f_rename_deletes_first, &f_remove, &f_exists, false};
++const fr::Ops kFilePosix{&f_move, &f_remove, &f_exists, true};
++
++sd::SaveContents contents(std::uint8_t fill, std::size_t bytes) {
++    sd::SaveContents c;
++    c.data = std::vector<std::uint8_t>(bytes, fill);
++    c.title = "T" + std::to_string(fill);
++    c.savedata_title = "S";
++    return c;
++}
++
++void test_store(const char *name, const fr::Ops &ops, bool encrypted) {
++    const std::string who = std::string("saves, ") + name + (encrypted ? ", encrypted" : ", plain");
++    const auto root = std::filesystem::temp_directory_path() / "portablekit_file_replace_ms";
++    fr::set_ops_for_test(&ops);
++    sd::SaveFiles files;
++    files.game_name = "TEST00003";
++    files.file_name = "DATA.BIN";
++    if (encrypted) files.key = sd::Block{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
++    const auto first = contents(0x11u, 512u), second = contents(0x22u, 704u), third = contents(0x33u, 320u);
++    std::string error;
++    const auto fresh = [&] {
++        steps_left = -1;
++        std::filesystem::remove_all(root);
++        check(sd::write_save(root, files, first, error), who + ": the first save");
++    };
++    fresh();
++    steps_done = 0;
++    check(sd::write_save(root, files, second, error), who + ": the second save");
++    const int total = steps_done;
++    check(total >= 2, who + ": the replace has steps to cut");
++    for (int cut = 0; cut <= total; ++cut) {
++        const std::string at = who + ", cut at step " + std::to_string(cut) + " of " + std::to_string(total);
++        fresh();
++        steps_left = cut;
++        (void)sd::write_save(root, files, second, error);
++        // Cut again while the next start puts things right: at every step of that too.
++        for (int again = 0; again < 4; ++again) {
++            steps_left = again;
++            const auto early = sd::load_save(root, files);
++            check(early.status == sd::LoadStatus::Ok && (early.contents.data == first.data || early.contents.data == second.data),
++                  at + ": a save loads even while the repair is cut at " + std::to_string(again));
++        }
++        steps_left = -1;
++        check(sd::save_exists(root, files), at + ": the save is there");
++        const auto loaded = sd::load_save(root, files);
++        check(loaded.status == sd::LoadStatus::Ok, at + ": it loads (" + loaded.reason + ")");
++        check(loaded.contents.data == first.data || loaded.contents.data == second.data, at + ": whole, the old or the new one");
++        if (cut == 0) check(loaded.contents.data == first.data, at + ": the old one");
++        if (cut == total) check(loaded.contents.data == second.data, at + ": the new one");
++        const auto repeat = sd::load_save(root, files);
++        check(repeat.status == sd::LoadStatus::Ok && repeat.contents.data == loaded.contents.data && !repeat.restored, at + ": the same the time after, with nothing left to repair");
++        // Play goes on: the next save works and leaves no debris.
++        check(sd::write_save(root, files, third, error) && sd::load_save(root, files).contents.data == third.data, at + ": the next save");
++        std::size_t count = 0u;
++        for (const auto &entry : std::filesystem::directory_iterator(sd::save_folder(root, files))) count += entry.is_regular_file() ? 1u : 0u;
++        check(count == 2u, at + ": only DATA.BIN and PARAM.SFO are left");
++
++        // Killed in the save, and killed again in the next one before anything was loaded.
++        fresh();
++        steps_left = cut;
++        (void)sd::write_save(root, files, second, error);
++        steps_left = cut;
++        (void)sd::write_save(root, files, third, error);
++        steps_left = -1;
++        const auto twice = sd::load_save(root, files);
++        check(twice.status == sd::LoadStatus::Ok && (twice.contents.data == first.data || twice.contents.data == second.data || twice.contents.data == third.data),
++              at + ", twice: a whole save loads (" + twice.reason + ")");
++    }
++
++    // PARAM.SFO cannot be written: the save says so, and the one before it still loads.
++    fresh();
++    const auto folder = sd::save_folder(root, files);
++    std::filesystem::create_directories(folder / "PARAM.SFO.tmp" / "x");
++    check(!sd::write_save(root, files, second, error), who + ": PARAM.SFO cannot be written: the save fails");
++    std::filesystem::remove_all(folder / "PARAM.SFO.tmp");
++    const auto kept = sd::load_save(root, files);
++    check(kept.status == sd::LoadStatus::Ok && kept.contents.data == first.data && !kept.restored, who + ": ... and the old one is still there");
++    // The data file cannot be written (its temporary file is refused).
++    std::filesystem::create_directories(folder / "DATA.BIN.tmp" / "x");
++    check(!sd::write_save(root, files, second, error) && sd::load_save(root, files).contents.data == first.data, who + ": a full card keeps the old save");
++    std::filesystem::remove_all(folder / "DATA.BIN.tmp");
++
++    // Only a missing file is "no save".
++    sd::SaveFiles other = files;
++    other.save_name = "NONE";
++    check(sd::load_save(root, other).status == sd::LoadStatus::NoData && !sd::save_exists(root, other), who + ": no folder is no save");
++    std::filesystem::remove(folder / "DATA.BIN");
++    std::filesystem::create_directories(folder / "DATA.BIN");   // there, and not readable as a file
++    check(sd::load_save(root, files).status == sd::LoadStatus::Unreadable, who + ": a file that is there and cannot be read is not 'no save'");
++    std::filesystem::remove(folder / "DATA.BIN");
++    unreadable = true;
++    check(sd::load_save(root, files).status == sd::LoadStatus::Unreadable, who + ": a card that does not answer is not 'no save'");
++    unreadable = false;
++    check(sd::load_save(root, files).status == sd::LoadStatus::NoData, who + ": a missing data file is no save");
++    std::filesystem::remove_all(root);
++    fr::set_ops_for_test(nullptr);
++}
++
++std::string text_of(const std::string &path) {
++    std::ifstream in(path, std::ios::binary);
++    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
++}
++
++void test_settings(const char *name, const fr::Ops &ops) {
++    const std::string who = std::string("settings, ") + name;
++    const auto dir = std::filesystem::temp_directory_path() / "portablekit_file_replace_settings";
++    const std::string path = (dir / "settings.txt").string();
++    fr::set_ops_for_test(&ops);
++    const auto save = [&](const char *value) {
++        port::Settings s;
++        s.set_path(path);
++        (void)s.load();
++        s.set(port::Key::GfxMovieFilter, value);
++        return s.save();
++    };
++    const auto value = [&] {
++        port::Settings s;
++        s.set_path(path);
++        return s.load() ? std::string(s.value(port::Key::GfxMovieFilter)) : std::string("(none)");
++    };
++    const auto fresh = [&] {
++        steps_left = -1;
++        std::filesystem::remove_all(dir);
++        std::filesystem::create_directories(dir);
++        check(save("bilinear"), who + ": the first save");
++    };
++    fresh();
++    steps_done = 0;
++    check(save("edge") && value() == "edge", who + ": the second save");
++    const int total = steps_done;
++    for (int cut = 0; cut <= total; ++cut) {
++        const std::string at = who + ", cut at step " + std::to_string(cut) + " of " + std::to_string(total);
++        fresh();
++        steps_left = cut;
++        (void)save("edge");
++        steps_left = -1;
++        const std::string found = value();
++        check(found == "bilinear" || found == "edge", at + ": the old or the new settings (" + found + ")");
++        check(save("edge") && value() == "edge" && !std::filesystem::exists(path + ".tmp"), at + ": the next save");
++    }
++    // settings.txt is there and cannot be read: the run starts, and saving does not destroy what is in it.
++    std::filesystem::remove_all(dir);
++    std::filesystem::create_directories(dir / "settings.txt");
++    { std::ofstream(dir / "settings.txt" / "inside") << "precious"; }
++    check(value() == "(none)", who + ": an unreadable file gives the defaults");
++    check(save("edge") && value() == "edge", who + ": ... and settings can be saved again");
++    check(text_of(path + ".unreadable/inside") == "precious", who + ": ... with the unreadable one set aside");
++    std::filesystem::remove_all(dir);
++    fr::set_ops_for_test(nullptr);
++}
++
++} // namespace
++
++int main() {
++    test_replace();
++    const std::pair<const char *, const fr::Ops *> systems[] = {
++        {"a rename that refuses", &kFileRefuses}, {"a rename that deletes first", &kFileDeletesFirst}, {"a POSIX rename", &kFilePosix}};
++    for (const auto &[name, ops] : systems) {
++        test_store(name, *ops, true);
++        test_store(name, *ops, false);
++        test_settings(name, *ops);
++    }
++    std::printf("%s: %d failure(s)\n", failures == 0 ? "ok" : "FAILED", failures);
++    return failures == 0 ? 0 : 1;
++}
+diff --git a/tests/savedata_tests.cpp b/tests/savedata_tests.cpp
+index d82b218..3fa4bf8 100644
+--- a/tests/savedata_tests.cpp
++++ b/tests/savedata_tests.cpp
+@@ -450,7 +450,7 @@ void test_save_replace_when_rename_refuses() {
+     // Killed after the old file went to .bak and before the new one went in: the next start brings the old one back.
+     SaveContents third = second;
+     third.data = std::vector<std::uint8_t>(300u, 0x33u);
+-    refuse::renames_until_fail = 2;   // the plain rename (refused), then target->.bak, then every rename fails: even the put-back
++    refuse::renames_until_fail = 1;   // target->.bak works, then every rename fails: even the put-back
+     check(!write_save(root, files, third, error), "interrupted replace: the write reports failure");
+     refuse::renames_until_fail = -1;
+     check(load_save(root, files).status == LoadStatus::Ok && load_save(root, files).contents.data == second.data,

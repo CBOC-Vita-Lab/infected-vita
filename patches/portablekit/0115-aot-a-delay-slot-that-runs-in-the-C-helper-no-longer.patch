@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 12:52:29 -0500
+Subject: [PATCH 115/116] aot: a delay slot that runs in the C helper no longer
+ overwrites the branch
+
+Compiled code keeps the condition of a branch, or the target of a jr/jalr, in g_cpu.pc while its delay slot runs. A slot the compiler
+does not lower itself (some VFPU operations and prefixes) goes to a helper that set g_cpu.pc to its own address: the branch was then
+always taken, and a jump went to the slot. The helpers put the value back.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/arm_aot_hooks.cpp | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/src/arm_aot_hooks.cpp b/src/arm_aot_hooks.cpp
+index 1d85c6a..9788b21 100644
+--- a/src/arm_aot_hooks.cpp
++++ b/src/arm_aot_hooks.cpp
+@@ -1178,12 +1178,17 @@ void aot_interp_guest_call(std::uint32_t pc) {
+     pk_guest_call(pc);
+ }
+ 
++// Compiled code keeps a branch's condition or a jump's target in g_cpu.pc while the delay slot runs, and the slot may be one of these.
+ void aot_interp_single_insn(std::uint32_t pc, std::uint32_t word) {
++    const std::uint32_t kept = g_cpu.pc;
+     execute_single_insn(pc, word);
++    g_cpu.pc = kept;
+ }
+ 
+ void aot_vfpu_interp_insn(std::uint32_t pc, std::uint32_t word) {
++    const std::uint32_t kept = g_cpu.pc;
+     execute_single_insn(pc, word);
++    g_cpu.pc = kept;
+ }
+ 
+ void aot_div_s32(std::int32_t a, std::int32_t b) {
