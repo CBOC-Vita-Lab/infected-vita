@@ -9,6 +9,9 @@
 
 #include "app_config.h"
 #include "font8x8_basic.h"
+#if defined(PORTABLEKIT_HAS_GL_RENDERER)
+#include "gpu/gl/gl_shaders.hpp"
+#endif
 #include "loading/loading_screen.hpp"
 #include "platform.h"
 
@@ -240,6 +243,13 @@ void line_add(const char* text) {
     plat::mutex_unlock(g_mtx);
 }
 
+// The GPU cannot show the overlay (no program for it): from now on overlay() runs in the display callback, as with overlay=cpu.
+void composite_lost() {
+    if (g_mtx) plat::mutex_lock(g_mtx);
+    g_composite = false;
+    if (g_mtx) plat::mutex_unlock(g_mtx);
+}
+
 }  // namespace
 
 void init() {
@@ -248,10 +258,18 @@ void init() {
     const bool composite = !(mode && strcmp(mode, "cpu") == 0);
     g_composite = composite;
     g_load_enabled = cfg_bool("ui_loading_bar", true);
-    if (composite)
-        plat::gl_set_overlay_composite(overlay, overlay_version);
-    else
+    if (composite) {
+#if defined(PORTABLEKIT_HAS_GL_RENDERER)
+        // The renderer's blit: the same text as the renderer's own, so it is in the shipped shader pack.
+        static const std::string vertex = portablekit::gpu::glsl::blit_vertex_source();
+        static const std::string fragment = portablekit::gpu::glsl::blit_fragment_source();
+        plat::gl_set_overlay_composite(overlay, overlay_version, vertex.c_str(), fragment.c_str(), composite_lost);
+#else
+        plat::gl_set_overlay_composite(overlay, overlay_version, nullptr, nullptr, composite_lost);
+#endif
+    } else {
         plat::gl_set_overlay(overlay);
+    }
 }
 
 void boot_title(const char* title) {

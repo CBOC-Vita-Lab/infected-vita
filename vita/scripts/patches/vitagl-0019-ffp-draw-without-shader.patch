@@ -1,0 +1,111 @@
+diff --git a/source/ffp.c b/source/ffp.c
+index 644ba94..50847aa 100644
+--- a/source/ffp.c
++++ b/source/ffp.c
+@@ -589,6 +589,22 @@ static void ffp_ensure_cache_dir(GLboolean is_frag) {
+ 		created |= bit;
+ }
+ 
++// Infected port (patch 0019): a fixed-function shader that is not in the cache could not be made (no libshacccg.suprx, or the compile
++// failed). ffp_mask already holds the wanted state by then: left alone, the next draw with the same state would take the shader for
++// built and go on with NULL programs. ffp_shaders_ready stays GL_FALSE, so the caller drops its draw.
++static uint8_t ffp_no_shader(void) {
++	static GLboolean logged = GL_FALSE;
++	ffp_mask.raw = ~ffp_mask.raw;
++	ffp_dirty_vert = GL_TRUE;
++	ffp_dirty_frag = GL_TRUE;
++	vgl_error = GL_INVALID_OPERATION;
++	if (!logged) {
++		logged = GL_TRUE;
++		sceClibPrintf("vitaGL: a fixed-function shader is neither cached nor can it be compiled: such draws are left out\n");
++	}
++	return 0;
++}
++
+ uint8_t reload_ffp_shaders(SceGxmVertexAttribute *attrs, SceGxmVertexStream *streams, SceGxmIndexSource index_type) {
+ 	ffp_shaders_ready = GL_FALSE;
+ #ifdef HAVE_PROFILING
+@@ -849,14 +865,17 @@ uint8_t reload_ffp_shaders(SceGxmVertexAttribute *attrs, SceGxmVertexStream *str
+ 			uint32_t size = sceIoLseek(f, 0, SCE_SEEK_END);
+ 			sceIoLseek(f, 0, SCE_SEEK_SET);
+ 			ffp_vertex_program = (SceGxmProgram *)vglMalloc(size);
+-			sceIoRead(f, ffp_vertex_program, size);
++			if (ffp_vertex_program)
++				sceIoRead(f, ffp_vertex_program, size);
+ 			sceIoClose(f);
++			if (!ffp_vertex_program)
++				return ffp_no_shader();
+ 		} else {
+ 			// Restarting vitaShaRK if we released it before
+ 			vgl_compiler_lock();
+ 			if (!__atomic_load_n(&is_shark_online, __ATOMIC_ACQUIRE) && !vgl_ensure_shader_compiler()) {
+ 				vgl_compiler_unlock();
+-				return 0;
++				return ffp_no_shader();
+ 			}
+ 
+ 			// Compiling the new shader
+@@ -867,13 +886,13 @@ uint8_t reload_ffp_shaders(SceGxmVertexAttribute *attrs, SceGxmVertexStream *str
+ 			if (!t || !size) {
+ 				shark_clear_output();
+ 				vgl_compiler_unlock();
+-				return 0;
++				return ffp_no_shader();
+ 			}
+ 			ffp_vertex_program = (SceGxmProgram *)vglMalloc(size);
+ 			if (!ffp_vertex_program) {
+ 				shark_clear_output();
+ 				vgl_compiler_unlock();
+-				return 0;
++				return ffp_no_shader();
+ 			}
+ 			vgl_fast_memcpy((void *)ffp_vertex_program, (void *)t, size);
+ 			shark_clear_output();
+@@ -1094,14 +1113,17 @@ uint8_t reload_ffp_shaders(SceGxmVertexAttribute *attrs, SceGxmVertexStream *str
+ 			uint32_t size = sceIoLseek(f, 0, SCE_SEEK_END);
+ 			sceIoLseek(f, 0, SCE_SEEK_SET);
+ 			ffp_fragment_program = (SceGxmProgram *)vglMalloc(size);
+-			sceIoRead(f, ffp_fragment_program, size);
++			if (ffp_fragment_program)
++				sceIoRead(f, ffp_fragment_program, size);
+ 			sceIoClose(f);
++			if (!ffp_fragment_program)
++				return ffp_no_shader();
+ 		} else {
+ 			// Restarting vitaShaRK if we released it before
+ 			vgl_compiler_lock();
+ 			if (!__atomic_load_n(&is_shark_online, __ATOMIC_ACQUIRE) && !vgl_ensure_shader_compiler()) {
+ 				vgl_compiler_unlock();
+-				return 0;
++				return ffp_no_shader();
+ 			}
+ 
+ 			// Compiling the new shader
+@@ -1172,13 +1194,13 @@ uint8_t reload_ffp_shaders(SceGxmVertexAttribute *attrs, SceGxmVertexStream *str
+ 			if (!t || !size) {
+ 				shark_clear_output();
+ 				vgl_compiler_unlock();
+-				return 0;
++				return ffp_no_shader();
+ 			}
+ 			ffp_fragment_program = (SceGxmProgram *)vglMalloc(size);
+ 			if (!ffp_fragment_program) {
+ 				shark_clear_output();
+ 				vgl_compiler_unlock();
+-				return 0;
++				return ffp_no_shader();
+ 			}
+ 			vgl_fast_memcpy((void *)ffp_fragment_program, (void *)t, size);
+ 			shark_clear_output();
+@@ -2899,6 +2921,11 @@ void glEnd(void) {
+ 	// Restoring original attributes state settings
+ 	ffp_vertex_attrib_state = orig_state;
+ 
++	if (!ffp_shaders_ready) { // Infected port (patch 0019)
++		restore_polygon_mode(prim);
++		return;
++	}
++
+ 	// Uploading vertex streams and performing the draw
+ 	for (int i = 0; i < ffp_vertex_num_params; i++) {
+ 		vgl_gxm_state_touched(); // Infected port (patch 0003)

@@ -526,3 +526,18 @@ patches apply with small offsets; 0003 additionally covers the second `setup_fra
 Known and left as it is: when an allocation in the middle of a draw runs dry, `glFinish()` ends the scene and that one draw is lost (gxm refuses
 it outside a scene). Beginning the scene again there would let the draw run with vertex data that the forced collections may have freed.
 **UNVERIFIED** on hardware.
+
+## 17. Patch 0019 and the overlay without a shader compiler (28 Dec 2026)
+
+vitaGL makes the shaders of the fixed-function pipeline from Cg text with `libshacccg.suprx` and keeps them in `ux0:data/shader_cache/v31`.
+They are in no `shaders.vgxpack`. When one could not be made, the first draw was left out (patch 0014), but `ffp_mask` already said
+"built": the second draw went on with NULL programs and crashed.
+
+| Patch | What it does |
+| --- | --- |
+| 0019 `ffp-draw-without-shader` | A failed shader resets the remembered state, so every such draw is left out and sets `GL_INVALID_OPERATION`; one line goes to `sceClibPrintf`. `glEnd()` checks too, and a cached shader without memory to load it counts as failed. |
+
+The only fixed-function draw of the application was the overlay quad in `platform/vita/gl_vita.cpp` (loading, status and error screens). It now
+uses the renderer's blit program, which is in the pack, with a vertex array object of its own. When that program cannot be made either,
+the overlay is drawn by the CPU (`overlay=cpu`). `check_shader_pack.sh` checks the blit, overlay, FXAA and sharpen programs beside the variants.
+**UNVERIFIED** on hardware.
