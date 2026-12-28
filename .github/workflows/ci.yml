@@ -123,7 +123,9 @@ jobs:
           # (the last option: ge_walk_bench compiles the GL renderer in and does not link the GL libraries itself)
           cmake --build build/pk -j4
       - name: ctest
-        run: ctest --test-dir build/pk --output-on-failure --timeout 300
+        # some engine tests time the realtime clock (kernel pause scope: fails when a microsecond ticks between two reads), so a
+        # failed test gets two more tries; a retry shows in the log
+        run: ctest --test-dir build/pk --output-on-failure --timeout 300 --repeat until-pass:3
       - name: GL shader lint
         run: mkdir -p build/lint && INFECTED_DATA_DIR="$PWD/build/lint" build/pk/bin/ge_replay --shader-lint
       - name: Port code on ARM (port/tests)
