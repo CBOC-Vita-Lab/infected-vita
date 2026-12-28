@@ -5,6 +5,7 @@
 #include "../progress_beat.h"
 #include "../file_replace.h"
 #include "../log_queue.h"
+#include "../power_events.h"
 #include "../retry.h"
 #include "../tb_spinlock.h"
 
@@ -932,6 +933,22 @@ int clock_measure_mhz() {
     return best;
 }
 
+// Before asking for 444: measured where nothing on this core preempts it, and twice 100 ms apart when it reads low (a
+// preempted loop reads low, and a PSVshellPlus profile may still be on its way), so a 500 MHz console is not put down.
+static int clock_measure_for_decision() {
+    const SceUID self = sceKernelGetThreadId();
+    const int old_priority = sceKernelGetThreadCurrentPriority();
+    sceKernelChangeThreadPriority(self, prio_abs(-32));
+    int mhz = clock_measure_mhz();
+    if (mhz < 470) {
+        sceKernelDelayThread(100000);
+        const int again = clock_measure_mhz();
+        if (again > mhz) mhz = again;
+    }
+    sceKernelChangeThreadPriority(self, old_priority);
+    return mhz;
+}
+
 static std::atomic<int> g_arm_requested{0};
 static int g_bus_requested = 0;
 static int g_gpu_requested = 0;
@@ -954,7 +971,7 @@ static int deferred_arm_clock_thread(SceSize, void*) {
         return 0;
     }
     if (!g_arm_manual_set.load(std::memory_order_acquire)) {
-        const int measured = clock_measure_mhz();
+        const int measured = clock_measure_for_decision();
         int req = 0, rc = 0, cur = 0;
         bool set_444 = false;
         {
@@ -1250,8 +1267,8 @@ Thread* thread_start(const ThreadDesc& d) {
     return t;
 }
 
-void thread_join(Thread* t) {
-    if (!t) return;
+bool thread_join(Thread* t) {
+    if (!t) return true;
     helpers_lock();
     for (int i = 0; i < kMaxHelpers; i++)
         if (g_helpers[i] == t) g_helpers[i] = nullptr;
@@ -1262,11 +1279,12 @@ void thread_join(Thread* t) {
     if (rc < 0) {
         logf("thread_join: thid=0x%08X timed out / failed (0x%08X) after 2s; leaving thread running",
              (unsigned)t->thid, (unsigned)rc);
-        return;
+        return false;
     }
     sceKernelDeleteThread(t->thid);
     reg_remove(t->thid);
     delete t;
+    return true;
 }
 
 int thread_current_id() { return (int)sceKernelGetThreadId(); }
@@ -1749,8 +1767,12 @@ static const char kProfileTmp[] = "ur0:data/PSVshell/profiles/INFC00001.tmp";
 
 bool psvshell_installed() {
     SceIoStat st;
-    return sceIoGetstat("ur0:tai/PSVshellPlus_Kernel.skprx", &st) >= 0 ||
-           sceIoGetstat("ux0:tai/PSVshellPlus_Kernel.skprx", &st) >= 0;
+    for (const char* dir : {"ur0:tai/", "ux0:tai/", "uma0:tai/", "imc0:tai/"}) {
+        char path[64];
+        snprintf(path, sizeof(path), "%sPSVshellPlus_Kernel.skprx", dir);
+        if (sceIoGetstat(path, &st) >= 0) return true;
+    }
+    return clock_measure_mhz() >= 470;   // loaded from somewhere else: the plugin is plainly at work
 }
 
 static bool io_rename(const char* a, const char* b) { return sceIoRename(a, b) >= 0; }
@@ -1887,6 +1909,9 @@ static const unsigned kPowerExplicitResumeBits = SCE_POWER_CB_SYSTEM_RESUME | SC
                                                  SCE_POWER_CB_APP_RESUME | SCE_POWER_CB_APP_RESUMING;
 static std::atomic<uint64_t> g_power_reg_us{0};
 static std::atomic<bool> g_saw_suspend{false};
+static std::atomic<int> g_first_count{0};          // the callback's `count` at the first notification, logged once
+static std::atomic<uint32_t> g_first_count_bits{0};
+static std::atomic<bool> g_first_count_logged{false};
 
 // What is done once after the console came back (the notification comes in several bits, one after the other: the first one counts).
 static void do_resume() {
@@ -1894,7 +1919,7 @@ static void do_resume() {
     sceKernelDelayThread(300000);   // let the system settle: the pad, the card and the audio device wake up
     clock_sync_wide();
     logf("resume %u: the console is back; re-checking the clock, core 3, the audio port and the disc image", (unsigned)n);
-    const int measured_before = clock_measure_mhz();
+    const int measured_before = clock_measure_for_decision();
     bool arm_changed = false;
     {
         TbSpinGuard guard(g_arm_clock_lock);
@@ -1929,24 +1954,21 @@ static void do_resume() {
 
 // Completely lock-free: ONLY sets atomic pending flags inside Sony's power callback.
 static int power_callback(int, int count, int arg, void*) {
-    const uint64_t now_p = (uint64_t)sceKernelGetProcessTimeWide();
-    const uint64_t reg_p = g_power_reg_us.load(std::memory_order_acquire);
     const unsigned bits = (unsigned)arg;
-    const bool explicit_resume = (bits & kPowerExplicitResumeBits) != 0u;
-    const bool in_boot_grace = (count <= 1) || (reg_p != 0u && now_p >= reg_p && (now_p - reg_p) < 2500000ull);
-    if (in_boot_grace && !explicit_resume) return 0;
+    if (g_first_count.load(std::memory_order_relaxed) == 0) {
+        g_first_count_bits.store(bits, std::memory_order_relaxed);
+        g_first_count.store(count, std::memory_order_release);
+    }
+    static const PowerBitSets kSets{kPowerSuspendBits, kPowerExplicitResumeBits, SCE_POWER_CB_AFTER_SYSTEM_RESUME};
+    const PowerEvent e = power_event(kSets, bits, (uint64_t)sceKernelGetProcessTimeWide(),
+                                     g_power_reg_us.load(std::memory_order_acquire), g_saw_suspend.load(std::memory_order_acquire));
 
-    const bool has_suspend = (bits & kPowerSuspendBits) != 0u;
-    const bool has_after_resume = (bits & SCE_POWER_CB_AFTER_SYSTEM_RESUME) != 0u;
-
-    if (has_suspend && !explicit_resume && !has_after_resume) {
+    if (e.suspend) {
         g_saw_suspend.store(true, std::memory_order_release);
         g_pending_suspend_bits.store(bits, std::memory_order_relaxed);
         g_pending_suspend.store(true, std::memory_order_release);
     }
-    const bool genuine_resume = explicit_resume ||
-        (has_after_resume && !has_suspend && g_saw_suspend.load(std::memory_order_acquire));
-    if (genuine_resume) {
+    if (e.resume) {
         g_saw_suspend.store(false, std::memory_order_release);
         g_reseed_req.fetch_add(1u, std::memory_order_release);
 #pragma GCC diagnostic push
@@ -1960,6 +1982,9 @@ static int power_callback(int, int count, int arg, void*) {
 }
 
 void power_poll_events() {
+    if (g_first_count.load(std::memory_order_acquire) != 0 && !g_first_count_logged.exchange(true, std::memory_order_acq_rel))
+        logf("power: first notification 0x%08X, count %d", (unsigned)g_first_count_bits.load(std::memory_order_relaxed),
+             g_first_count.load(std::memory_order_relaxed));
     if (!g_pending_suspend.load(std::memory_order_acquire) &&
         !g_pending_resume.load(std::memory_order_acquire)) {
         return;

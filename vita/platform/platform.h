@@ -118,7 +118,7 @@ ClockReport clocks_set_max();
 int clock_set_arm(int mhz, int* applied_mhz);
 // 500 MHz comes from a PSVshellPlus profile for this title (ur0:data/PSVshell/profiles/INFC00001, 28 bytes), which PSVshellPlus applies when the
 // application becomes active: a profile written now acts from the next start.
-// psvshell_installed(): ur0:tai/PSVshellPlus_Kernel.skprx or ux0:tai/PSVshellPlus_Kernel.skprx exists (always false on the desktop).
+// psvshell_installed(): PSVshellPlus_Kernel.skprx is in ur0:, ux0:, uma0: or imc0:tai/, or the clock measures 500 MHz (always false on the desktop).
 bool psvshell_installed();
 // Makes the profile say `mhz` (500 or 444): 500 writes ours when there is none or ours at 444; 444 changes ours at 500 and never creates one. The write
 // goes to a temporary file that is then renamed. Returns 1 written (acts from the next start), 0 already as wanted (or 444 and no profile of ours),
@@ -205,7 +205,8 @@ struct ThreadDesc {
 };
 struct Thread;                                 // opaque
 Thread* thread_start(const ThreadDesc& d);     // nullptr on failure (logged)
-void thread_join(Thread* t);                   // waits for the entry function to return, then destroys the thread object
+bool thread_join(Thread* t);                   // waits for the entry function to return, then destroys the thread object;
+                                               // false: it did not end (Vita: after 2 s) and may still use what it was given
 int thread_current_id();                      // a number that is different for every live thread (Vita: sceKernelGetThreadId())
 int thread_current_core();                     // Vita: sceKernelGetCpuId() (UNVERIFIED which index it reports for core 0..2: 0..2 expected)
 bool thread_set_core(Thread* t_or_null_for_self, int core);    // Vita: sceKernelChangeThreadCpuAffinityMask(thid, 0x10000 << core)

@@ -523,7 +523,10 @@ void audio_close() {
     if (!g.open) return;
     g.run = false;
     g.paused = false;
-    thread_join(g.th);
+    if (!thread_join(g.th)) {   // a wedged pump may wake and use the buffers: they stay (and the device stays "open")
+        logf("audio_close: the pump thread did not end; its buffers are not freed");
+        return;
+    }
     g.th = nullptr;
     release_port_drained();
     free(g.ring); free(g.out[0]); free(g.out[1]); free(g.silent); free(g.stg);
