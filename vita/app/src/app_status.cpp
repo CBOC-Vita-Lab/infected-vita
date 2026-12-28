@@ -31,6 +31,9 @@
 #include "settings/port_settings.hpp"
 #include "infected_bot.hpp"
 #include "infected_tuning.hpp"
+#if defined(INFECTED_AOT_ONLY)
+#include "infected_native.hpp"
+#endif
 #include "hle/hle_common.hpp"
 #include "kernel/kernel.hpp"
 #include "kernel/iso_image.hpp"
@@ -435,6 +438,20 @@ void report(const char* why) {
                        have_stream ? "on" : "off",
                        (unsigned)(s6[2] >> 10), (unsigned)(s6[0] >> 10),
                        (unsigned)s6[3], (unsigned)s6[4], (unsigned)(s6[5] >> 10));
+        }
+    }
+    {
+        // Every tenth report: the native loops (port/host/infected_native.cpp), calls run natively / left to the original code,
+        // and the game's per-frame delays not slept because the frame was late (GameProfile::late_frame_delay_return).
+        static uint32_t native_ticks = 0;
+        if (native_ticks++ % 10u == 0u || (why && strcmp(why, "final") == 0)) {
+#if defined(INFECTED_AOT_ONLY)
+            const std::string native = infected::native::stats();
+#else
+            const std::string native;
+#endif
+            plat::logf("[native] handled/original: %s | late delays skipped=%u (%.1f ms)", native.empty() ? "none installed" : native.c_str(),
+                       (unsigned)kernel().late_delays_skipped(), kernel().late_delay_us() / 1000.0);
         }
     }
     static uint32_t flush_ticks = 0;
