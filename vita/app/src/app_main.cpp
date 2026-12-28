@@ -720,6 +720,8 @@ int main(int, char**) {
 #pragma GCC diagnostic ignored "-Waddress"
     if (infected_pgo_shutdown != nullptr) infected_pgo_shutdown();
 #pragma GCC diagnostic pop
+    // A stop the player asked for, after a picture was shown, is no failed start (a black screen still leads to Safe Mode).
+    if (portablekit::bringup::flip_count() > 0) app::boot_guard_mark_healthy();
     plat::logf("clean exit");
     plat::shutdown();
     plat::exit_process(0);

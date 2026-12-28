@@ -26,6 +26,8 @@ int main() {
     CHECK(!e.resume);
     e = power_event(s, 0x30u, 61000000, reg, false);            // suspend and resume merged: a resume
     CHECK(!e.suspend && e.resume);
+    e = power_event(s, 0x50u, 61000000, reg, false);            // suspend and AFTER_SYSTEM_RESUME merged: both
+    CHECK(e.suspend && e.resume);
     e = power_event(s, 0x100u, 61000000, reg, true);            // battery and the like
     CHECK(!e.suspend && !e.resume);
     printf(bad ? "t_power_events_host: %d FAILED\n" : "t_power_events_host: OK\n", bad);

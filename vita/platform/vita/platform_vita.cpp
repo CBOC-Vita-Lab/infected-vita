@@ -2005,7 +2005,8 @@ void power_poll_events() {
         const uint64_t now = now_us();
         const uint64_t last = g_last_resume_us.load(std::memory_order_relaxed);
         if (last == 0 || now - last > 3000000u) {
-            g_last_resume_us.store(now, std::memory_order_relaxed);
+            // only an explicit resume opens the merge window: a merged suspend + after-resume must not swallow the real wake
+            if ((bits & kPowerExplicitResumeBits) != 0u) g_last_resume_us.store(now, std::memory_order_relaxed);
             logf("resume: power callback 0x%08X", (unsigned)bits);
             for (int i = 0; i < kMaxResumeHandlers; i++)   // the guest's clock and power callbacks: before the settle time of do_resume()
                 if (g_resume_early_handlers[i]) g_resume_early_handlers[i]();

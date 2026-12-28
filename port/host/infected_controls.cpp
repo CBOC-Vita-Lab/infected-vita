@@ -336,7 +336,7 @@ void camera_handle_events_wrapper(psprecomp::CorpusRuntime &, psprecomp::Allegre
     if (is_cam_tick && live) {
         const std::uint32_t ctrl = rd32(kPlayerCtrlSingleton);
         const bool unlocked = (in_ram(ctrl) && rd32(ctrl + 4u) == kPlayerCtrlVtable)
-                                  ? is_ctrl_unlocked(ctrl)
+                                  ? is_ctrl_unlocked(ctrl) && in_ram(rd32(ctrl + 0x258u)) && is_player_alive(rd32(ctrl + 0x258u))
                                   : g_last_unlocked.load(std::memory_order_relaxed);
 
         const float orig_min = rdf(cam + 0x170u);

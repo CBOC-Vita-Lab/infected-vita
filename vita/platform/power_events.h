@@ -28,8 +28,9 @@ inline PowerEvent power_event(const PowerBitSets& sets, unsigned bits, uint64_t 
     if (in_grace && !explicit_resume) return e;
     const bool has_suspend = (bits & sets.suspend) != 0u;
     const bool after = (bits & sets.after_resume) != 0u;
-    e.suspend = has_suspend && !explicit_resume && !after;
-    e.resume = explicit_resume || (after && !has_suspend && saw_suspend);
+    // One notification can hold both halves of a short sleep (0x00401080 was logged on a console): a suspend and the wake after it.
+    e.suspend = has_suspend && !explicit_resume;
+    e.resume = explicit_resume || (after && (has_suspend || saw_suspend));
     return e;
 }
 
