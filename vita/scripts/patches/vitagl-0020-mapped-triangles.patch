@@ -1,0 +1,89 @@
+Infected port, patch 0020: vglDrawMappedTriangles().
+
+A triangle list whose vertices and indices already lie in GPU-visible memory, drawn through the bound vertex array in one call instead of two
+vglBufferData() and a glDrawElements(). The GXM calls are the same ones in the same order (checked by recording them for both ways).
+vitaGL is LGPL-3.0; so is this change.
+
+diff --git a/source/custom_shaders.c b/source/custom_shaders.c
+index d533aef..b2461fc 100644
+--- a/source/custom_shaders.c
++++ b/source/custom_shaders.c
+@@ -2699,6 +2699,62 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
+ 	return GL_TRUE;
+ }
+ 
++// A triangle list from GPU-visible memory with 16-bit indices, through the bound vertex array: what
++//   vglBufferData(GL_ARRAY_BUFFER, vertices); vglBufferData(GL_ELEMENT_ARRAY_BUFFER, indices); glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_SHORT, 0);
++// does when every attribute of the vertex array comes from the one buffer object (at that object's offsets) and the layout is a known one. The same
++// GXM calls in the same order; what is left out is finding out three times what the caller said. Anything else is handed to those three calls.
++void vglDrawMappedTriangles(GLsizei count, const GLvoid *vertices, const GLvoid *indices) {
++	THREAD_SAFE()
++#if defined(HAVE_VERTEX_LAYOUT_CACHE) && defined(INDICES_SPEEDHACK) && defined(SKIP_ERROR_HANDLING) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK) && \
++	!defined(HAVE_FFP_SHADER_SUPPORT) && !defined(HAVE_GLSL_TEXTURE_SIZE) && !defined(HAVE_TEX_CACHE) && !defined(HAVE_PROFILING) && !defined(TEXTURES_SPEEDHACK)
++	if (cur_program != 0) {
++		program *p = &progs[cur_program - 1];
++		vbo *index_buf = (vbo *)cur_vao->index_array_unit;
++		vertex_layout_cache_entry *e = NULL;
++		if (index_buf && p->attr_num > 0 && p->max_frag_texunit_idx <= 1 && p->max_vert_texunit_idx == 0 && !p->vert_ubos && !p->frag_ubos)
++			e = vertex_layout_lookup(p, VERTEX_LAYOUT_ELEMENTS, (uint8_t)SCE_GXM_INDEX_SOURCE_INDEX_16BIT);
++		vbo *vertex_buf = e ? (vbo *)cur_vao->vertex_attrib_vbo[p->attr_map[0]] : NULL;
++		texture *tex = NULL;
++		GLboolean known = e && e->single_stream && e->is_packed && e->is_full_vbo && vertex_buf && vertex_buf == (vbo *)vertex_array_unit;
++		if (known && p->max_frag_texunit_idx == 1) {
++			if (!p->frag_texunits[0]) {
++				known = GL_FALSE;
++			} else {
++				const int unit = (int)p->frag_texunits[0]->sampler_index;
++				const uint8_t tex_type = p->frag_texunits[0]->type == UNIFORM_CUBE_SAMPLER ? 2 : tex2d_override;
++				tex = &texture_slots[texture_units[unit].tex_id[tex_type]];
++				if (samplers[unit] || tex->overridden)
++					known = GL_FALSE;
++			}
++		}
++		if (known) {
++			VGL_STREAM_FLUSH_IF_NEEDED()
++			SceGxmPrimitiveType gxm_p;
++			gl_primitive_to_gxm(GL_TRIANGLES, gxm_p, count);
++			scene_reset();
++			vertex_buf->ptr = (void *)vertices;
++			vertex_buf->last_frame = vgl_framecount;
++			index_buf->ptr = (void *)indices;
++			index_buf->last_frame = vgl_framecount;
++			setup_frag_program();
++			if (tex) {
++				tex->last_frame = vgl_framecount;
++				rs_set_fragment_texture(0, &tex->gxm_tex);
++			}
++			p->vprog = e->vprog;
++			rs_set_vertex_program(p->vprog);
++			upload_uniforms();
++			rs_set_vertex_stream(0, vertices);
++			sceGxmDraw(gxm_context, gxm_p, SCE_GXM_INDEX_FORMAT_U16, indices, count);
++			return;
++		}
++	}
++#endif
++	vglBufferData(GL_ARRAY_BUFFER, vertices);
++	vglBufferData(GL_ELEMENT_ARRAY_BUFFER, indices);
++	glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_SHORT, NULL);
++}
++
+ #ifdef ENABLE_LEGACY_PIPELINE
+ void _vglDrawObjects_CustomShadersIMPL() {
+ #ifdef HAVE_PROFILING
+diff --git a/source/vitaGL.h b/source/vitaGL.h
+index c427729..1b61d8c 100644
+--- a/source/vitaGL.h
++++ b/source/vitaGL.h
+@@ -1418,6 +1418,11 @@ void vglSetDrawCaches(uint32_t flags);
+ void vglSetUniHistCap(uint32_t bytes);
+ void vglGetDrawCacheStats(uint32_t *stats);
+ 
++// Draws a triangle list (16-bit indices) from GPU-visible memory through the bound vertex array, whose attributes and index buffer are buffer objects: as
++// vglBufferData() for both and glDrawElements(), in one call (custom_shaders.c).
++#define VGL_HAVE_MAPPED_TRIANGLES 1
++void vglDrawMappedTriangles(GLsizei count, const GLvoid *vertices, const GLvoid *indices);
++
+ // LPDDR framebuffer render-target pool (count 0 = off).
+ void vglSetRenderTargetPool(uint32_t count, uint32_t kib);
+ void vglGetRenderTargetPoolStats(uint32_t *hits, uint32_t *creates, uint32_t *kept, uint32_t *let_go, uint32_t *kept_now, uint32_t *kib_now);

@@ -184,7 +184,9 @@ plat::GlParams gl_params_from_config(bool safe_mode) {
     p.fragment_ring_kib = (int)app::cfg_int("gl_fragment_kib", 1024);
     p.usse_ring_kib = (int)app::cfg_int("gl_usse_kib", 64);
     p.scratch_for_stream = !safe_mode && app::cfg_bool("gl_cached_stream", true);
-    p.unihist = app::cfg_bool("gl_unihist", true);
+    // Off since 29 Dec 2026: the execution profile of a mission counts 53,010 hits in 750,966 looked-up vertex blocks (7 %) and 3,043 in 120,498 fragment
+    // blocks, while each miss hashes the block and copies it a second time. The reuse of the block set last (UNIREUSE) stays.
+    p.unihist = app::cfg_bool("gl_unihist", false);
     {
         const int stream_kib = (int)app::cfg_int("gl_cached_stream_kib", 3072);
         p.cached_stream_kib = stream_kib > 0 ? (uint32_t)stream_kib : 0u;

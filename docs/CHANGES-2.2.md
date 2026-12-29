@@ -18,7 +18,7 @@ item was checked by reading, host tests or compiling, not on a console. No 2.2 s
 - The quit chord (START + SELECT + L + R) does not open the settings menu.
 - The one-tick movement glitch on releasing Lock-On is reduced: the release tick itself still follows the game's own code.
 
-## Renderer and vitaGL (patches 0016 to 0019)
+## Renderer and vitaGL (patches 0016 to 0020)
 
 - Shader pack harvested again for 2.2: 221 shaders covering the 284 listed variants.
 - Native 16-bit textures (5650, 5551, 4444; mipmapped 5551 goes to RGBA8), MASKFULL and GE CLEARMODE fixes, 2D feedback draws
@@ -28,6 +28,10 @@ item was checked by reading, host tests or compiling, not on a console. No 2.2 s
 - 0017: a race between the garbage collector thread and the GL thread over the purge lists is closed.
 - 0018: power-of-two textures repeat again (0016 had clamped them), and a failed texture allocation is reported.
 - 0019: a fixed-function draw whose shader cannot be made is left out (`GL_INVALID_OPERATION`); before, the second such draw crashed.
+- 0020: a triangle list that already lies in GPU memory is drawn with one call instead of three.
+- The history of uniform blocks from 0016 is off by default (`gl_unihist=0`): it found 7 % of the blocks and cost a second copy of the rest.
+- The state derived for a draw is kept and used again for the next draw that has it (`gl_memo`), and draws are handed to the drawing thread in
+  runs of eight (`ge_draw_runs`). `ge_prep_stage=1` prepares them on the fourth core; it is off until it is measured.
 - The loading, status and error screens draw with the renderer's blit program from the shader pack. Up to 2.1.1 they used vitaGL's
   fixed-function shaders, which need `libshacccg.suprx` once: without it and without a cached copy the app crashed at the loading screen.
 
