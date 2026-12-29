@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
 Date: Mon, 28 Dec 2026 14:26:18 -0500
-Subject: [PATCH 122/129] saves: a PARAM.SFO that an older version left under
+Subject: [PATCH 122/130] saves: a PARAM.SFO that an older version left under
  its temporary name is taken up
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>

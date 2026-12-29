@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
 Date: Tue, 29 Dec 2026 09:34:15 -0500
-Subject: [PATCH 128/129] GL: a stream chunk is reused only after pictures that
+Subject: [PATCH 128/130] GL: a stream chunk is reused only after pictures that
  were shown; some of the pool stays free
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
