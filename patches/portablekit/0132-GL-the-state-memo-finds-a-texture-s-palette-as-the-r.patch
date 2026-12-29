@@ -1,0 +1,318 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 12:17:23 -0500
+Subject: [PATCH 132/133] GL: the state memo finds a texture's palette as the
+ renderer does, and learns that a texture is an atlas
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ docs/GL_RENDERER.md          |   5 +-
+ host/gpu/gl/gl_post.inc      |  55 ++++++++++++++++++-
+ host/gpu/gl/gl_renderer.cpp  |  54 +++++++++----------
+ tests/gl_synthetic_tests.cpp | 102 +++++++++++++++++++++++++++++++++++
+ 4 files changed, 186 insertions(+), 30 deletions(-)
+
+diff --git a/docs/GL_RENDERER.md b/docs/GL_RENDERER.md
+index 94ddc76..e2e9687 100644
+--- a/docs/GL_RENDERER.md
++++ b/docs/GL_RENDERER.md
+@@ -369,10 +369,11 @@ state in a table and does the rest of the draw as `submit()` does: matrices, lig
+ 
+ - in a run of such draws that follows a 3D draw `submit()` handled in full, to the same target. Every other renderer call ends the run (`end_memo_run()`);
+ - while no texture, target or option it was made with has changed (`memo_gen_`, `TextureEntry::content`);
+-- after its texture has passed `acquire_texture()`'s own test once in the display list.
++- after its texture has passed `acquire_texture()`'s own test once in the display list, and while the renderer's own tables still name that texture for the
++  palette (`memo_palette_same()`, for each draw: the guest may write a palette while its list is drawn).
+ 
+ States that are equal but for the texture share a number, and `apply_state()` then sets the texture alone. **When you add an input to the derivation, add it to
+-`build_memo_key()`**, and call `end_memo_run()` from any new entry point that touches GL. `gl_memo_verify=1` derives every draw as before, compares, and counts the
++`build_memo_key()`; when it is a fact of the texture that changes later, count `TextureEntry::content` up where it changes**, and call `end_memo_run()` from any new entry point that touches GL. `gl_memo_verify=1` derives every draw as before, compares, and counts the
+ differences in the `[glmemo]` line.
+ 
+ **`ge_prep_stage`** (off by default: not measured on the console yet)**.** `Renderer::prepare_state()` runs on a helper core (`GeWorkerPlatform::helper_core`). `DrawSlot::prep` holds the draw's number and an owner; whoever gets
+diff --git a/host/gpu/gl/gl_post.inc b/host/gpu/gl/gl_post.inc
+index f613d8d..16f449f 100644
+--- a/host/gpu/gl/gl_post.inc
++++ b/host/gpu/gl/gl_post.inc
+@@ -1181,7 +1181,7 @@
+         const bool whole_u = texture.wrap_s == 0u || u_max - u_min >= 0.9f;
+         const bool whole_v = texture.wrap_t == 0u || v_max - v_min >= 0.9f;
+         if (whole_u && whole_v) entry.uv_verdict = 1u;
+-        else if (entry.uv_verdict == 0u && entry.uv_checks >= 2u) entry.uv_verdict = 2u;
++        else if (entry.uv_verdict == 0u && entry.uv_checks >= 2u) { entry.uv_verdict = 2u; ++entry.content; }   // gl_memo: states made before smoothed it
+     }
+ 
+     std::vector<std::uint32_t> mip_chain_scratch_;
+@@ -1258,3 +1258,56 @@
+         }
+         if (opt.mips && !entry.mips_tried) build_mips(entry, call, memory);
+     }
++
++    // ---- gl_memo: the palette of a remembered state (memo_find() and memo_note() in gl_renderer.cpp) ----
++    // One texture address with one palette address is as many textures as the palette has had contents. Which of them a draw samples is decided by
++    // acquire_texture(): by the hash the list has for the palette (clut_memo), else by the front table's texture of the same fingerprint, else by hashing
++    // the palette again. The memo asks the same tables in the same order.
++    struct MemoPalette {
++        std::uint64_t key{}, hash{};    // ClutMemo's
++        std::uint32_t at{}, len{};      // len 0: a texture without a palette
++        std::uint16_t clut_slot{}, front_slot{}, hot_slot{};
++    };
++
++    // After a draw: what `entry` was found with. False when the tables do not say so any more (another palette in the slot): not remembered.
++    // The slots are those of acquire_texture() and resolve_texture(); were they others, the tests here would fail and nothing would be remembered.
++    bool memo_palette_take(const TextureState &t, const TextureEntry &entry, MemoPalette &out) const {
++        std::uint32_t first = 0u, last = 0u;
++        clut_range(t, first, last);
++        const std::uint32_t address = GuestMemory::canonical(t.address), clut = GuestMemory::canonical(t.clut_address);
++        const std::uint32_t size = static_cast<std::uint32_t>(t.width) << 16u | t.height;
++        out.key = (static_cast<std::uint64_t>(t.clut_address) << 32u) | (static_cast<std::uint64_t>(first) << 16u) | last;
++        out.at = t.clut_address + first;
++        out.len = last - first;
++        out.clut_slot = static_cast<std::uint16_t>((t.clut_address ^ (t.clut_address >> 6u) ^ (t.clut_address >> 12u) ^ (first >> 5u) ^ (last >> 3u)) &
++                                                   (kClutMemoSlots - 1u));
++        const ClutMemo &seen = clut_memo[out.clut_slot];
++        if (seen.serial != list_serial || seen.key != out.key) return false;
++        out.front_slot = static_cast<std::uint16_t>(((address >> 4u) ^ (address >> 13u) ^ size ^ (size >> 9u) ^ (clut >> 4u) ^ t.clut_offset ^ seen.fp[0] ^ seen.fp[2]) &
++                                                    (kTextureFrontSlots - 1u));
++        out.hot_slot = static_cast<std::uint16_t>(((address >> 5u) ^ (clut >> 5u)) & (kHotTexMemoSlots - 1u));
++        out.hash = seen.hash;
++        const TextureFront &front = texture_front[out.front_slot];
++        return front.entry == &entry && front.key.clut_hash == seen.hash;
++    }
++
++    // Before a draw: would acquire_texture() find `entry`, whose other tests memo_find() has made?
++    bool memo_palette_same(const MemoPalette &p, const TextureEntry &entry, const GuestMemory &memory) {
++        const HotTexMemo &hot = hot_tex_memo_[p.hot_slot];
++        if (hot.entry != nullptr && hot.entry != &entry && hot.list_serial == list_serial && hot.address == GuestMemory::canonical(entry.state.address) &&
++            hot.clut_address == GuestMemory::canonical(entry.state.clut_address))
++            return false;   // resolve_texture() keeps to the texture it has just used, whatever the palette is by now
++        ClutMemo &seen = clut_memo[p.clut_slot];
++        if (seen.serial == list_serial && seen.key == p.key) return seen.hash == p.hash;
++        const TextureFront &front = texture_front[p.front_slot];
++        const std::uint8_t *const data = memory.raw_pointer(p.at, p.len);
++        if (data == nullptr) return false;
++        const std::array<std::uint32_t, 4> fp = clut_fingerprint(data, p.len);
++        if (front.entry == &entry) {
++            if (fp != front.clut_fp) return false;
++        } else {   // another texture has the slot: by the hash, unless acquire_texture() might take that one for its fingerprint
++            if ((front.entry != nullptr && front.clut_fp == fp) || XXH3_64bits(data, p.len) != p.hash) return false;
++        }
++        seen = ClutMemo{p.key, p.hash, fp, list_serial};   // the draws of this list that submit() handles use this palette too
++        return true;
++    }
+diff --git a/host/gpu/gl/gl_renderer.cpp b/host/gpu/gl/gl_renderer.cpp
+index b472a1d..fa2b251 100644
+--- a/host/gpu/gl/gl_renderer.cpp
++++ b/host/gpu/gl/gl_renderer.cpp
+@@ -6094,9 +6094,9 @@ struct GlRenderer::Impl {
+         TextureEntry *tex{};
+         std::uint32_t cls{};
+         std::uint32_t base_id{};          // memo_base() of its words
+-        std::uint64_t tex_list{};         // the display list its texture was last looked at in
+-        std::uint32_t clut_at{}, clut_len{};
+-        std::array<std::uint32_t, 4> clut_fp{};
++        std::uint64_t tex_list{};         // the display list (and frame) its texture was last looked at in
++        // The palette its texture was found with (gl_post.inc).
++        MemoPalette palette{};
+         std::uint32_t counts{};
+         alignas(16) std::uint32_t words[kDrawStateCompared / 4u]{};   // the DrawState, without what a version names
+     };
+@@ -6166,21 +6166,21 @@ struct GlRenderer::Impl {
+             return nullptr;
+         }
+         if (m->tex != nullptr) {
+-            TextureEntry &entry = *m->tex;
+-            if (entry.content != m->tex_content || entry.hd.pending || entry.upload_failed || entry.ui_deferred) {
++            const TextureEntry &entry = *m->tex;
++            const std::uint64_t now = list_serial + frames;   // a list may go on after a present
++            // acquire_texture()'s test of a texture it knows; anything else is its work.
++            if (entry.content != m->tex_content || entry.hd.pending || entry.upload_failed || entry.ui_deferred ||
++                (m->tex_list != now &&
++                 (settings.texture_always_validate || entry.volatile_until >= frames || entry.uses <= kYoungUses ||
++                  (settings.texture_check_interval != 0u && frames - entry.last_check >= settings.texture_check_interval))) ||
++                // The palette for each draw: acquire_texture() would find this texture with the palette it has for this list. A look at the
++                // palette's memory of the memo's own is not the same: that says nothing about the entries between, and the guest may write
++                // the palette between the two looks.
++                (m->palette.len != 0u && !memo_palette_same(m->palette, entry, memory))) {
+                 ++memo_tex_;
+                 return nullptr;
+             }
+-            if (m->tex_list != list_serial) {
+-                // acquire_texture()'s test of a texture it knows; anything else is its work.
+-                if (settings.texture_always_validate || entry.volatile_until >= frames || entry.uses <= kYoungUses ||
+-                    (settings.texture_check_interval != 0u && frames - entry.last_check >= settings.texture_check_interval) ||
+-                    (m->clut_len != 0u && clut_fingerprint(memory.raw_pointer(m->clut_at, m->clut_len), m->clut_len) != m->clut_fp)) {
+-                    ++memo_tex_;
+-                    return nullptr;
+-                }
+-                m->tex_list = list_serial;
+-            }
++            m->tex_list = now;
+         }
+         return m;
+     }
+@@ -6315,7 +6315,7 @@ struct GlRenderer::Impl {
+     }
+ 
+     // submit() has drawn a 3D draw in full: the next ones may use the memo, and this one's state goes into it when the draw can (`keep`).
+-    void memo_note(const DrawCall &call, const GuestMemory &memory, const DrawState &state, Target &target, const TextureBinding &binding, bool textured,
++    void memo_note(const DrawCall &call, const GuestMemory &, const DrawState &state, Target &target, const TextureBinding &binding, bool textured,
+                    bool direct_flip, bool keep, const MemoNote &note) {
+         if (call.through || call.clear_mode || composite_seen || pending_picture == &target || last_target_ptr_ != &target || target.unusable ||
+             target.last_drawn_frame != frames || target.guest_word_count == 0u ||
+@@ -6344,9 +6344,9 @@ struct GlRenderer::Impl {
+                  (entry->uv_verdict == 0u && entry->uv_checks < 2u && (call.texture.wrap_s != 0u || call.texture.wrap_t != 0u))))
+                 return;
+         }
+-        const GlPrep &p = call.gl_prep;
+-        auto &set = memo_table_[p.m_lo & (kMemoEntries - 1u)];
+-        MemoEntry *m = &set[0];
++        const GlPrep &p = call.gl_prep; MemoPalette palette;
++        if (entry != nullptr && is_indexed(call.texture.format) && !memo_palette_take(call.texture, *entry, palette)) return;
++        auto &set = memo_table_[p.m_lo & (kMemoEntries - 1u)]; MemoEntry *m = &set[0];
+         if (m->lo != p.m_lo || m->hi != p.m_hi) {
+             // The one with the same key, else one that is stale, else the first (its entry moves to the second place).
+             if ((set[1].lo != p.m_lo || set[1].hi != p.m_hi) && set[1].gen == memo_gen_ && m->gen == memo_gen_) set[1] = set[0];
+@@ -6361,14 +6361,14 @@ struct GlRenderer::Impl {
+         m->tex = entry;
+         m->tex_content = entry != nullptr ? entry->content : 0u;
+         m->tex_list = ~0ull;
+-        m->clut_at = m->clut_len = 0u;
+-        if (entry != nullptr && is_indexed(call.texture.format)) {
+-            std::uint32_t first = 0u, last = 0u;
+-            clut_range(call.texture, first, last);
+-            m->clut_at = call.texture.clut_address + first;
+-            m->clut_len = last - first;
+-            m->clut_fp = clut_fingerprint(memory.raw_pointer(m->clut_at, m->clut_len), m->clut_len);
+-        }
++        // Not the palette's memory as it is now: the guest may have written it since this draw's texture was looked up, and the entry would
++        // hold the new palette's name with the old palette's texture.
++        m->palette = palette;
++        // What a texture's state is derived from besides its texels, and where the memo learns of a change:
++        //   content      decode_into() (texels, the HD replacement and its facts, opaque), check_uv_coverage() (an atlas is not smoothed)
++        //   memo_gen_    a texture or target made, destroyed or evicted, the options
++        //   the palette  the renderer's own lookup (memo_palette_same)
++        // hd.pending, ui_deferred and upload_failed are looked at for each draw.
+         alignas(DrawState) unsigned char copy[kDrawStateCompared];
+         std::memcpy(copy, &state, kDrawStateCompared);
+         memo_blank(*reinterpret_cast<DrawState *>(copy));
+diff --git a/tests/gl_synthetic_tests.cpp b/tests/gl_synthetic_tests.cpp
+index 1a0ab48..1a94167 100644
+--- a/tests/gl_synthetic_tests.cpp
++++ b/tests/gl_synthetic_tests.cpp
+@@ -391,6 +391,101 @@ static int stream_chunks_given(bool shown, int frames) {
+     return given;
+ }
+ 
++// gl_memo: a draw that takes its state from the table is the draw that submit() would have derived, whatever happened to its texture in between.
++// Three ways a texture's facts change without the draw's words changing; each returns a pixel of the last draw, with the memo and without it.
++enum class TextureChange {
++    PaletteLost,     // a palette entry the fingerprint does not look at was written, and the front table no longer has the texture
++    PaletteInList,   // the palette is written while a list is drawn, and is read again in that list
++    Atlas            // later draws show that the texture is an atlas: it is no longer smoothed
++};
++static std::vector<std::uint8_t> with_a_changed_texture(TextureChange change, bool memo) {
++    constexpr std::uint32_t kTexels = 0x08900000u, kPalette = 0x08800000u;
++    const auto old_filter = portablekit::port::settings().index(portablekit::port::Key::GfxTextureFilter);
++    const auto old_hd = portablekit::port::settings().index(portablekit::port::Key::GfxHdTextures);
++    portablekit::port::settings().set(portablekit::port::Key::GfxHdTextures, static_cast<std::uint8_t>(portablekit::port::HdTextures::Off));   // no cache file
++    portablekit::port::settings().set(portablekit::port::Key::GfxTextureFilter, static_cast<std::uint8_t>(portablekit::port::TextureFilter::Smooth));
++    std::vector<std::uint8_t> px;
++    GlRenderer renderer;
++    auto opts = renderer.settings();
++    opts.display_scale = 1;
++    opts.use_port_options = change == TextureChange::Atlas;
++    opts.prep_offload = 2u;
++    opts.prep_stream_on_walker = true;
++    opts.memo = memo;
++    renderer.set_settings(opts);
++    std::string error;
++    if (!renderer.initialize(RendererConfig{}, error)) return px;
++    GuestMemory memory(32u << 20);
++    const auto palette = [&](std::uint32_t address, std::uint32_t entry, std::uint32_t colour) { std::memcpy(memory.raw_pointer(address + entry * 4u, 4u), &colour, 4u); };
++    for (std::uint32_t i = 0; i < 16u; ++i) palette(kPalette, i, 0xFF0000FFu);
++    std::uint8_t *const texels = memory.raw_pointer(kTexels, 512u);
++    std::memset(texels, 0x22, 512u);   // colour 2 everywhere; the fingerprint reads the colours 0, 5, 10 and 15
++    if (change == TextureChange::Atlas) {
++        for (std::uint32_t i = 0; i < 512u; ++i) texels[i] = (i / 16u & 1u) != 0u ? 0x01u : 0x10u;   // a checkerboard
++        palette(kPalette, 1u, 0xFFFFFFFFu);
++    }
++    std::uint64_t presents = 0u;
++    const auto draw = [&](DrawCall call) {
++        renderer.prepare_state(call, true, PrepClock{presents, presents});
++        renderer.submit(call, memory);
++    };
++    DrawCall quad = world_quad(0xFFFFFFFFu, 11u);
++    const float uv[6][2] = {{0, 0}, {1, 0}, {0, 1}, {0, 1}, {1, 0}, {1, 1}};
++    for (std::size_t i = 0; i < 6; ++i) quad.vertices[i].texcoord = {uv[i][0], uv[i][1]};
++    quad.texture.enabled = true;
++    quad.texture.address = kTexels;
++    quad.texture.buffer_width = quad.texture.width = quad.texture.height = 32u;
++    quad.texture.format = TextureFormat::Clut4;
++    quad.texture.clut_address = kPalette;
++    quad.texture.clut_format = 3u;
++    quad.texture.clut_mask = 0xFFu;
++    quad.texture.function = 3u;   // replace
++    // Many other textures with palettes of their own: every small table between a draw and its texture is written over.
++    const auto others = [&](std::uint32_t count) {
++        DrawCall other = quad;
++        other.texture.width = other.texture.height = 8u;
++        for (std::uint32_t i = 0; i < count; ++i) {
++            other.texture.address = kTexels + 0x1000u + i * 32u;
++            other.texture.clut_address = kPalette + 0x1000u + i * 64u;
++            renderer.submit(other, memory);   // not prepared: they leave the memo's own table alone
++        }
++    };
++    for (int frame = 0; frame < 8; ++frame) {
++        renderer.begin_display_list();
++        draw(quad);
++        draw(quad);
++        renderer.flush();
++        renderer.present(kDisplay);
++        ++presents;
++    }
++    renderer.begin_display_list();
++    draw(quad);   // derived: the first of a run
++    draw(quad);   // from the table, its palette looked at for this list
++    if (change == TextureChange::PaletteLost) {
++        others(6000u);
++        palette(kPalette, 2u, 0xFF00FF00u);
++        renderer.begin_display_list();
++        others(1u);   // a run of the memo needs a draw before it
++    } else if (change == TextureChange::PaletteInList) {
++        for (std::uint32_t i = 0; i < 16u; ++i) palette(kPalette, i, 0xFF00FF00u);
++        others(400u);
++    } else {
++        DrawCall part = quad;
++        part.texture.wrap_s = part.texture.wrap_t = 1u;
++        part.texture.scale_u = part.texture.scale_v = 0.25f;
++        draw(part);
++        draw(part);
++        draw(part);
++    }
++    draw(quad);
++    renderer.flush();
++    std::uint32_t w = 0, h = 0;
++    if (!renderer.read_target(kDisplay, px, w, h)) px.clear();
++    portablekit::port::settings().set(portablekit::port::Key::GfxTextureFilter, static_cast<std::uint8_t>(old_filter));
++    portablekit::port::settings().set(portablekit::port::Key::GfxHdTextures, static_cast<std::uint8_t>(old_hd));
++    return px;
++}
++
+ int main(int argc, char** argv) {
+     check(masked_sprite_clears(),
+           "persistent target: exact multi-sprite/scissor coverage, RGBA preservation, separate depth values and single clear");
+@@ -427,6 +522,13 @@ int main(int argc, char** argv) {
+     std::printf("     stream draws given a chunk: %d of 9 with every present shown, %d of 9 with none shown\n", shown, hidden);
+     check(shown == 9, "the stream: a chunk is free again once its frame and three more were shown");
+     check(hidden == 4, "the stream: presents that are not shown free nothing");
++    const std::pair<TextureChange, const char *> changes[] = {{TextureChange::PaletteLost, "the memo: a palette changed where the fingerprint does not look"},
++                                                              {TextureChange::PaletteInList, "the memo: a palette changed while its list is drawn"},
++                                                              {TextureChange::Atlas, "the memo: a texture found to be an atlas"}};
++    for (const auto &[change, what] : changes) {
++        const std::vector<std::uint8_t> derived = with_a_changed_texture(change, false), kept = with_a_changed_texture(change, true);
++        check(!derived.empty() && derived == kept, what);
++    }
+     std::printf("%s\n", g_failures == 0 ? "all passed" : "FAILED");
+     return g_failures == 0 ? 0 : 1;
+ }

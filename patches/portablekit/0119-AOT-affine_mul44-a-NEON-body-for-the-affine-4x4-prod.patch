@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
 Date: Mon, 28 Dec 2026 12:09:19 -0500
-Subject: [PATCH 119/131] AOT: affine_mul44, a NEON body for the affine 4x4
+Subject: [PATCH 119/133] AOT: affine_mul44, a NEON body for the affine 4x4
  product
 
 For a guest function that multiplies two matrices with vidt / vmmul.q and
