@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
-Date: Tue, 29 Dec 2026 12:17:42 -0500
-Subject: [PATCH 130/133] GL thread: state memo, draws in runs, one-call mesh
+Date: Tue, 29 Dec 2026 16:01:21 -0500
+Subject: [PATCH 130/134] GL thread: state memo, draws in runs, one-call mesh
  draws, optional core 3 preparation
 
 gl_memo: a draw whose state was derived before takes it from a table. ge_draw_runs: draws go to the GL thread in runs of up to 8 with one

@@ -1,0 +1,171 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 15:31:28 -0500
+Subject: [PATCH 134/134] split renderer: the prep stage only runs on a core of
+ its own
+
+With no helper core (helper_core -1: core 3 refused by the system, core3=0, safe mode) the thread was started with no core mask, at the
+walker's priority, beside the guest and the GL thread. It is not started now, and it ends when the platform has moved it off its core
+(a resume that lost core 3): the walker then prepares the draws, as without the stage.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ docs/GL_RENDERER.md            |  2 +-
+ host/gpu/ge_worker.cpp         |  1 +
+ host/gpu/ge_worker.hpp         |  2 ++
+ host/gpu/split_renderer.cpp    | 23 +++++++++++++++++++++--
+ host/gpu/split_renderer.hpp    |  1 +
+ tests/split_renderer_tests.cpp | 29 +++++++++++++++++++++++++++++
+ 6 files changed, 55 insertions(+), 3 deletions(-)
+
+diff --git a/docs/GL_RENDERER.md b/docs/GL_RENDERER.md
+index 7e8390b..65b7de9 100644
+--- a/docs/GL_RENDERER.md
++++ b/docs/GL_RENDERER.md
+@@ -376,7 +376,7 @@ States that are equal but for the texture share a number, and `apply_state()` th
+ `build_memo_key()`; when it is a fact of the texture that changes later, count `TextureEntry::content` up where it changes**, and call `end_memo_run()` from any new entry point that touches GL. `gl_memo_verify=1` derives every draw as before, compares, and counts the
+ differences in the `[glmemo]` line.
+ 
+-**`ge_prep_stage`** (on by default on the Vita, off elsewhere)**.** `Renderer::prepare_state()` runs on a helper core (`GeWorkerPlatform::helper_core`). `DrawSlot::prep` holds the draw's number and an owner; whoever gets
++**`ge_prep_stage`** (on by default on the Vita, off elsewhere)**.** `Renderer::prepare_state()` runs on a helper core (`GeWorkerPlatform::helper_core`; without one, or once the system has taken it back, the walker prepares the draws). `DrawSlot::prep` holds the draw's number and an owner; whoever gets
+ there first takes the draw with a compare-and-swap. A GL thread ahead of the stage prepares the draw itself, a walker that sees 96 draws waiting does it as
+ it would without the stage, and a preparation that takes longer than 60 us is not waited for (`submit_unprepared()`; the walker waits before it uses the slot again).
+ 
+diff --git a/host/gpu/ge_worker.cpp b/host/gpu/ge_worker.cpp
+index 71d556e..5c3d4d2 100644
+--- a/host/gpu/ge_worker.cpp
++++ b/host/gpu/ge_worker.cpp
+@@ -84,6 +84,7 @@ const bool g_default_installed = [] {
+     g_platform.thread_start = &default_thread_start;
+     g_platform.thread_join = &default_thread_join;
+     g_platform.monotonic_us = &default_monotonic_us;
++    g_platform.helper_core = 0;   // threads are not pinned here: any number says that a helper may run
+     return true;
+ }();
+ #endif
+diff --git a/host/gpu/ge_worker.hpp b/host/gpu/ge_worker.hpp
+index e56e834..5e062ee 100644
+--- a/host/gpu/ge_worker.hpp
++++ b/host/gpu/ge_worker.hpp
+@@ -44,6 +44,8 @@ struct GeWorkerPlatform {
+     // A core with little to do that helper threads may use without sharing it with the guest, the walker or the GL thread (the Vita's core 3, when the
+     // system lets the application have it); -1: none.
+     int helper_core = -1;
++    // The core the calling thread runs on now. Optional (the Vita has its own answer): a helper thread that was moved off its core stops with it.
++    int (*current_core)() = nullptr;
+ };
+ 
+ void set_ge_worker_platform(const GeWorkerPlatform &platform) noexcept;
+diff --git a/host/gpu/split_renderer.cpp b/host/gpu/split_renderer.cpp
+index 61a8007..c560b33 100644
+--- a/host/gpu/split_renderer.cpp
++++ b/host/gpu/split_renderer.cpp
+@@ -335,10 +335,22 @@ bool SplitRenderer::start_decode_worker() {
+ 
+ // ---- the prep stage ------------------------------------------------------------------------------------------------
+ 
++namespace {
++bool left_helper_core(const GeWorkerPlatform &platform) noexcept {
++    if (platform.current_core != nullptr) return platform.current_core() != platform.helper_core;
++#if defined(__vita__)
++    return static_cast<int>(sceKernelGetCpuId()) != platform.helper_core;
++#else
++    return false;
++#endif
++}
++} // namespace
++
+ void SplitRenderer::start_prep_stage() {
+     const GeWorkerPlatform &platform = ge_worker_platform();
+     const std::uint32_t wanted = env_count("GE_PREP_STAGE", kPrepStageDefault, 0u, 1u);
+-    if (wanted == 0u || !prep_state_ || prepare_on_gl_ || decode_pipe_active() || prep_stage_ || platform.thread_start == nullptr ||
++    // No core of its own (helper_core -1): no stage. Its thread would run on every core at the walker's priority and take time from the guest and the GL thread.
++    if (platform.helper_core < 0 || wanted == 0u || !prep_state_ || prepare_on_gl_ || decode_pipe_active() || prep_stage_ || platform.thread_start == nullptr ||
+         platform.event_create == nullptr || platform.event_wait == nullptr)
+         return;
+     if (prep_event_ == nullptr) prep_event_ = platform.event_create();
+@@ -347,6 +359,7 @@ void SplitRenderer::start_prep_stage() {
+     prep_shared_.posted.store(from, std::memory_order_relaxed);
+     prep_shared_.cursor.store(from, std::memory_order_relaxed);
+     prep_shared_.stop.store(false, std::memory_order_relaxed);
++    prep_shared_.left.store(false, std::memory_order_relaxed);
+     prep_stage_ = true;
+     prep_thread_ = platform.thread_start(&SplitRenderer::prep_stage_entry, this, "ge-prep", platform.helper_core, 64u * 1024u);
+     if (prep_thread_ == nullptr) prep_stage_ = false;
+@@ -384,6 +397,12 @@ void SplitRenderer::prep_stage_main() {
+     std::uint32_t cursor = prep_shared_.cursor.load(std::memory_order_relaxed);
+     unsigned naps = 0u;
+     while (!prep_shared_.stop.load(std::memory_order_acquire)) {
++        // The system took the core back (the Vita after a suspend) and the platform moved this thread beside the walker: the walker prepares its draws
++        // again, and what is posted already is prepared by the GL thread. No draw is in work here.
++        if (left_helper_core(platform)) {
++            prep_shared_.left.store(true, std::memory_order_relaxed);
++            return;
++        }
+         const std::uint32_t posted = prep_shared_.posted.load(std::memory_order_acquire);
+         if (cursor == posted) {
+             if (++naps <= kNapsBeforeSleep) {
+@@ -1485,7 +1504,7 @@ void SplitRenderer::post_draw() {
+     bool staged = false;
+     if (prep_stage_) {
+         // The slot is final here (merged draws included). The stage reads it once `posted` says so, the GL thread once it is in the queue.
+-        staged = seq32 - prep_shared_.cursor.load(std::memory_order_acquire) < kPrepBacklog;
++        staged = !prep_shared_.left.load(std::memory_order_relaxed) && seq32 - prep_shared_.cursor.load(std::memory_order_acquire) < kPrepBacklog;
+         slot.prep.store((seq32 << 2u) | (staged ? kPrepRaw : kPrepTaken), std::memory_order_relaxed);
+         if (!staged) {
+             prep_by_walker_.store(prep_by_walker_.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
+diff --git a/host/gpu/split_renderer.hpp b/host/gpu/split_renderer.hpp
+index 23eff1d..905d29a 100644
+--- a/host/gpu/split_renderer.hpp
++++ b/host/gpu/split_renderer.hpp
+@@ -175,6 +175,7 @@ private:
+         std::atomic<std::uint32_t> made{0u}, busy_us{0u};
+         char pad1[48];
+         std::atomic<bool> stop{false};
++        std::atomic<bool> left{false};   // the stage's core was taken away: its thread has ended, the walker prepares the draws
+     };
+     PrepShared prep_shared_;
+     bool prep_stage_{false};          // set in run() before the threads start, cleared after they have ended
+diff --git a/tests/split_renderer_tests.cpp b/tests/split_renderer_tests.cpp
+index 286a6f2..b4b7275 100644
+--- a/tests/split_renderer_tests.cpp
++++ b/tests/split_renderer_tests.cpp
+@@ -242,9 +242,38 @@ void run_stage(const char *stage, const char *runs, bool stall, bool slow_walk)
+     ::unsetenv(portablekit::env_name("GE_DRAW_RUNS").c_str());
+ }
+ 
++// The stage only runs on a core of its own. Without one no thread is started for it; when the core is taken away while it runs (the thread is moved to
++// another one) the stage ends and the walker prepares the draws.
++std::atomic<int> g_stage_threads{0}, g_core_reads{0};
++void *(*g_plain_start)(void (*)(void *), void *, const char *, int, std::size_t) = nullptr;
++void *counting_start(void (*fn)(void *), void *arg, const char *name, int core, std::size_t stack) {
++    if (std::string(name) == "ge-prep") ++g_stage_threads;
++    return g_plain_start(fn, arg, name, core, stack);
++}
++int core_taken_away() { return ++g_core_reads < 20 ? 3 : 2; }
++
++void test_stage_core() {
++    const gpu::GeWorkerPlatform before = gpu::ge_worker_platform();
++    gpu::GeWorkerPlatform platform = before;
++    g_plain_start = before.thread_start;
++    platform.thread_start = &counting_start;
++    platform.helper_core = -1;
++    gpu::set_ge_worker_platform(platform);
++    run_stage("1", "8", false, false);
++    check(g_stage_threads == 0, "no helper core: no prep stage");
++    platform.helper_core = 3;
++    platform.current_core = &core_taken_away;
++    gpu::set_ge_worker_platform(platform);
++    run_stage("1", "8", false, true);
++    check(g_stage_threads == 1, "a helper core: the prep stage starts");
++    check(g_core_reads == 20, "the helper core is taken away: the prep stage ends");
++    gpu::set_ge_worker_platform(before);
++}
++
+ } // namespace
+ 
+ int main() {
++    test_stage_core();
+     // 0. The prep stage and the draw runs, each alone and together, with a stage that stalls and a walker that is slower than the rest.
+     for (const char *stage : {"0", "1"})
+         for (const char *runs : {"1", "8", "16"})
