@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
 Date: Mon, 28 Dec 2026 12:52:29 -0500
-Subject: [PATCH 115/130] aot: a delay slot that runs in the C helper no longer
+Subject: [PATCH 115/131] aot: a delay slot that runs in the C helper no longer
  overwrites the branch
 
 Compiled code keeps the condition of a branch, or the target of a jr/jalr, in g_cpu.pc while its delay slot runs. A slot the compiler

@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 11:46:01 -0500
+Subject: [PATCH 131/131] split renderer: core 3 prepares the draws by default
+ on the Vita
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ host/gpu/ge_state.hpp       | 7 +++++++
+ host/gpu/split_renderer.cpp | 2 +-
+ 2 files changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/host/gpu/ge_state.hpp b/host/gpu/ge_state.hpp
+index 187d1bf..fdce38f 100644
+--- a/host/gpu/ge_state.hpp
++++ b/host/gpu/ge_state.hpp
+@@ -885,4 +885,11 @@ std::uint32_t decode_vertices(const GuestMemory &memory, std::uint32_t address,
+                               bool skin_normals = true);
+ [[nodiscard]] std::uint32_t vertex_stride(std::uint32_t vertex_type) noexcept;
+ 
++// GE_PREP_STAGE when it is not set: on the Vita core 3 prepares the draws (measured on the console, mission 2: 49 -> 55 fps, the walker 20.5 -> 15 ms).
++#ifdef __vita__
++inline constexpr std::uint32_t kPrepStageDefault = 1u;
++#else
++inline constexpr std::uint32_t kPrepStageDefault = 0u;
++#endif
++
+ } // namespace portablekit::gpu
+diff --git a/host/gpu/split_renderer.cpp b/host/gpu/split_renderer.cpp
+index 4a6a5da..61a8007 100644
+--- a/host/gpu/split_renderer.cpp
++++ b/host/gpu/split_renderer.cpp
+@@ -337,7 +337,7 @@ bool SplitRenderer::start_decode_worker() {
+ 
+ void SplitRenderer::start_prep_stage() {
+     const GeWorkerPlatform &platform = ge_worker_platform();
+-    const std::uint32_t wanted = env_count("GE_PREP_STAGE", 0u, 0u, 1u);   // off until it is measured on the console: it changes what runs where
++    const std::uint32_t wanted = env_count("GE_PREP_STAGE", kPrepStageDefault, 0u, 1u);
+     if (wanted == 0u || !prep_state_ || prepare_on_gl_ || decode_pipe_active() || prep_stage_ || platform.thread_start == nullptr ||
+         platform.event_create == nullptr || platform.event_wait == nullptr)
+         return;

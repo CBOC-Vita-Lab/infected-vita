@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
 Date: Tue, 29 Dec 2026 08:52:41 -0500
-Subject: [PATCH 125/130] GL: the draw offload and the walker's merge are on by
+Subject: [PATCH 125/131] GL: the draw offload and the walker's merge are on by
  default on the Vita
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
