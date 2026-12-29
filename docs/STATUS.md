@@ -2,7 +2,7 @@
 
 What runs, where it was verified on real retail PS Vita hardware, and what remains open. Dates are 2026. All console numbers come directly from the game's own `log.txt` (`[stat]`, `[play]`, `[vgl]`, `[mem-fast]`, and `[controls]` lines).
 
-## Version 2.2 (unreleased)
+## Version 2.2
 
 | What | State |
 | --- | --- |

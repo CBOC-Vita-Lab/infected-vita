@@ -1,6 +1,6 @@
 # What's New
 
-## Version 2.2 — (unreleased)
+## Version 2.2 — December 29, 2026
 
 **Fire both guns from the shoulder buttons, and get a steadier, more dependable game.**
 
@@ -20,6 +20,7 @@
 - The loading screen no longer crashes on a Vita without `libshacccg.suprx`.
 - The package built on your PC now has the shaders built in as well, so `libshacccg.suprx` is optional for both packages.
 - Fixes for sleep and resume, for other picture glitches and for possible crashes.
+- The `ShaderCache` ZIP among the downloads is optional. Both packages already have what is in it.
 
 **Updating:** install the new version over the old one. Your saves and settings are kept. If you use the on-Vita version, the
 first start after updating takes about 25 seconds, because the game is prepared again.
