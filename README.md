@@ -32,8 +32,7 @@ Nothing here contains the game's code, art or sound.
 4. Start **Infected**. The first start takes longer; later starts use the saved result.
 
 **Built on your PC (no kernel plugin).** Use the [CBOC Vita Installer](https://github.com/CBOC-Vita-Lab/vita-installer/releases/latest)
-or the `infected-build` tool on Windows, macOS or Linux. This version also needs `ur0:data/libshacccg.suprx` on the Vita
-(install it with [ShaRKBR33D](https://github.com/Rinnegatamante/ShaRKBR33D)).
+or the `infected-build` tool on Windows, macOS or Linux.
 
 The [install guide](INSTALL.md) has both, step by step.
 

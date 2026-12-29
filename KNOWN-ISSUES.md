@@ -9,7 +9,6 @@ here, please [open an issue](https://github.com/CBOC-Vita-Lab/infected-vita/issu
   and 53 to 56 in mission 2; the busiest moments are slower. Heavy options (pixel lighting,
   the mixed 4x texture pack, 200% enemy density) cost frame rate.
 * **Later missions are not verified on a Vita.** Missions 1 and 2 are what has been measured on the console.
-* **The PC-built package needs `ur0:data/libshacccg.suprx`** (install it with ShaRKBR33D). The on-Vita VPK has its shaders built in.
 * **The on-Vita VPK needs `kubridge.skprx`** v0.3.1 or newer under `*KERNEL`. PC-built packages do not.
 * **Lock-on needs the rear pad on a handheld.** With **Rear touch actions** off, use the **Classic** layout for lock-on on a button.
 * **500 MHz takes effect from the next start** when PSVshellPlus has just been given the game's profile.
@@ -41,12 +40,12 @@ Still open or unchecked.
 
 * **The intro movie can show horizontal tear lines.** The movie is a 512×512 texture re-uploaded every frame; the movie decoder can overwrite the next frame while the GL thread still reads the previous one.
 * **Occasional texture upload spikes.** Decoding and uploading a brand-new texture for the first time can still take a few milliseconds on cold scenes.
-* **Uncached shader variants.** The on-Vita VPK ships the shaders harvested from the listed variants. Anything outside that list
+* **Uncached shader variants.** Both packages ship the shaders harvested from the listed variants. Anything outside that list
   is compiled when first seen (this needs `libshacccg.suprx`) and kept in `ux0:data/infected/shader_cache`.
 
 ## Not checked on a console
 
-* Missions after Mission 1 (the PC bot plays Missions 1 and 2; Mission 3 needs the subway and later missions have not been played end-to-end on retail Vita hardware yet).
+* Missions after Mission 2 (the bot plays Missions 1 and 2; Mission 3 needs the subway and later missions have not been played end-to-end on retail Vita hardware yet).
 * The mixed 4× texture pack and multi-hour continuous sessions.
 * Writing save data to the memory-stick folder on `ux0:`, the touch-screen corner that opens the menu, and sound behaviour across long pauses.
 * New in 2.2 and not yet tried by hand on a console: the rear-pad lock-on release, the pitch re-centring, sleeping twice in quick succession, and the screen staying on through long cutscenes.
@@ -62,7 +61,7 @@ is read as a texture. The feature has not been run on a console. If you turn it 
 
 ## The bot
 
-`bot=1` and `bench=play` play **mission 1 only**. While the bot is on your own buttons are ignored (START + SELECT + L + R still ends the game).
+`bot=1` and `bench=play` play missions 1 and 2 at most. While the bot is on your own buttons are ignored (START + SELECT + L + R still ends the game).
 They exist for repeatable speed tests, not for play.
 
 ## Tests and tooling

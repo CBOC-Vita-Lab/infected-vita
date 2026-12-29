@@ -18,11 +18,11 @@
 #bench_flips=1800
 
 # ---- The bot, outside the tests --------------------------------------------------------------------------------------
-# Lets the bot press the buttons all the time (it plays missions 1 and 2; see docs/KNOWN-ISSUES.md). Your buttons then do nothing,
+# Lets the bot press the buttons all the time (it plays missions 1 and 2; see KNOWN-ISSUES.md). Your buttons then do nothing,
 # except the way out (START + SELECT + L + R).
 #bot=1
 
-# ---- One option for one run: the same names as the settings menu (docs/SETTINGS.md) ----------------------------------------
+# ---- One option for one run: the same names as the settings menu (SETTINGS.md) ----------------------------------------
 # A line here decides for the whole run. The menu shows it and cannot change it. It is never saved to settings.txt.
 # Write nothing after the value on the same line (a comment there would become part of the value).
 # gfx.hd_textures: auto, off, 2x or 4x

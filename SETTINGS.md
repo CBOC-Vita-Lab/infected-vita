@@ -21,7 +21,7 @@ It works anywhere, in a mission or in the game's own menus. The game **pauses** 
 | L / R | switch page (**Graphics**, **Performance**, **Controls**, **General**) |
 | CIRCLE or START | close the menu and save |
 
-* Each row has a one-line explanation under the list. A row in **grey** can't be used right now; the reason is shown in its place, for example "No texture pack installed".
+* Each row has a one-line explanation under the list. A row in **grey** can't be used right now; the reason is shown in its place, for example that HD movies are not installed.
 * Your choices are saved in `ux0:data/infected/settings.txt`. **Delete that file to go back to the defaults.**
 * **Coming from an older version:** your choices are kept. An anti-aliasing setting you never changed becomes **MSAA 2x**, today's default.
 * A value marked **restart needed** takes effect the next time you start the game.
@@ -46,7 +46,7 @@ The heavier optional visuals are **Pixel lighting**, **MSAA 4x**, **Sharpen** an
 
 | Option | Values (Vita default in bold) | What it does | Cost |
 | --- | --- | --- | --- |
-| **HD textures** | **Automatic**, Off, 2x, 4x pack | Sharper textures from `texpack_2x.bin` or `texpack_4x.bin` in `ux0:data/infected/` (made from your own disc, see [HD-TEXTURES.md](HD-TEXTURES.md)). **Automatic** uses the 2x pack if it is there, else the 4x pack. Grey when it cannot be used. | 2x: Low. 4x: Medium |
+| **HD textures** | **Automatic**, Off, 2x, 4x pack | Sharper textures from `texpack_2x.bin` or `texpack_4x.bin` in `ux0:data/infected/` (made from your own disc, see [HD-TEXTURES.md](HD-TEXTURES.md)). **Automatic** uses the 2x pack if it is there, else the 4x pack; what no pack holds is made on the Vita while you play and kept in `texcache_2x.bin` (256 MB at most). | 2x: Low. 4x: Medium |
 | **Texture filter** | **Smooth**, Original | Smooth: the 3D world is filtered smoothly instead of in blocky pixels. The HUD, menus and text stay exactly as the game draws them. Original: what the PSP shows. | Low |
 | **Mipmaps** | **On**, Off | Smaller copies of each texture for faraway ground and walls, so they don't shimmer. Uses about a third more texture memory. | Low |
 | **Mip blending** | **Off**, On | Optional trilinear filtering (`GL_LINEAR_MIPMAP_LINEAR`) between mip levels on HD textures. | Low |

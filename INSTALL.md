@@ -6,7 +6,7 @@ Version 2.2 can be installed in two ways. Both run the game natively on the Vita
 
 | Method | PC needed? | Needs on the Vita |
 | --- | --- | --- |
-| **Option 1: built on your PC** (CBOC Vita Installer or `infected-build`) | Yes, once | `ur0:data/libshacccg.suprx` |
+| **Option 1: built on your PC** (CBOC Vita Installer or `infected-build`) | Yes, once | Nothing more |
 | **Option 2: on the Vita only** (`infected-aot-v2.2.vpk`) | No | `kubridge.skprx` |
 
 > Neither option distributes any game code or assets. You always supply your own `Infected.iso`.
@@ -82,11 +82,12 @@ Then on your Vita: open `ux0:/infected.vpk` in VitaShell, press **CROSS**, and l
 
 ## Before the first start
 
-* **Shader compiler (`libshacccg.suprx`).** The PC-built package (Option 1) has no shaders in it: it **needs**
-  `ur0:data/libshacccg.suprx`, which you can install with [ShaRKBR33D](https://github.com/Rinnegatamante/ShaRKBR33D) (needs Wi-Fi).
-  The on-Vita VPK has its shaders built in, so there the file is optional.
+* **Shader compiler (`libshacccg.suprx`), optional.** Since 2.2 both packages have the game's shaders built in. The file is only used
+  for an effect that is not among them. [ShaRKBR33D](https://github.com/Rinnegatamante/ShaRKBR33D) installs it to `ur0:data/`
+  (needs Wi-Fi).
 * **Storage:** about 600 MB free on `ux0:` for `Infected.iso` (plus about 7 MB for `aot_cache_v1.bin` in Option 2, and 72 MB for the
-  optional 2x HD textures).
+  optional 2x HD textures). Without a texture pack the game makes sharper textures itself and keeps them in `texcache_2x.bin`, which
+  grows as you play, to 256 MB at most. You can delete it at any time; **HD textures: Off** stops it.
 
 ## Optional Extras
 
@@ -104,7 +105,7 @@ Then on your Vita: open `ux0:/infected.vpk` in VitaShell, press **CROSS**, and l
 | *No disc image found.* | Put your `.iso` in `ux0:data/infected/`. |
 | *...is not the one this build was generated from* | You need the US release (`ULUS-10054`, 1.02) as a full `.iso`, not CSO or PBP. |
 | *kubridge.skprx is required for Vita-only AOT mode.* (Option 2) | Check that `ur0:tai/kubridge.skprx` exists and is listed under `*KERNEL` in `ur0:tai/config.txt`, then reboot. |
-| *No shader compiler. Optional: ...* | Normal with the on-Vita VPK. With a **PC-built** package it is not optional: install `libshacccg.suprx`. |
+| *No shader compiler. Optional: ...* | Normal: the shaders are built in. |
 | *Low memory* or *Low video memory* | Close other apps or restart the Vita. |
 
 For a report, leave the game with **START + SELECT + L + R** and attach `ux0:data/infected/log.txt`.

@@ -19,7 +19,7 @@ You need no SDK, no compiler, no Python and no terminal.
 
 On a Mac, if macOS blocks a downloaded file: **System Settings > Privacy & Security > Open Anyway**.
 
-A package built this way carries no precompiled shaders, so the Vita needs `ur0:data/libshacccg.suprx` (install it with ShaRKBR33D).
+A package built this way carries the precompiled shaders of `vita/shaders`, so `libshacccg.suprx` is optional.
 
 Both build the same package as the manual way below, from the same source, with the same compiler, and every system makes the byte-identical game.
 The rest of this page is the manual route, **for developers**: it builds everything yourself, which you want when you change the source.

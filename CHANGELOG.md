@@ -18,6 +18,7 @@
 - **The screen stays on** in missions and movies, and may dim in menus and pause.
 - Fire, explosions and particles no longer blink out for single frames, and repeating textures (roads, walls) are drawn properly.
 - The loading screen no longer crashes on a Vita without `libshacccg.suprx`.
+- The package built on your PC now has the shaders built in as well, so `libshacccg.suprx` is optional for both packages.
 - Fixes for sleep and resume, for other picture glitches and for possible crashes.
 
 **Updating:** install the new version over the old one. Your saves and settings are kept. If you use the on-Vita version, the

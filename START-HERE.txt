@@ -16,7 +16,7 @@ What you need
 Two ways to install
 -------------------
 1. BUILT ON YOUR PC
-   Needs ur0:data/libshacccg.suprx on the Vita (install it with ShaRKBR33D).
+   No kernel plugin needed.
    a. Open CBOC Vita Installer on Windows, macOS or Linux:
       https://github.com/CBOC-Vita-Lab/vita-installer/releases/latest
       (or run the command line tool: infected-build Infected.iso)
