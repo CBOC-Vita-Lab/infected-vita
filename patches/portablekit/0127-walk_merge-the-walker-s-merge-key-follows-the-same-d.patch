@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 09:34:15 -0500
+Subject: [PATCH 127/129] walk_merge: the walker's merge key follows the same
+ default as the merge
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ host/gpu/ge_state.cpp       | 11 +++++++++--
+ host/gpu/ge_state.hpp       |  6 +++++-
+ host/gpu/split_renderer.cpp | 11 +++--------
+ 3 files changed, 17 insertions(+), 11 deletions(-)
+
+diff --git a/host/gpu/ge_state.cpp b/host/gpu/ge_state.cpp
+index 09c01c2..69ce6e1 100644
+--- a/host/gpu/ge_state.cpp
++++ b/host/gpu/ge_state.cpp
+@@ -3986,12 +3986,19 @@ std::uint32_t GeState::scan_run_loop(const GuestMemory &memory, std::uint32_t pc
+     return pc;
+ }
+ 
++bool walk_merge_wanted() {
++    const char *m = portablekit::env("WALK_MERGE");
++#if defined(__vita__)
++    if (m == nullptr || *m == '\0') return true;   // on by default on the Vita: measured on the console with gl_prep_offload=2 (29 Dec 2026)
++#endif
++    return m != nullptr && *m != '\0' && *m != '0';
++}
++
+ // walk_merge: the list runs through the instantiation without (the walker as it always was) or with the merge key's bookkeeping, chosen
+ // here once per list.
+ std::uint32_t GeState::execute(const GuestMemory &memory, std::uint32_t pc, std::uint32_t stall, bool &finished) {
+     if (!nw_read_) [[unlikely]] {
+-        const char *m = portablekit::env("WALK_MERGE");   // config walk_merge=1 (split_renderer reads the same switch)
+-        nw_on_ = m != nullptr && *m != '\0' && *m != '0';
++        nw_on_ = walk_merge_wanted();
+         const char *cf = portablekit::env("WALK_MERGE_CULLFOLD");   // config walk_merge_cullfold=1 (only with walk_merge=1)
+         nw_regs_mask_ = cf != nullptr && *cf != '\0' && *cf != '0' ? 1u : 3u;
+         nw_read_ = true;
+diff --git a/host/gpu/ge_state.hpp b/host/gpu/ge_state.hpp
+index 2f003e0..86fffdd 100644
+--- a/host/gpu/ge_state.hpp
++++ b/host/gpu/ge_state.hpp
+@@ -289,7 +289,7 @@ struct GlPrep {
+ inline constexpr std::uint32_t kGlPrepVersion = 1u;
+ inline constexpr std::uint32_t kGlStreamValid = 0x53545231u;   // "STR1"
+ // The poster's view of the frames, for Renderer::prepare_state: `posted` is the number of presents posted so far (the frame the draw belongs
+-// to, or a later one), `done` the number the GL thread has finished. A stream chunk written in frame F is reused only when done >= F + 1 + depth.
++// to, or a later one), `done` the number the GL thread has finished (shown or not). See GlRenderer's stream_write for when a chunk is reused.
+ struct PrepClock {
+     std::uint64_t posted{};
+     std::uint64_t done{};
+@@ -446,6 +446,10 @@ public:
+                              const TextureState *texture) = 0;
+ };
+ 
++// <PREFIX>_WALK_MERGE (config walk_merge): neighbouring draws that differ only in their matrices become one. GeState (the key) and SplitRenderer
++// (the merge) both ask here, so that they always agree, the default included.
++[[nodiscard]] bool walk_merge_wanted();
++
+ // Executes display lists and reports the draw calls they produce. The backend
+ // installs a sink; with no sink the lists are still parsed (for callbacks).
+ class GeState {
+diff --git a/host/gpu/split_renderer.cpp b/host/gpu/split_renderer.cpp
+index 879fd75..5a73b28 100644
+--- a/host/gpu/split_renderer.cpp
++++ b/host/gpu/split_renderer.cpp
+@@ -242,12 +242,7 @@ SplitRenderer::SplitRenderer(std::unique_ptr<Renderer> inner, std::uint32_t draw
+     g_instance = this;
+     prep_state_ = inner_ != nullptr && inner_->state_prep_enabled();   // a renderer that is ready at construction (initialize() asks again)
+     prepare_on_gl_ = env_count("GE_PREPARE_ON_GL", 0u, 0u, 1u) != 0u;
+-#ifdef __vita__
+-    constexpr std::uint32_t kWalkMergeDefault = 1u;   // measured on the console with gl_prep_offload=2 (29 Dec 2026)
+-#else
+-    constexpr std::uint32_t kWalkMergeDefault = 0u;
+-#endif
+-    xform_on_ = env_count("WALK_MERGE", kWalkMergeDefault, 0u, 1u) != 0u && !prepare_on_gl_;
++    xform_on_ = walk_merge_wanted() && !prepare_on_gl_;
+     merge_on_ = (xform_on_ || env_count("GE_MERGE", 0u, 0u, 1u) != 0u) && !prepare_on_gl_;
+     skin_merge_on_ = env_count("WALK_SKIN_MERGE", 0u, 0u, 1u) != 0u && !prepare_on_gl_;
+     skin_stats_on_ = env_count("WALK_SKIN_STATS", 0u, 0u, 1u) != 0u;
+@@ -1341,7 +1336,7 @@ void SplitRenderer::post_draw() {
+     DrawSlot &slot = slots_[walker_ring_.of(sequence, static_cast<std::uint32_t>(slots_.size()))];
+     if (prep_state_ && !decode_pipe_active()) {
+         // The slot is final here (merged draws included); the release store of the queue's post hands the block to the GL thread.
+-        inner_->prepare_state(slot.call, !slot.prepare_on_gl, PrepClock{presents_posted_, presents_done_.load(std::memory_order_relaxed)});
++        inner_->prepare_state(slot.call, !slot.prepare_on_gl, PrepClock{presents_posted_, presents_done_.load(std::memory_order_acquire)});
+     }
+     {
+         GeCapture *const gc = GeCapture::instance();
+@@ -1414,7 +1409,7 @@ void SplitRenderer::run_decode(std::uint64_t sequence) {
+     if (!(slot.call.static_mesh_key != 0u && !slot.call.static_mesh_upload)) {
+         inner_->prepare_draw(slot.call);
+     }
+-    if (prep_state_) inner_->prepare_state(slot.call, true, PrepClock{presents_posted_pub_.load(std::memory_order_relaxed), presents_done_.load(std::memory_order_relaxed), true});   // the decode stage (core 3): before the draw goes to the GL thread
++    if (prep_state_) inner_->prepare_state(slot.call, true, PrepClock{presents_posted_pub_.load(std::memory_order_relaxed), presents_done_.load(std::memory_order_acquire), true});   // the decode stage (core 3): before the draw goes to the GL thread
+     queue_.post_fast_deferred_wake(&SplitRenderer::run_draw_thunk, this, sequence);
+     if ((sequence & 15u) == 0u) queue_.flush_wake();
+ }

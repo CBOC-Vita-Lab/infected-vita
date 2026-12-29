@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 09:34:14 -0500
+Subject: [PATCH 126/129] GL: a draw left out on the GL thread no longer loses
+ the matrices of the draws after it
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ host/gpu/gl/gl_renderer.cpp | 44 ++++++++++++++++++++++++++++---------
+ 1 file changed, 34 insertions(+), 10 deletions(-)
+
+diff --git a/host/gpu/gl/gl_renderer.cpp b/host/gpu/gl/gl_renderer.cpp
+index 944b6fd..19a5eb5 100644
+--- a/host/gpu/gl/gl_renderer.cpp
++++ b/host/gpu/gl/gl_renderer.cpp
+@@ -5818,6 +5818,32 @@ struct GlRenderer::Impl {
+         for (std::size_t offset = 0u; offset < kPart; offset += 32u) __builtin_prefetch(at + offset, 0, 3);
+     }
+ 
++    void memo_matrices(const DrawCall &call) {
++        memo_view_world = multiply(call.view, call.world);
++        memo_transform = multiply(call.projection, memo_view_world);
++        memo_world = call.world;
++        memo_view = call.view;
++        memo_projection = call.projection;
++        memo_matrix_version = call.matrix_version;
++        memo_valid = true;
++        ++memo_serial;
++    }
++
++    // Nothing to do after a draw that was drawn: its versions are the ones held.
++    void keep_versions(const DrawCall &call) {
++        if (call.matrix_version != 0u && (!memo_valid || memo_matrix_version != call.matrix_version)) memo_matrices(call);
++        const bool lit = call.lighting_enabled && settings.lighting;
++        if ((lit || (call.fog.enabled && settings.fog)) && call.environment_version != 0u &&
++            (!environment_valid || environment_version != call.environment_version)) {
++            flush();   // the batch in flight is lit by the environment held so far
++            refresh_environment(call);
++        }
++        if (lit && call.material_version != 0u && material_version != call.material_version) {
++            flush();
++            refresh_material(call);
++        }
++    }
++
+     void submit(const DrawCall &call, const GuestMemory &memory) {
+         if (!ready) return;
+         const Span timing_submit(*this, &GlTimes::submit_us);
+@@ -5831,6 +5857,13 @@ struct GlRenderer::Impl {
+             pf_next_call_ = pf_call_step_ != 0u ? here + pf_call_step_ : 0u;
+             prefetch_next_call(0u);
+         }
++        // The walker copies the matrices, the lighting and the fog only into the first slot of a version (copy_draw_state). When this draw is
++        // left out below, the next draws of the version still need them: they are taken over on the way out, whichever way that is.
++        struct KeepVersions {
++            Impl &impl;
++            const DrawCall &call;
++            ~KeepVersions() { if (!call.through) impl.keep_versions(call); }
++        } keep_versions_scope{*this, call};
+         ++st().submits;
+         ++draws;
+         ++frame_draws;
+@@ -6306,16 +6339,7 @@ struct GlRenderer::Impl {
+                                                     : same_words(call.world.data(), memo_world.data(), 16u) &&
+                                                           same_words(call.view.data(), memo_view.data(), 16u) &&
+                                                           same_words(call.projection.data(), memo_projection.data(), 16u));
+-            if (!current) {
+-                memo_view_world = multiply(call.view, call.world);
+-                memo_transform = multiply(call.projection, memo_view_world);
+-                memo_world = call.world;
+-                memo_view = call.view;
+-                memo_projection = call.projection;
+-                memo_matrix_version = call.matrix_version;
+-                memo_valid = true;
+-                ++memo_serial;
+-            }
++            if (!current) memo_matrices(call);
+             state.matrix_serial_low = static_cast<std::uint32_t>(memo_serial);
+             state.matrix_serial_high = static_cast<std::uint32_t>(memo_serial >> 32u);
+             if (fogged) {
