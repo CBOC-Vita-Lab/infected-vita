@@ -40,9 +40,9 @@ if [ "${VGL_PGO:-}" = "GEN" ]; then
 elif [ "${VGL_PGO:-}" = "USE" ]; then
   PGO_PREFIX="${VGL_PGO_PREFIX:-$dir}"
   if [ -n "${VGL_PGO_DIR:-}" ]; then
-    OPT_CFLAGS="$OPT_CFLAGS -fprofile-use=\"${VGL_PGO_DIR}\" -fprofile-prefix-path=\"${PGO_PREFIX}\" -fno-profile-values -fprofile-partial-training -fprofile-correction -Wmissing-profile"
+    OPT_CFLAGS="$OPT_CFLAGS -fprofile-use=\"${VGL_PGO_DIR}\" -fprofile-prefix-path=\"${PGO_PREFIX}\" -fno-profile-values -fprofile-partial-training -fprofile-correction -Wmissing-profile -Wno-error=coverage-mismatch"
   else
-    OPT_CFLAGS="$OPT_CFLAGS -fprofile-use -fprofile-prefix-path=\"${PGO_PREFIX}\" -fno-profile-values -fprofile-partial-training -fprofile-correction -Wmissing-profile"
+    OPT_CFLAGS="$OPT_CFLAGS -fprofile-use -fprofile-prefix-path=\"${PGO_PREFIX}\" -fno-profile-values -fprofile-partial-training -fprofile-correction -Wmissing-profile -Wno-error=coverage-mismatch"
   fi
 fi
 if [ -n "${VGL_EXTRA_CFLAGS:-}" ]; then
