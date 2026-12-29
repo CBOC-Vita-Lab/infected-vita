@@ -9,8 +9,8 @@ controls. It is not an emulator. You bring your own disc image.
 
 **[Install guide](INSTALL.md)** · [Controls](CONTROLS.md) · [Settings](SETTINGS.md) · [What's new](CHANGELOG.md) · [Known issues](KNOWN-ISSUES.md)
 
-The game aims for 60 frames a second. Measured on test builds of version 2.2 at 500 MHz, in combat: about
-57 in mission 1 and about 55 in mission 2, which is busier. It starts in about 3 seconds; the very first start prepares the game and
+The game aims for 60 frames a second. Measured on version 2.2 at 500 MHz, in combat: about
+57 in mission 1 and 53 to 56 in mission 2, which is busier. It starts in about 3 seconds; the very first start prepares the game and
 takes about 25 seconds.
 
 ## What you need

@@ -23,8 +23,8 @@
 **Updating:** install the new version over the old one. Your saves and settings are kept. If you use the on-Vita version, the
 first start after updating takes about 25 seconds, because the game is prepared again.
 
-**Speed:** all four processor cores now share the drawing work. In combat at 500 MHz, test builds ran at
-about 57 frames a second in mission 1 and about 55 in mission 2, the busier one (39 before this work). The game starts in about 3 seconds.
+**Speed:** all four processor cores now share the drawing work. In combat at 500 MHz it runs at
+about 57 frames a second in mission 1 and 53 to 56 in mission 2, the busier one (39 before this work). The game starts in about 3 seconds.
 
 Technical changes: [docs/CHANGES-2.2.md](https://github.com/CBOC-Vita-Lab/infected-vita/blob/main/docs/CHANGES-2.2.md).
 
