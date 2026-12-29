@@ -439,7 +439,7 @@ struct GlParams {
     // persistent GL_DYNAMIC_DRAW ring buffer must NOT use scratch. vitaGL's own default is true/true; ours is false/true.
     bool scratch_for_dynamic = false;
     bool scratch_for_stream = true;
-    bool unihist{true};                        // VGL_DRAWCACHE_UNIHIST: per-program recent uniform history cache
+    bool unihist{false};                       // VGL_DRAWCACHE_UNIHIST: per-program recent uniform history cache
     uint32_t cached_stream_kib{3072};          // cached stream arena size per slice in KiB (3 MiB/slice = 9 MiB for 3 slices)
     // Scenes per frame the render targets are created for (vglSetupRenderTargetScenesNum, before vglInit*; GXM's
     // SceGxmRenderTargetParams::scenesPerFrame, "the expected number of scenes per frame"). One for the display target,

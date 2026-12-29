@@ -541,3 +541,16 @@ The only fixed-function draw of the application was the overlay quad in `platfor
 uses the renderer's blit program, which is in the pack, with a vertex array object of its own. When that program cannot be made either,
 the overlay is drawn by the CPU (`overlay=cpu`). `check_shader_pack.sh` checks the blit, overlay, FXAA and sharpen programs beside the variants.
 **UNVERIFIED** on hardware.
+
+## 18. Patch 0020 and the uniform history (29 Dec 2026)
+
+| Patch | What it does |
+| --- | --- |
+| 0020 `mapped-triangles` | `vglDrawMappedTriangles(count, vertices, indices)`: a triangle list from GPU-visible memory through the bound vertex array, in one call instead of two `vglBufferData()` and a `glDrawElements()`. Anything it does not know (several streams, a sampler object, a layout seen for the first time) goes to those three. `gl_mapped_draw=0` switches the renderer back. |
+
+Checked with vitaGL's own code built by the Vita compiler against a GXM that records its calls, run with qemu-arm: 16 random sequences of 40,000
+draws with changing programs, vertex arrays, textures, uniforms, blending and scenes give the same calls with the same arguments in the same order.
+
+`gl_unihist` (0011, 0016) is off now. The execution profile captured in mission 1 (`vita/app/pgo`) counts it: 7 % of the vertex uniform blocks and 2.5 % of
+the fragment blocks were found in the history; each of the others was hashed, looked up and copied twice. The other cache, which sets the
+block of the last draw of the same program again, hits 66 % of the fragment blocks and stays on. **UNVERIFIED** on hardware: the time it saves.
