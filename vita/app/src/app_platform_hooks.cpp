@@ -56,8 +56,8 @@ void* gw_thread_start(void (*fn)(void*), void* arg, const char* name, int core, 
     d.arg = arg;
     d.stack_bytes = stack_bytes;
     d.core = core;
-    if (name && std::strcmp(name, "ge-walker") == 0) {
-        d.priority = -12;
+    if (name && (std::strcmp(name, "ge-walker") == 0 || std::strcmp(name, "ge-prep") == 0)) {
+        d.priority = -12;   // ge-prep works in bursts of some 25 us between short sleeps: ahead of the sound decoder it shares core 3 with, never for long
     }
     return plat::thread_start(d);
 }
@@ -223,6 +223,7 @@ void install_platform_hooks() {
     gw.thread_join = &gw_thread_join;
     gw.pin_current_thread = &gw_pin_current;
     gw.monotonic_us = &kp_monotonic_us;
+    gw.helper_core = plat::core3_usable() ? 3 : -1;   // the prep stage (config.txt ge_prep_stage): only on a core of its own, never beside the walker
     portablekit::gpu::set_ge_worker_platform(gw);
 
     // The movie player decodes one picture ahead on core 2 (idle while a movie plays: the geometry thread has nothing to walk).
