@@ -133,7 +133,7 @@ Everything has a default; the file is only needed to change something.
 | `gl_vgl_skip_redundant` | `1` | vitaGL leaves out GXM program, texture and vertex-stream calls that set what the draw before set (our vitaGL patch 0003). Measured: vitaGL's draws 4.2 ms a frame against 4.6-7.4, fps within the run-to-run spread (31.5 against 30-31), pictures right. `0` sets everything for every draw |
 | `gl_prep_offload`, `gl_prep_stream_on_walker` | `2`, `1` | core 2 prepares each draw and writes its vertices, so the GL thread on core 1 only links them: 30.5 -> 22 us a draw on the console. `0` = the GL thread does all of it. `gl_prep_verify=1` compares the two (slow) |
 | `gl_memo` | `1` | the state derived for a draw is used again for the next draw that has it (most of a frame), and a draw that differs only in its texture sets only the texture. Same pictures on the PC replay; unmeasured on the console. `0` derives each draw anew, `gl_memo_verify=1` compares the two (`[glmemo]` line, slow) |
-| `ge_prep_stage` | `0` | `1` = the draws are prepared on core 3 instead of core 2 (`[prepstage]` line); needs a usable fourth core. Off until it is measured on the console |
+| `ge_prep_stage` | `1` | the draws are prepared on core 3 instead of core 2 (`[prepstage]` line): 49 -> 55 fps in mission 2 on the console. Without a usable fourth core, core 2 does it as before |
 | `ge_draw_runs` | `8` | how many draws in a row are handed to the GL thread at once; `1` = each on its own. Unmeasured on the console |
 | `gl_mapped_draw` | `1` | meshes that lie in GPU memory are drawn with one vitaGL call instead of three (our vitaGL patch 0020); `0` uses the three |
 | `gl_unihist` | `0` | `1` looks each uniform block up among the earlier ones of the scene (it found 7 %) |
