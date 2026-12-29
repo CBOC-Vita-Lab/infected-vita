@@ -32,8 +32,8 @@ It works anywhere, in a mission or in the game's own menus. The game **pauses** 
 ## Recommended settings
 
 The defaults are the recommended settings: 960x544, **MSAA 2x**, HD textures **Automatic**, **60 fps** frame limit, frame skip
-**Auto**, the **Split** renderer and **500 MHz** (444 MHz without PSVshellPlus). They aim for 60 frames a second; measured on 2.2:
-TBD-FPS in mission 1. Older measurements, labelled with their version, are in [docs/STATUS.md](docs/STATUS.md).
+**Auto**, the **Split** renderer and **500 MHz** (444 MHz without PSVshellPlus). They aim for 60 frames a second; measured on test
+builds of 2.2 in combat: about 57 in mission 1 and about 55 in mission 2. Older measurements, labelled with their version, are in [docs/STATUS.md](docs/STATUS.md).
 
 The heavier optional visuals are **Pixel lighting**, **MSAA 4x**, **Sharpen** and **Deband** (a full-screen pass) and
 **Effects resolution: Double**. Turn **Show FPS** on to compare.

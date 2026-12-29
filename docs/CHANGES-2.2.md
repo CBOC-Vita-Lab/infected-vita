@@ -1,8 +1,7 @@
 # Technical changes in 2.2
 
 For developers. The player's summary is in [CHANGELOG.md](../CHANGELOG.md). Changes are against 2.1.1. Unless a line says so, an
-item was checked by reading, host tests or compiling, not on a console. No 2.2 speed or stability figure is quoted here: see
-[STATUS.md](STATUS.md).
+item was checked by reading, host tests or compiling, not on a console. Speed figures are in [STATUS.md](STATUS.md).
 
 ## Controls and camera
 
@@ -30,13 +29,20 @@ item was checked by reading, host tests or compiling, not on a console. No 2.2 s
 - 0019: a fixed-function draw whose shader cannot be made is left out (`GL_INVALID_OPERATION`); before, the second such draw crashed.
 - 0020: a triangle list that already lies in GPU memory is drawn with one call instead of three.
 - The history of uniform blocks from 0016 is off by default (`gl_unihist=0`): it found 7 % of the blocks and cost a second copy of the rest.
+- The GL thread was the limit in busy scenes, by the CPU cost of its draws and not by the GPU. The thread that reads the display lists now
+  prepares the draws and writes their vertices into the stream buffer (`gl_prep_offload=2`, `gl_prep_stream_on_walker=1`), and joins
+  neighbouring draws with the same state (`walk_merge=1`).
+- A draw left out because it is invisible no longer takes the matrices of the draws after it along. Whole effects (fire, explosions, particles)
+  were missing for one frame, also in 2.1: 7 of 56 recorded frames. After the fix all 56 match the one-thread renderer.
 - The state derived for a draw is kept and used again for the next draw that has it (`gl_memo`), and draws are handed to the drawing thread in
-  runs of eight (`ge_draw_runs`). `ge_prep_stage=1` prepares them on the fourth core; it is off until it is measured.
+  runs of eight (`ge_draw_runs`). With a usable fourth core they are prepared there (`ge_prep_stage`).
 - The loading, status and error screens draw with the renderer's blit program from the shader pack. Up to 2.1.1 they used vitaGL's
   fixed-function shaders, which need `libshacccg.suprx` once: without it and without a cached copy the app crashed at the loading screen.
 
 ## AOT compiler (PortableKit patches up to 0104)
 
+- `aot_cache_v1.bin` is made again when the compiler's sources change: its key is a hash taken at build time. Before, a new build could run
+  code compiled by an older one.
 - Code memory set up with `USER_MAIN_RX`, fixes in `fast_inflate` (refill and overlapping copies), a register bitmask fix and a
   guard in a VFPU peephole.
 

@@ -16,12 +16,15 @@
   drifts back to level only while you walk.
 - A finger resting on the rear pad with nothing to lock on to no longer takes the right stick away.
 - **The screen stays on** in missions and movies, and may dim in menus and pause.
-- Fixes for sleep and resume, for picture glitches and for possible crashes.
+- Fire, explosions and particles no longer blink out for single frames, and repeating textures (roads, walls) are drawn properly.
+- The loading screen no longer crashes on a Vita without `libshacccg.suprx`.
+- Fixes for sleep and resume, for other picture glitches and for possible crashes.
 
 **Updating:** install the new version over the old one. Your saves and settings are kept. If you use the on-Vita version, the
-first start after updating may take longer while the game is prepared again.
+first start after updating takes about 25 seconds, because the game is prepared again.
 
-**Speed (measured on 2.2):** TBD-FPS in mission 1, TBD-BOOT to start.
+**Speed:** all four processor cores now share the drawing work. In combat at 500 MHz, test builds ran at
+about 57 frames a second in mission 1 and about 55 in mission 2, the busier one (39 before this work). The game starts in about 3 seconds.
 
 Technical changes: [docs/CHANGES-2.2.md](https://github.com/CBOC-Vita-Lab/infected-vita/blob/main/docs/CHANGES-2.2.md).
 

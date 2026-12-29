@@ -6,8 +6,11 @@ What runs, where it was verified on real retail PS Vita hardware, and what remai
 
 | What | State |
 | --- | --- |
-| Frame rate, mission 1 on a Vita | TBD-FPS |
-| Start time | TBD-BOOT |
+| Mission 1, combat, 500 MHz with the fourth core | 57.6 fps (test build, automatic play, 28 December) |
+| Mission 2, combat, same console | 55.7 and 54.8 fps in two runs (test build, 29 December). The first 2.2 test build on the same scene: 38.7 fps |
+| Longest run on the console | 338 s in mission 2, no crash, 8 screenshots right (test build, 28 December) |
+| Start time | about 3 s to the game; about 25 s for the first start after installing or updating |
+| The final build (state memo fix, new profile) | run in the Vita3K emulator only; to be measured on the console |
 | Controls, sleep and resume, screen dimming, PC-built package | not yet verified by hand on a console |
 
 A 2.2 run of 21 December is not used as a result: it loaded compiled code left in the cache by an earlier build.

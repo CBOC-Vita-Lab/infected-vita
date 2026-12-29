@@ -5,9 +5,10 @@ here, please [open an issue](https://github.com/CBOC-Vita-Lab/infected-vita/issu
 
 ## The short version
 
-* **Performance.** The game aims for 60 frames a second. Measured on 2.2: TBD-FPS in mission 1. Heavy options (pixel lighting,
+* **Performance.** The game aims for 60 frames a second. Measured on test builds of 2.2 at 500 MHz, in combat: about 57 in mission 1
+  and about 55 in mission 2; the busiest moments are slower. Heavy options (pixel lighting,
   the mixed 4x texture pack, 200% enemy density) cost frame rate.
-* **Later missions are not verified on a Vita.** Mission 1 is what has been measured on the console.
+* **Later missions are not verified on a Vita.** Missions 1 and 2 are what has been measured on the console.
 * **The PC-built package needs `ur0:data/libshacccg.suprx`** (install it with ShaRKBR33D). The on-Vita VPK has its shaders built in.
 * **The on-Vita VPK needs `kubridge.skprx`** v0.3.1 or newer under `*KERNEL`. PC-built packages do not.
 * **Lock-on needs the rear pad on a handheld.** With **Rear touch actions** off, use the **Classic** layout for lock-on on a button.
