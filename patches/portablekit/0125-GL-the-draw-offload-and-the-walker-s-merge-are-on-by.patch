@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 08:52:41 -0500
+Subject: [PATCH 125/125] GL: the draw offload and the walker's merge are on by
+ default on the Vita
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ host/gpu/gl/gl_renderer.hpp | 10 ++++++++++
+ host/gpu/split_renderer.cpp |  7 ++++++-
+ 2 files changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/host/gpu/gl/gl_renderer.hpp b/host/gpu/gl/gl_renderer.hpp
+index 9d74091..4def523 100644
+--- a/host/gpu/gl/gl_renderer.hpp
++++ b/host/gpu/gl/gl_renderer.hpp
+@@ -71,7 +71,13 @@ struct GlSettings {
+     // decode stage) and the GL thread takes it from the slot's adjacent words. The picture is the same (docs/GL-PREP-OFFLOAD.md).
+     // gl_prep_offload=2 (phase 2): as 1, and the poster also writes the vertices and indices of the common 3D draws into GPU-visible stream
+     // chunks, so the GL thread only chains them into a batch (the merge rule is "the next stream draw follows in the same chunk").
++#ifdef __vita__
++    // On by default on the Vita since 29 Dec 2026: measured on the console, the GL thread's cost fell from 30.5 to 22 us a draw
++    // (a street of 900 draws a frame: 36 -> 47 fps, the same mission 1 scene 48 -> 58 fps). gl_prep_offload=0 goes back.
++    std::uint32_t prep_offload{2u};
++#else
+     std::uint32_t prep_offload{0u};
++#endif
+     // gl_prep_verify=1 (with gl_prep_offload=1): the GL thread derives everything as before, compares each prepared word with its own and
+     // counts the differences ([glprep] line, first ones logged); the prepared block is not used. For hardware runs and the replayer.
+     bool prep_verify{false};
+@@ -83,7 +89,11 @@ struct GlSettings {
+     std::uint32_t prep_stream_idx_align{8u};
+     // gl_prep_stream_on_walker=1: write the stream on the walker too when there is no core 3 decode stage (default 0: the walker has 8-14 ms idle in a
+     // heavy cutscene and phase 1 already costs it ~1.5 us a draw on hardware, so without GE_CORE3_PIPE the stream is off and only phase 1 runs).
++#ifdef __vita__
++    bool prep_stream_on_walker{true};
++#else
+     bool prep_stream_on_walker{false};
++#endif
+     // Hash and re-decode a texture on every use (the behaviour to compare the cache against).
+     bool texture_always_validate{false};
+     // Merge consecutive draws with the same state into one GL draw.
+diff --git a/host/gpu/split_renderer.cpp b/host/gpu/split_renderer.cpp
+index 44608c2..879fd75 100644
+--- a/host/gpu/split_renderer.cpp
++++ b/host/gpu/split_renderer.cpp
+@@ -242,7 +242,12 @@ SplitRenderer::SplitRenderer(std::unique_ptr<Renderer> inner, std::uint32_t draw
+     g_instance = this;
+     prep_state_ = inner_ != nullptr && inner_->state_prep_enabled();   // a renderer that is ready at construction (initialize() asks again)
+     prepare_on_gl_ = env_count("GE_PREPARE_ON_GL", 0u, 0u, 1u) != 0u;
+-    xform_on_ = env_count("WALK_MERGE", 0u, 0u, 1u) != 0u && !prepare_on_gl_;
++#ifdef __vita__
++    constexpr std::uint32_t kWalkMergeDefault = 1u;   // measured on the console with gl_prep_offload=2 (29 Dec 2026)
++#else
++    constexpr std::uint32_t kWalkMergeDefault = 0u;
++#endif
++    xform_on_ = env_count("WALK_MERGE", kWalkMergeDefault, 0u, 1u) != 0u && !prepare_on_gl_;
+     merge_on_ = (xform_on_ || env_count("GE_MERGE", 0u, 0u, 1u) != 0u) && !prepare_on_gl_;
+     skin_merge_on_ = env_count("WALK_SKIN_MERGE", 0u, 0u, 1u) != 0u && !prepare_on_gl_;
+     skin_stats_on_ = env_count("WALK_SKIN_STATS", 0u, 0u, 1u) != 0u;
