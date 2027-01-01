@@ -359,7 +359,7 @@ Thread* thread_start(const ThreadDesc& d) {
     pin(t->th, d.core);
     return t;
 }
-void thread_join(Thread* t) { if (!t) return; pthread_join(t->th, nullptr); delete t; }
+bool thread_join(Thread* t) { if (!t) return true; pthread_join(t->th, nullptr); delete t; return true; }
 int thread_current_id() { return (int)(reinterpret_cast<std::uintptr_t>(pthread_self()) & 0x7fffffff); }
 int thread_current_core() {
 #if defined(__linux__)
@@ -462,6 +462,7 @@ bool pad_poll(PadState* out) {
     out->time_us = now_us();
     return true;
 }
+void pad_set_fresh(bool) {}
 
 // ---------------------------------------------------------------- audio (null sink at real-time rate)
 namespace {

@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 12:11:33 -0500
+Subject: [PATCH 109/134] renderer: the warm-up check counts programs left out,
+ static meshes are verified again at different times
+
+- The check said OK when programs of the list were skipped because they are not in the shader cache; play would compile them in mid-game.
+  Pixel-lighting programs skipped while that option is off are listed apart and do not count.
+- Every 64th hit hashes a static mesh again. The count started at 1 for all, so meshes promoted together were all hashed in one frame.
+- gl_shaders.cpp: a note that MIPPED_TEXTURE is defined by nobody (the shader text, and so the packed shaders, are unchanged).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ host/gpu/ge_state.cpp       |  6 ++++--
+ host/gpu/gl/gl_renderer.cpp | 10 +++++++---
+ host/gpu/gl/gl_shaders.cpp  |  3 +++
+ 3 files changed, 14 insertions(+), 5 deletions(-)
+
+diff --git a/host/gpu/ge_state.cpp b/host/gpu/ge_state.cpp
+index d1bdbdc..09c01c2 100644
+--- a/host/gpu/ge_state.cpp
++++ b/host/gpu/ge_state.cpp
+@@ -2819,7 +2819,9 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
+                             std::memcpy(matched->uv_bounds, uv_bounds, sizeof(uv_bounds));
+                             matched->dir_epoch = static_vbo_dir_->epoch.load(std::memory_order_acquire);
+                             matched->last_sent_list = list_tick_;
+-                            matched->hit_counter = 1u;
++                            // Every 64th hit hashes the whole mesh again. Started at a value of the mesh's own, so that the meshes a
++                            // level promotes in one frame are not all hashed again in one frame.
++                            matched->hit_counter = static_cast<std::uint8_t>((full_hash >> 6u) & 63u);
+                             matched->promoted = true;
+                             if (cull_mode_ != 0u) [[unlikely]]
+                                 cull_note_box(static_cast<std::size_t>(matched - compact_mesh_cache_.data()), *matched, call);
+@@ -2971,7 +2973,7 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
+                             slot.alpha_max = a_max;
+                             slot.promoted = true;
+                             slot.normals_decoded = need_normals;
+-                            slot.hit_counter = 1u;
++                            slot.hit_counter = static_cast<std::uint8_t>((full >> 6u) & 63u);
+                         }
+                     } else {
+                         slot.hash = full;
+diff --git a/host/gpu/gl/gl_renderer.cpp b/host/gpu/gl/gl_renderer.cpp
+index 8aefa74..170d480 100644
+--- a/host/gpu/gl/gl_renderer.cpp
++++ b/host/gpu/gl/gl_renderer.cpp
+@@ -988,6 +988,7 @@ struct GlRenderer::Impl {
+     std::size_t warm_next{};
+     bool warm_started{}, warm_done{};
+     std::uint32_t warm_linked{}, warm_failed{}, warm_compiled{}, warm_skipped_uncached{};
++    std::uint32_t warm_missing{};   // of those skipped, the ones play can ask for (not the pixel-lighting programs while that is off)
+     std::uint64_t warm_us{};
+     bool variant_file_started{};
+     std::size_t warm_uncached_checked{~std::size_t{0}};   // warm_next whose cache state was looked up (once: the sources are hashed)
+@@ -1000,10 +1001,12 @@ struct GlRenderer::Impl {
+     void warm_check_report() {
+         glp::VitaglStats now;
+         const bool counted = glp::vitagl_stats(now, false);
+-        const bool ok = warm_failed == 0u && warm_compiled == 0u;
+-        std::cerr << "[gl] warm-up check: " << (counted ? (ok ? "OK" : "INCOMPLETE") : "compiles not counted on this platform") << ": "
++        const bool ok = warm_failed == 0u && warm_compiled == 0u && warm_missing == 0u;
++        std::cerr << "[gl] warm-up check: " << (ok ? (counted ? "OK" : "compiles not counted on this platform") : "INCOMPLETE") << ": "
+                   << warm_flags.size() << " listed, " << warm_linked << " linked, " << warm_failed << " failed, " << warm_compiled
+-                  << " compiled on the device (not in the shader cache), " << compiled_on_device << " compiled in all";
++                  << " compiled on the device (not in the shader cache), " << compiled_on_device << " compiled in all, " << warm_missing
++                  << " left out (not in the shader cache: a stall when play needs them), " << warm_skipped_uncached - warm_missing
++                  << " not needed (pixel lighting is off)";
+         if (counted) std::cerr << "; shader cache hits " << now.shader_cache_hits << ", compiles " << now.shader_compiles << ", compile failures " << now.shader_compile_failures;
+         std::cerr << std::endl;
+         for (const std::string &name : compiled_names) std::cerr << "[gl] warm-up check: compiled on the device: " << name << std::endl;
+@@ -7353,6 +7356,7 @@ bool GlRenderer::warm_up_step(std::uint64_t quiet_us) {
+             !Impl::program_cached_on_disk(glsl::vertex_source(flags, impl.settings.shader_fp16),
+                                           glsl::fragment_source(flags, impl.settings.shader_fp16))) {
+             ++impl.warm_skipped_uncached;
++            if (!skip_inactive_pl) ++impl.warm_missing;
+             ++impl.warm_next;
+             continue;
+         }
+diff --git a/host/gpu/gl/gl_shaders.cpp b/host/gpu/gl/gl_shaders.cpp
+index ec96582..bc2a4d6 100644
+--- a/host/gpu/gl/gl_shaders.cpp
++++ b/host/gpu/gl/gl_shaders.cpp
+@@ -436,6 +436,9 @@ uniform vec4 u_inv_size;
+ uniform HVEC4 u_blend;
+ )GLSL";
+ 
++// MIPPED_TEXTURE, named in the discard conditions of the two bodies, is defined by nobody: the early discard is also taken by draws with
++// a mipmapped texture, as it always was. Defining it would need a program flag of its own, and any change to the text between the GLSL
++// marks (this comment is outside) changes the shaders' hashes: the packed shaders must then be harvested again on a console.
+ const char *const kFragmentBody = R"GLSL(
+ void main() {
+     HVEC4 color = v_color;

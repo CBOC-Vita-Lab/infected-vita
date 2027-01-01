@@ -1,4 +1,5 @@
 #include "infected_controls.hpp"
+#include "infected_aim.hpp"
 
 #include "overlay/overlay_host.hpp"
 #include "perf/fast_clock.hpp"
@@ -85,6 +86,7 @@ std::atomic<float> g_ly{0.0f};
 std::atomic<float> g_rx{0.0f};
 std::atomic<float> g_ry{0.0f};
 std::atomic<bool> g_active_weapon_full_auto{false};
+std::atomic<bool> g_lock_no_target{false};
 // Last time/frame the twin-stick hook really drove the player (unlocked) or ticked (any live gameplay, including lock-on).
 // The PSP stick is only zeroed while drive is fresh; pad_layout uses solid Cross only when the active weapon is confirmed
 // full-auto (e.g. MP5/Chainsaw) and otherwise pulses Cross cleanly so semi-auto weapons (Pistol/Shotgun) fire on release.
@@ -117,20 +119,15 @@ std::atomic<float> g_pitch_bias_deg{0.0f};
 std::atomic<std::uint32_t> g_last_cam{0u};
 std::atomic<bool> g_last_unlocked{false};
 
-// Lock-on target cycle edge-trigger state (guest thread only).
+// Lock-on target cycle edge-trigger & pitch auto-center idle state (guest thread only).
 bool g_flick_armed{true};
 float g_flick_cooldown{0.0f};
+float g_pitch_idle_s{0.0f};
 
 constexpr std::uint32_t kFreshFrames = 2u;
 constexpr float kPitchMinDeg = -10.0f;
 constexpr float kPitchMaxDeg = 65.0f;
 constexpr float kPitchBiasMaxDeg = 22.0f;
-constexpr float kPitchSensScale = 0.55f;
-
-inline float aim_curve(float v) noexcept {
-    const float av = std::fabs(v);
-    return (v >= 0.0f ? 1.0f : -1.0f) * (0.35f * av + 0.65f * v * v);
-}
 
 inline float aim_sens_deg_per_sec() noexcept {
     static constexpr float kSensDegPerSec[10] = {95.0f, 125.0f, 155.0f, 190.0f, 225.0f, 260.0f, 295.0f, 330.0f, 365.0f, 405.0f};
@@ -142,6 +139,11 @@ inline bool is_ctrl_unlocked(std::uint32_t ctrl) noexcept {
     const std::uint32_t lock_state = rd32(ctrl + 0x1F4u);
     const std::uint32_t flip_state = rd32(ctrl + 0x120u);
     return (lock_state == 0u || lock_state == 3u) && flip_state == 0u;
+}
+
+// The game's own alive test (0881541C). The camera follows the hidden player object after death: it must not be turned.
+inline bool is_player_alive(std::uint32_t player) noexcept {
+    return rd32(player + 0x68u) != 0u && (rd32(player + 0x58u) & 0x0200u) == 0u;
 }
 
 // Read-only mirror of f_08812B68(player, slot) + f_088A0904's *(weapon + 0x68) check.
@@ -208,8 +210,10 @@ void player_ctrl_wrapper(psprecomp::CorpusRuntime &, psprecomp::AllegrexContext 
             g_active_weapon_full_auto.store(query_weapon_full_auto(ctrl, player), std::memory_order_relaxed);
             const std::uint32_t lock_state = rd32(ctrl + 0x1F4u);
             const std::uint32_t flip_state = rd32(ctrl + 0x120u);
-            const bool unlocked = (lock_state == 0u || lock_state == 3u) && flip_state == 0u;
+            const bool unlocked = (lock_state == 0u || lock_state == 3u) && flip_state == 0u && is_player_alive(player);
+            g_lock_no_target.store(lock_state == 2u, std::memory_order_relaxed);
             g_last_unlocked.store(unlocked, std::memory_order_relaxed);
+            g_unlocked_gameplay.store(unlocked, std::memory_order_release);
             const float dt = read_msg_dt(msg);
 
             const float lx = g_lx.load(std::memory_order_relaxed);
@@ -225,10 +229,11 @@ void player_ctrl_wrapper(psprecomp::CorpusRuntime &, psprecomp::AllegrexContext 
                 g_flick_cooldown = 0.0f;
 
                 // 1. Right Stick X -> Smooth Yaw Turning
-                const float rx_c = aim_curve(rx);
+                const float rx_c = aim::aim_curve(rx);
                 const float sens_deg_s = aim_sens_deg_per_sec();
+                const bool turning = std::fabs(rx_c) > 0.001f;
 
-                if (std::fabs(rx_c) > 0.001f && dt > 0.0f) {
+                if (turning && dt > 0.0f) {
                     const float delta_deg = -rx_c * sens_deg_s * dt;
                     const float orig_max_turn = rdf(player + 0x478u);
                     if (std::fabs(delta_deg) > orig_max_turn) {
@@ -240,12 +245,13 @@ void player_ctrl_wrapper(psprecomp::CorpusRuntime &, psprecomp::AllegrexContext 
                     call_guest_fast_or_dispatch(g_turn_fn, kTurnPlayerFn);
                     ctx = saved;
                     wrf(player + 0x478u, orig_max_turn);
+                }
 
-                    const std::uint32_t cam = g_last_cam.load(std::memory_order_relaxed);
-                    if (in_ram(cam) && rd32(cam + 4u) == kCamLookAtVtable) {
-                        wrf(cam + 0xF8u, rdf(cam + 0xF8u) * 0.25f);
-                        wrf(cam + 0x108u, 0.0f);
-                    }
+                // Keep camera yaw-lag tightening smoothly active while unlocked (tighter while turning, gentle decay on release).
+                const std::uint32_t cam = g_last_cam.load(std::memory_order_relaxed);
+                if (in_ram(cam) && rd32(cam + 4u) == kCamLookAtVtable) {
+                    wrf(cam + 0xF8u, rdf(cam + 0xF8u) * aim::yaw_lag_keep(turning, dt));
+                    wrf(cam + 0x108u, 0.0f);
                 }
 
                 // 2. Left Stick -> True 360-degree Strafe + Move (analog speed)
@@ -322,10 +328,15 @@ void camera_handle_events_wrapper(psprecomp::CorpusRuntime &, psprecomp::Allegre
         }
     }
 
-    if (is_cam_tick && live_gate()) {
+    const bool live = live_gate();
+    if (!live) {
+        g_pitch_idle_s = 0.0f;
+    }
+
+    if (is_cam_tick && live) {
         const std::uint32_t ctrl = rd32(kPlayerCtrlSingleton);
         const bool unlocked = (in_ram(ctrl) && rd32(ctrl + 4u) == kPlayerCtrlVtable)
-                                  ? is_ctrl_unlocked(ctrl)
+                                  ? is_ctrl_unlocked(ctrl) && in_ram(rd32(ctrl + 0x258u)) && is_player_alive(rd32(ctrl + 0x258u))
                                   : g_last_unlocked.load(std::memory_order_relaxed);
 
         const float orig_min = rdf(cam + 0x170u);
@@ -336,12 +347,13 @@ void camera_handle_events_wrapper(psprecomp::CorpusRuntime &, psprecomp::Allegre
         float bias = std::clamp(g_pitch_bias_deg.load(std::memory_order_relaxed), min_bias, max_bias);
         if (unlocked) {
             const float dt = read_msg_dt(msg);
+            const float rx = g_rx.load(std::memory_order_relaxed);
             const float ry = g_ry.load(std::memory_order_relaxed);
-            const float pitch_in = portablekit::port::invert_y() ? -ry : ry;
-            const float ry_c = aim_curve(pitch_in);
-            if (dt > 0.0f && std::fabs(ry_c) > 0.001f) {
-                const float pitch_deg_s = kPitchSensScale * aim_sens_deg_per_sec();
-                bias = std::clamp(bias + ry_c * pitch_deg_s * dt, min_bias, max_bias);
+            const bool moving = std::hypotf(g_lx.load(std::memory_order_relaxed), g_ly.load(std::memory_order_relaxed)) > aim::kMoving;
+            const float next = aim::pitch_step(bias, g_pitch_idle_s, rx, ry, moving, portablekit::port::invert_y(),
+                                               aim_sens_deg_per_sec(), min_bias, max_bias, dt);
+            if (next != bias) {
+                bias = next;
                 g_pitch_bias_deg.store(bias, std::memory_order_relaxed);
             }
         }
@@ -377,11 +389,13 @@ void install(psprecomp::Runtime &runtime) {
     g_live_gameplay.store(false, std::memory_order_release);
     g_unlocked_gameplay.store(false, std::memory_order_release);
     g_active_weapon_full_auto.store(false, std::memory_order_relaxed);
+    g_lock_no_target.store(false, std::memory_order_relaxed);
     g_pitch_bias_deg.store(0.0f, std::memory_order_relaxed);
     g_last_cam.store(0u, std::memory_order_relaxed);
     g_last_unlocked.store(false, std::memory_order_relaxed);
     g_flick_armed = true;
     g_flick_cooldown = 0.0f;
+    g_pitch_idle_s = 0.0f;
 
     if (bot_or_script_active()) {
         std::fprintf(stderr, "[controls] twin-stick hooks NOT installed: bot/script active (the stick passes through to the game)\n");
@@ -445,8 +459,9 @@ void frame(psprecomp::Runtime &) {
     bool unlocked = false;
     bool full_auto = false;
     std::int32_t weapon_slot = -1;
+    g_lock_no_target.store(live && rd32(ctrl + 0x1F4u) == 2u, std::memory_order_relaxed);
     if (live) {
-        unlocked = is_ctrl_unlocked(ctrl);
+        unlocked = is_ctrl_unlocked(ctrl) && is_player_alive(player);
         full_auto = query_weapon_full_auto(ctrl, player, &weapon_slot);
         g_last_unlocked.store(unlocked, std::memory_order_relaxed);
         g_active_weapon_full_auto.store(full_auto, std::memory_order_relaxed);
@@ -529,6 +544,10 @@ bool hook_tick_fresh() noexcept {
 
 bool hooks_installed() noexcept {
     return g_hooks_installed.load(std::memory_order_acquire);
+}
+
+bool is_lock_without_target() noexcept {
+    return g_lock_no_target.load(std::memory_order_relaxed);
 }
 
 bool is_active_weapon_full_auto() noexcept {

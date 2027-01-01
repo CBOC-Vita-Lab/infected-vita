@@ -1,0 +1,454 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 12:09:19 -0500
+Subject: [PATCH 118/134] AOT: native accelerators at basic blocks
+
+A port can name a basic block of a guest function and a C++ function that may
+advance the guest state from there (AotBlockHook). The compiled block stays in
+place and runs whenever the function declines, so any precondition the native
+code cannot meet costs nothing but the call. The hooks are part of the cache
+key; one that does not fit the program (pc or exit not a block) is left out.
+Counters per slot: handled / declined.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt                     |   9 ++
+ include/psprecomp/arm_aot.hpp      |  31 ++++++
+ src/arm_aot.cpp                    |  53 ++++++++-
+ src/arm_aot_hooks.cpp              |  24 +++++
+ src/arm_aot_internal.hpp           |   3 +-
+ tests/arm_aot_block_hook_tests.cpp | 166 +++++++++++++++++++++++++++++
+ 6 files changed, 284 insertions(+), 2 deletions(-)
+ create mode 100644 tests/arm_aot_block_hook_tests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index bf80261..0007024 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1054,6 +1054,15 @@ if(PORTABLEKIT_TEXKEY)
+     set_target_properties(texkey PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+ endif()
+ 
++# Code of the on-device compiler, run: only in a build for ARM Linux (natively or
++# through CMAKE_CROSSCOMPILING_EMULATOR=qemu-arm).
++if(PSPRECOMP_BUILD_TESTS AND PORTABLEKIT_ARM_AOT AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^arm")
++    add_executable(portablekit_arm_aot_block_hook_tests "${PORTABLEKIT_ROOT}/tests/arm_aot_block_hook_tests.cpp")
++    target_link_libraries(portablekit_arm_aot_block_hook_tests PRIVATE psprecomp_core)
++    set_target_properties(portablekit_arm_aot_block_hook_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
++    add_test(NAME portablekit_arm_aot_block_hook_tests COMMAND portablekit_arm_aot_block_hook_tests)
++endif()
++
+ # The desktop app's keys file as extension modules look keys up in it. The
+ # values of PortableKit's own keys come from crypto_keys_builtin.cpp, compiled
+ # under other names (tests/builtin_keys_renamed.cpp) beside the app's own.
+diff --git a/include/psprecomp/arm_aot.hpp b/include/psprecomp/arm_aot.hpp
+index 1001176..422c9c3 100644
+--- a/include/psprecomp/arm_aot.hpp
++++ b/include/psprecomp/arm_aot.hpp
+@@ -22,6 +22,20 @@ struct AotProfileEntry {
+     std::uint32_t heat{};
+ };
+ 
++// A native accelerator inside a function: at the start of the basic block `pc` the compiled code stores every guest register
++// in g_cpu, calls the function registered for `slot` (set_native_block_fn), and loads the registers back. The function may
++// advance the guest state (registers in g_cpu, guest memory) exactly as the original code would have, and returns
++//   kNativeBlockDeclined    nothing was written; the block runs as compiled,
++//   kNativeBlockResume      the state was advanced to a later arrival at the same block, which then runs as compiled,
++//   kNativeBlockResume + k  the state is the one the original has on reaching exits[k-1]; execution goes on there.
++// `pc` and every exit must be the start of a basic block of the same function, otherwise the hook is not compiled in
++// (AotCompileStats::block_hooks_skipped). The original code always stays in place.
++struct AotBlockHook {
++    std::uint32_t pc{};
++    std::uint32_t slot{};
++    std::vector<std::uint32_t> exits;
++};
++
+ struct AotCompileOptions {
+     // Optional path to a relocatable disk cache (e.g. ux0:data/<game>/aot_cache_v1.bin).
+     // If empty, compiles in memory only without reading/writing disk cache.
+@@ -30,6 +44,8 @@ struct AotCompileOptions {
+     std::array<std::uint8_t, 32> elf_sha256{};
+     // Optional hook overrides (guest_pc -> hook name: "memcpy", "sqrtf", "muldf3", ...).
+     std::unordered_map<std::uint32_t, std::string> hook_overrides;
++    // Native accelerators at basic blocks (see AotBlockHook). Mixed into the cache validation hash.
++    std::vector<AotBlockHook> block_hooks;
+     // Enable automatic PSP SDK libc/libgcc signature detection (default true).
+     bool enable_auto_hooks{true};
+     // Enable automatic inflate hook detection even when enable_auto_hooks is false.
+@@ -70,6 +86,8 @@ struct AotCompileStats {
+     std::uint32_t functions_inlined_sites{0};
+     std::uint32_t jump_tables_recovered{0};
+     std::uint32_t hooks_applied{0};
++    std::uint32_t block_hooks_applied{0};
++    std::uint32_t block_hooks_skipped{0};   // pc or an exit is not the start of a basic block of one function
+     std::uint32_t vfpu_fast_insns{0};
+     std::uint32_t vfpu_fallback_insns{0};
+     std::uint32_t code_bytes{0};
+@@ -98,6 +116,19 @@ struct NativeInflateStats {
+ using NativeGuestFn = std::uint64_t (*)(std::uint32_t a0, std::uint32_t a1, std::uint32_t a2, std::uint32_t a3, float f12);
+ void set_native_guest_fn(unsigned slot, NativeGuestFn fn) noexcept;
+ 
++inline constexpr unsigned kNativeBlockSlots = 16u;
++inline constexpr std::uint32_t kNativeBlockDeclined = 0u;
++inline constexpr std::uint32_t kNativeBlockResume = 1u;
++using NativeBlockFn = std::uint32_t (*)(AllegrexContext &ctx);
++// Register before compiling or loading the AOT cache. A slot without a function always declines.
++void set_native_block_fn(unsigned slot, NativeBlockFn fn) noexcept;
++// Written by the guest thread only; a reader on another thread sees a value that is at most a moment old.
++struct NativeBlockStats {
++    std::uint32_t handled{0};
++    std::uint32_t declined{0};
++};
++[[nodiscard]] NativeBlockStats native_block_stats(unsigned slot) noexcept;
++
+ // Owns the executable RX code buffer and both dispatch tables (C++-callable LeanEntry table
+ // registered with exec_set_lean_table() and internal AOT-to-AOT fast jump table).
+ class AotProgram {
+diff --git a/src/arm_aot.cpp b/src/arm_aot.cpp
+index 0346773..b595f27 100644
+--- a/src/arm_aot.cpp
++++ b/src/arm_aot.cpp
+@@ -244,6 +244,14 @@ template <typename T>
+         }
+     }
+ 
++    for (const AotBlockHook &hook : opts.block_hooks) {
++        h = fnv1a_val(h, static_cast<std::uint32_t>(0x424C4B48u));   // "BLKH"
++        h = fnv1a_val(h, hook.pc);
++        h = fnv1a_val(h, hook.slot);
++        h = fnv1a_val(h, static_cast<std::uint32_t>(hook.exits.size()));
++        for (const std::uint32_t exit_pc : hook.exits) h = fnv1a_val(h, exit_pc);
++    }
++
+     {
+         std::vector<std::uint32_t> mut_addrs;
+         mut_addrs.reserve(opts.mutable_rodata_addrs.size());
+@@ -1909,6 +1917,9 @@ public:
+             }
+ 
+             block_end_falls_ = true;
++            if (const auto bh = active_block_hooks_.find(bstart); bh != active_block_hooks_.end()) {
++                emit_block_hook(*bh->second);
++            }
+             emit_basic_block(bstart, current_next_bstart_);
+         }
+ 
+@@ -1947,6 +1958,7 @@ private:
+     FuncSummary my_summary_{};
+ 
+     std::unordered_set<std::uint32_t> insn_set_;
++    std::unordered_map<std::uint32_t, const AotBlockHook *> active_block_hooks_;   // hooks of this function, by block start
+     std::unordered_set<std::uint32_t> branch_targets_;
+     std::vector<std::uint32_t> local_link_returns_;
+     std::unordered_map<std::uint32_t, Label> block_labels_;
+@@ -1990,6 +2002,9 @@ private:
+         for (const auto &jt : fn_.jump_tables) {
+             for (const std::uint32_t t : jt.targets) ebb_blocked_.insert(t);
+         }
++        for (const auto &[hook_pc, hook] : active_block_hooks_) {
++            for (const std::uint32_t t : hook->exits) ebb_blocked_.insert(t);
++        }
+         for (const std::uint32_t pc : fn_.insn_pcs) {
+             const DecodedInstruction d = decode_at(pc);
+             if (is_cond_branch(d.kind)) {
+@@ -2049,6 +2064,7 @@ private:
+             LBlock b;
+             b.start = bstart;
+             std::uint32_t pc = bstart;
++            if (active_block_hooks_.contains(bstart)) b.ops.push_back(Op{kAll, 0u, 0u, 0u});   // the native function sees every register
+             for (;;) {
+                 if (!insn_set_.contains(pc)) { b.has_exit = true; b.exit_live = kAll; break; }
+                 if (pc != bstart && block_labels_.contains(pc)) { b.succ.push_back(pc); break; }
+@@ -2265,7 +2281,21 @@ private:
+             }
+         }
+ 
+-        needs_lr_save_ = !fn_.is_leaf || fn_.has_indirect_call || fn_.uses_vfpu || !fn_.jump_tables.empty();
++        for (const AotBlockHook &hook : ctx_.opts.block_hooks) {
++            if (!insn_set_.contains(hook.pc)) continue;
++            bool usable = hook.slot < kNativeBlockSlots && block_labels_.contains(hook.pc);
++            for (const std::uint32_t exit_pc : hook.exits) usable = usable && block_labels_.contains(exit_pc);
++            if (!usable) {
++                ++ctx_.stats.block_hooks_skipped;
++                continue;
++            }
++            active_block_hooks_.emplace(hook.pc, &hook);
++            for (const std::uint32_t exit_pc : hook.exits) branch_targets_.insert(exit_pc);   // entered with a canonical cache state
++            ++ctx_.stats.block_hooks_applied;
++        }
++
++        needs_lr_save_ = !fn_.is_leaf || fn_.has_indirect_call || fn_.uses_vfpu || !fn_.jump_tables.empty() ||
++                         !active_block_hooks_.empty();
+         std::vector<std::pair<std::uint32_t, std::uint32_t>> loop_ranges;
+         std::size_t vfpu_insns = 0u;
+         bool has_msub = false;
+@@ -2526,6 +2556,21 @@ private:
+         vfpu_pfx_.set_unknown();
+     }
+ 
++    // See AotBlockHook. Runs at the start of the block: every register is written to g_cpu before the call and the cache is
++    // empty after it, so both the block's own code and the exits start from the canonical state.
++    void emit_block_hook(const AotBlockHook &hook) {
++        const VfpuPrefixState pfx = vfpu_pfx_;   // the native function leaves the prefixes alone
++        emit_sync_full_context_before_c();
++        ctx_.e.mov_imm32(Reg::R0, hook.slot);
++        emit_call_helper_raw(ctx_.e, HelperId::NativeBlock, ctx_.relocs);
++        emit_reload_full_context_after_c();      // uses r12 and the pinned r4..r7 only: r0 still holds the result
++        vfpu_pfx_ = pfx;
++        for (std::size_t k = 0u; k < hook.exits.size(); ++k) {
++            ctx_.e.cmp(Reg::R0, kNativeBlockResume + 1u + static_cast<std::uint32_t>(k));
++            ctx_.e.b(block_labels_.at(hook.exits[k]), Cond::EQ);
++        }
++    }
++
+     void emit_interp_single_insn(std::uint32_t pc, std::uint32_t word) {
+         emit_sync_full_context_before_c();
+         ctx_.e.mov_imm32(Reg::R0, pc);
+@@ -5639,6 +5684,12 @@ bool AotProgram::compile_or_load(const Elf32Image &elf, const GuestMemory &memor
+         }
+         hooked_pcs.insert(pc);  // never inline a hooked function into its callers
+     }
++    for (const auto &fn : info.functions) {
++        for (const AotBlockHook &hook : opts.block_hooks) {
++            if (fn.insn_pcs.size() <= 16u &&   // larger functions are never inlined
++                std::find(fn.insn_pcs.begin(), fn.insn_pcs.end(), hook.pc) != fn.insn_pcs.end()) hooked_pcs.insert(fn.entry);
++        }
++    }
+ 
+     ctx.func_by_entry.reserve(info.functions.size());
+     ctx.func_labels.reserve(info.functions.size());
+diff --git a/src/arm_aot_hooks.cpp b/src/arm_aot_hooks.cpp
+index 9788b21..c4565b0 100644
+--- a/src/arm_aot_hooks.cpp
++++ b/src/arm_aot_hooks.cpp
+@@ -1742,6 +1742,16 @@ static std::uint64_t aot_hook_native(std::uint32_t a0, std::uint32_t a1, std::ui
+     return fn != nullptr ? fn(a0, a1, a2, a3, f12) : 0u;  // nothing registered: run the original body
+ }
+ 
++// Native accelerators at basic blocks (AotBlockHook). The guest registers are in g_cpu around the call.
++static NativeBlockFn g_native_block_fn[kNativeBlockSlots] = {};
++static std::atomic<std::uint32_t> g_native_block_count[kNativeBlockSlots][2] = {};   // [slot][handled]
++static std::uint32_t aot_native_block(std::uint32_t slot) {
++    const NativeBlockFn fn = g_native_block_fn[slot];
++    const std::uint32_t result = fn != nullptr ? fn(g_cpu) : kNativeBlockDeclined;
++    auto &count = g_native_block_count[slot][result != kNativeBlockDeclined ? 1u : 0u];
++    count.store(count.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);   // one writer: no exclusive pair needed
++    return result;
++}
+ 
+ std::uintptr_t resolve_helper_address(HelperId id) noexcept {
+     switch (id) {
+@@ -1802,6 +1812,7 @@ std::uintptr_t resolve_helper_address(HelperId id) noexcept {
+     case HelperId::HookNative6:     return reinterpret_cast<std::uintptr_t>(&aot_hook_native<6>);
+     case HelperId::HookNative7:     return reinterpret_cast<std::uintptr_t>(&aot_hook_native<7>);
+     case HelperId::HookZlibInflate: return reinterpret_cast<std::uintptr_t>(&aot_hook_zlib_inflate);
++    case HelperId::NativeBlock:     return reinterpret_cast<std::uintptr_t>(&aot_native_block);
+     case HelperId::Count:           return 0u;
+     }
+     return 0u;
+@@ -2322,6 +2333,19 @@ void set_native_guest_fn(unsigned slot, NativeGuestFn fn) noexcept {
+     if (slot < 8u) g_native_guest_fn[slot] = fn;
+ }
+ 
++void set_native_block_fn(unsigned slot, NativeBlockFn fn) noexcept {
++    if (slot < kNativeBlockSlots) g_native_block_fn[slot] = fn;
++}
++
++NativeBlockStats native_block_stats(unsigned slot) noexcept {
++    NativeBlockStats st;
++    if (slot < kNativeBlockSlots) {
++        st.declined = g_native_block_count[slot][0].load(std::memory_order_relaxed);
++        st.handled = g_native_block_count[slot][1].load(std::memory_order_relaxed);
++    }
++    return st;
++}
++
+ NativeInflateStats native_inflate_stats() noexcept {
+     NativeInflateStats st;
+     st.calls = g_inflate.calls.load(std::memory_order_relaxed);
+diff --git a/src/arm_aot_internal.hpp b/src/arm_aot_internal.hpp
+index 4488246..3fd91f1 100644
+--- a/src/arm_aot_internal.hpp
++++ b/src/arm_aot_internal.hpp
+@@ -110,7 +110,8 @@ enum class HelperId : std::uint16_t {
+     HookNative0 = 48, HookNative1 = 49, HookNative2 = 50, HookNative3 = 51,
+     HookNative4 = 52, HookNative5 = 53, HookNative6 = 54, HookNative7 = 55,
+     HookZlibInflate = 56,     // aot_hook_zlib_inflate(z_streamp strm, int flush)
+-    Count = 57,
++    NativeBlock = 57,         // uint32_t aot_native_block(slot): AotBlockHook (arm_aot.hpp)
++    Count = 58,
+ };
+ 
+ // Returns the host function address for a HelperId (used by both live compilation and disk cache relocation).
+diff --git a/tests/arm_aot_block_hook_tests.cpp b/tests/arm_aot_block_hook_tests.cpp
+new file mode 100644
+index 0000000..4a18192
+--- /dev/null
++++ b/tests/arm_aot_block_hook_tests.cpp
+@@ -0,0 +1,166 @@
++// Runs code of the on-device compiler (ARM Linux, or qemu-arm): native accelerators at basic blocks (AotBlockHook), against
++// the interpreter. The guest programs are assembled here.
++#include <cstdio>
++#include <cstring>
++#include <random>
++#include <vector>
++
++#include "psprecomp/arm_aot.hpp"
++#include "psprecomp/exec.hpp"
++#include "psprecomp/interpreter.hpp"
++#include "psprecomp/runtime.hpp"
++
++using namespace psprecomp;
++using u32 = std::uint32_t;
++
++namespace {
++constexpr u32 kBase = kDefaultPspUserLoadBase, kData = 0x08A00000u, kStack = 0x08B00000u;
++enum : u32 { zero = 0, v0 = 2, v1 = 3, a0 = 4, a1 = 5, a2 = 6, t0 = 8, t1 = 9, s0 = 16, s1 = 17, sp = 29, ra = 31 };
++int failures = 0;
++#define CHECK(x) do { if (!(x)) { ++failures; std::printf("FAILED line %d: %s\n", __LINE__, #x); } } while (0)
++
++u32 itype(u32 op, u32 rs, u32 rt, u32 imm) { return op << 26 | rs << 21 | rt << 16 | (imm & 0xFFFFu); }
++u32 rtype(u32 fn, u32 rs, u32 rt, u32 rd) { return rs << 21 | rt << 16 | rd << 11 | fn; }
++u32 addiu(u32 rt, u32 rs, int imm) { return itype(9, rs, rt, static_cast<u32>(imm)); }
++u32 lw(u32 rt, int off, u32 rs) { return itype(0x23, rs, rt, static_cast<u32>(off)); }
++u32 sw(u32 rt, int off, u32 rs) { return itype(0x2B, rs, rt, static_cast<u32>(off)); }
++u32 addu(u32 rd, u32 rs, u32 rt) { return rtype(0x21, rs, rt, rd); }
++u32 jr(u32 rs) { return rtype(8, rs, 0, 0); }
++u32 add_s(u32 fd, u32 fs, u32 ft) { return 0x46000000u | ft << 16 | fs << 11 | fd << 6; }
++
++std::vector<std::uint8_t> make_elf(const std::vector<u32> &words) {
++    std::vector<std::uint8_t> b(0x100 + words.size() * 4, 0);
++    const auto w16 = [&](std::size_t o, std::uint16_t v) { std::memcpy(&b[o], &v, 2); };
++    const auto w32 = [&](std::size_t o, u32 v) { std::memcpy(&b[o], &v, 4); };
++    std::memcpy(&b[0], "\x7F" "ELF\1\1\1", 7);
++    w16(16, 2); w16(18, 8); w32(20, 1); w32(24, kBase); w32(28, 52); w16(40, 52); w16(42, 32); w16(44, 1); w16(46, 40);
++    const u32 bytes = static_cast<u32>(words.size() * 4);
++    w32(52, 1); w32(56, 0x100); w32(60, kBase); w32(64, kBase); w32(68, bytes); w32(72, bytes); w32(76, 5); w32(80, 16);
++    std::memcpy(&b[0x100], words.data(), bytes);
++    return b;
++}
++
++struct Result { u32 v0, v1; float f20; std::vector<u32> data; u32 sp; std::array<float, 16> m000; };
++constexpr u32 kDataWords = 256u;
++
++struct Program {
++    Elf32Image elf;
++    Runtime &rt;
++    arm_aot::AotProgram aot;
++    arm_aot::AotCompileStats stats{};
++    Program(Runtime &r, const std::vector<u32> &words, const arm_aot::AotCompileOptions &o) : elf(Elf32Image::from_bytes(make_elf(words))), rt(r) {
++        (void)elf.load_and_relocate(rt.memory(), kBase);
++        arm_aot::AotCompileOptions opts = o;
++        opts.enable_auto_hooks = opts.analysis.enable_auto_hooks = false;
++        std::string err;
++        if (!aot.compile_or_load(elf, rt.memory(), kBase, opts, &stats, &err)) { std::printf("compile: %s\n", err.c_str()); ++failures; }
++    }
++    Result run(bool native, const std::vector<u32> &data, u32 arg0, u32 arg1, u32 arg2) {
++        for (u32 i = 0; i < kDataWords; ++i) rt.memory().store32(kData + i * 4u, data[i]);
++        AllegrexContext &c = g_cpu;
++        c = AllegrexContext{};
++        for (u32 k = 1; k < 32; ++k) c.gpr[k] = 0x1000u + k;
++        c.vfpu_ctrl[0] = c.vfpu_ctrl[1] = 0xE4u;
++        c.gpr[a0] = arg0; c.gpr[a1] = arg1; c.gpr[a2] = arg2; c.gpr[sp] = kStack; c.gpr[ra] = kGuestReturnSentinel;
++        c.fpr[20] = 1.f; c.fpr[21] = 0.25f;
++        if (native) aot.lean_table()[(kBase - aot.table_base()) / 4u]();
++        else interpret_guest_call(rt, c, kBase);
++        Result out{c.gpr[v0], c.gpr[v1], c.fpr[20], {}, c.gpr[sp], {}};
++        for (u32 i = 0; i < kDataWords; ++i) out.data.push_back(rt.memory().load32(kData + i * 4u));
++        std::memcpy(out.m000.data(), &c.vfpu[0], 64);
++        return out;
++    }
++};
++
++bool same(u32 x, u32 y) { return x == y || ((x & 0x7FFFFFFFu) > 0x7F800000u && (y & 0x7FFFFFFFu) > 0x7F800000u); }
++// A matrix function never writes v1, so what it leaves there is nobody's business.
++bool equal(const Result &a, const Result &b, bool vfpu = false) {
++    bool ok = a.v0 == b.v0 && (vfpu || a.v1 == b.v1) && a.f20 == b.f20 && a.sp == b.sp;
++    for (u32 i = 0; i < kDataWords; ++i) ok = ok && same(a.data[i], b.data[i]);
++    if (vfpu) for (unsigned i = 0; i < 16; ++i) { u32 x, y; std::memcpy(&x, &a.m000[i], 4); std::memcpy(&y, &b.m000[i], 4); ok = ok && same(x, y); }
++    return ok;
++}
++
++// v0 = running sum written back over the array; f20 += f21 per element; v1 tells which way the end went.
++const std::vector<u32> kLoop = {
++    /* 00 */ addiu(sp, sp, -16), sw(s0, 0, sp), sw(s1, 4, sp), sw(ra, 8, sp), addu(s0, a0, zero), addu(s1, a1, zero), addu(v0, zero, zero),
++    /* 07 loop */ lw(t0, 0, s0), addu(v0, v0, t0), sw(v0, 0, s0), add_s(20, 20, 21), addiu(s0, s0, 4), addiu(s1, s1, -1),
++    /* 13 */ itype(7, s1, 0, static_cast<u32>(-7)), 0u,                       // bgtz s1, loop
++    /* 15 end1 */ addiu(v1, v0, 1), itype(1, v0, 0, 3), 0u,                  // bltz v0, end2
++    /* 18 */ itype(4, zero, zero, 2), addiu(v1, v1, 10),                     // b out
++    /* 20 end2 */ addiu(v1, v1, 100),
++    /* 21 out */ lw(s0, 0, sp), lw(s1, 4, sp), lw(ra, 8, sp), jr(ra), addiu(sp, sp, 16)};
++constexpr u32 at_word(u32 n) { return kBase + n * 4u; }
++
++u32 decline(AllegrexContext &) { return arm_aot::kNativeBlockDeclined; }
++void iterate(AllegrexContext &c, u32 n) {
++    for (; n != 0u; --n) {
++        u32 &word = *reinterpret_cast<u32 *>(g_ram + (c.gpr[s0] & 0x05FFFFFFu));
++        c.gpr[v0] += word;
++        word = c.gpr[v0];
++        c.fpr[20] += c.fpr[21];
++        c.gpr[s0] += 4u;
++        --c.gpr[s1];
++    }
++}
++u32 all_but_one(AllegrexContext &c) {
++    if (static_cast<std::int32_t>(c.gpr[s1]) < 2) return arm_aot::kNativeBlockDeclined;
++    iterate(c, c.gpr[s1] - 1u);
++    return arm_aot::kNativeBlockResume;
++}
++u32 to_the_end(AllegrexContext &c) { iterate(c, c.gpr[s1]); return arm_aot::kNativeBlockResume + 1u; }
++u32 second_exit(AllegrexContext &c) { iterate(c, c.gpr[s1]); c.gpr[v1] = 7u; return arm_aot::kNativeBlockResume + 2u; }
++
++void block_hooks(Runtime &rt) {
++    std::mt19937 rng(3);
++    std::vector<u32> data(kDataWords);
++    arm_aot::AotCompileOptions with;
++    with.block_hooks.push_back({at_word(7), 5u, {at_word(15), at_word(20)}});
++    Program plain(rt, kLoop, {}), hooked(rt, kLoop, with);
++    CHECK(plain.stats.block_hooks_applied == 0u && hooked.stats.block_hooks_applied == 1u && hooked.stats.block_hooks_skipped == 0u);
++    arm_aot::AotCompileOptions wrong;
++    wrong.block_hooks.push_back({at_word(8), 5u, {}});                 // not the start of a block
++    wrong.block_hooks.push_back({at_word(7), 5u, {at_word(16)}});      // the exit is not
++    wrong.block_hooks.push_back({at_word(7), 99u, {}});                // no such slot
++    Program refused(rt, kLoop, wrong);
++    CHECK(refused.stats.block_hooks_applied == 0u && refused.stats.block_hooks_skipped == 3u);
++    CHECK(refused.stats.code_bytes == plain.stats.code_bytes);
++    for (int i = 0; i < 200; ++i) {
++        for (u32 &w : data) w = rng();
++        const u32 n = 1u + rng() % 40u;
++        arm_aot::set_native_block_fn(5, nullptr);
++        const Result reference = hooked.run(false, data, kData, n, 0u);
++        CHECK(equal(plain.run(true, data, kData, n, 0u), reference));
++        CHECK(equal(refused.run(true, data, kData, n, 0u), reference));
++        CHECK(equal(hooked.run(true, data, kData, n, 0u), reference));   // nothing registered
++        const arm_aot::NativeBlockStats before = arm_aot::native_block_stats(5);
++        arm_aot::set_native_block_fn(5, &decline);
++        CHECK(equal(hooked.run(true, data, kData, n, 0u), reference));
++        CHECK(arm_aot::native_block_stats(5).declined == before.declined + n && arm_aot::native_block_stats(5).handled == before.handled);
++        arm_aot::set_native_block_fn(5, &all_but_one);
++        CHECK(equal(hooked.run(true, data, kData, n, 0u), reference));
++        CHECK(arm_aot::native_block_stats(5).handled == before.handled + (n > 1u ? 1u : 0u));
++        arm_aot::set_native_block_fn(5, &to_the_end);
++        CHECK(equal(hooked.run(true, data, kData, n, 0u), reference));
++        arm_aot::set_native_block_fn(5, &second_exit);
++        Result other = reference;
++        other.v1 = 107u;
++        CHECK(equal(hooked.run(true, data, kData, n, 0u), other));
++    }
++    arm_aot::set_native_block_fn(5, nullptr);
++}
++
++} // namespace
++
++int main() {
++#if defined(__arm__)
++    u32 f;
++    asm volatile("vmrs %0, fpscr" : "=r"(f));
++    f |= 1u << 24;                                                    // flush to zero, as NEON does and as the Vita runs
++    asm volatile("vmsr fpscr, %0" : : "r"(f));
++#endif
++    Runtime rt(0x02000000u);
++    block_hooks(rt);
++    std::printf("arm aot block hooks: %s\n", failures == 0 ? "all ok" : "FAILED");
++    return failures != 0;
++}

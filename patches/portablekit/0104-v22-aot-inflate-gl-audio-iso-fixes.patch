@@ -1,0 +1,2348 @@
+From ee16716e370c19c353175d09f368742e8fc6b378 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:06:47 -0500
+Subject: [PATCH] v2.2: AOT, inflate, GL/tex16/shader, and audio pre-roll
+ safety & perf fixes
+
+---
+ host/adhoc/sockets.hpp             |  13 ++
+ host/audio/audio_sink.cpp          | 119 +++++++++++++-
+ host/gpu/gl/gl_alpha_test.hpp      |   4 +-
+ host/gpu/gl/gl_post.inc            |  31 +++-
+ host/gpu/gl/gl_renderer.cpp        | 243 ++++++++++++++++++++++++-----
+ host/gpu/gl/gl_renderer.hpp        |   3 +
+ host/gpu/gl/gl_shaders.cpp         |  82 ++++++----
+ host/gpu/split_renderer.cpp        |  24 ++-
+ host/gpu/split_renderer.hpp        |   6 +
+ host/gpu/texture_decode.cpp        | 163 +++++++++++++++++++
+ host/gpu/texture_decode.hpp        |   6 +
+ host/hle/hle_io.cpp                |  10 +-
+ host/hle/hle_media.cpp             |   9 +-
+ host/hle/hle_threadman.cpp         |   5 +-
+ host/movie/avc_decoder.cpp         | 129 ++++++++++++---
+ host/settings/port_settings.cpp    |   8 +-
+ include/psprecomp/fast_inflate.hpp |   6 +-
+ src/arm_aot.cpp                    |  87 ++++++++++-
+ src/arm_aot_hooks.cpp              |  60 ++++---
+ src/arm_aot_mem.cpp                | 167 +++++---------------
+ src/arm_aot_vfpu.cpp               |   8 +-
+ 21 files changed, 907 insertions(+), 276 deletions(-)
+
+diff --git a/host/adhoc/sockets.hpp b/host/adhoc/sockets.hpp
+index 88538cf..604b72e 100644
+--- a/host/adhoc/sockets.hpp
++++ b/host/adhoc/sockets.hpp
+@@ -22,6 +22,9 @@
+ #include <sys/socket.h>
+ #include <sys/types.h>
+ #include <unistd.h>
++#if defined(__vita__)
++#include <psp2/kernel/threadmgr.h>
++#endif
+ #endif
+ 
+ #include <cstddef>
+@@ -69,6 +72,16 @@ inline int socket_error() { return errno; }
+ inline bool would_block(int error) { return error == EWOULDBLOCK || error == EAGAIN || error == EINTR; }
+ inline bool connect_pending(int error) { return error == EINPROGRESS || error == EINTR; }
+ inline int poll_sockets(PollEntry *entries, std::size_t count, int timeout_ms) {
++#if defined(__vita__)
++    if (count == 0u || entries == nullptr) {
++        if (timeout_ms > 0) {
++            sceKernelDelayThread(static_cast<SceUInt>(timeout_ms) * 1000u);
++        } else if (timeout_ms < 0) {
++            sceKernelDelayThread(10000u);
++        }
++        return 0;
++    }
++#endif
+     return ::poll(entries, static_cast<nfds_t>(count), timeout_ms);
+ }
+ inline bool set_nonblocking(Socket s) {
+diff --git a/host/audio/audio_sink.cpp b/host/audio/audio_sink.cpp
+index 1885dfe..c425f62 100644
+--- a/host/audio/audio_sink.cpp
++++ b/host/audio/audio_sink.cpp
+@@ -38,6 +38,11 @@ constexpr std::size_t kPrebufferFrames = 2048u;
+ // A pulled device is not paced by the game's clock, so the guest has to stay ahead of the hardware by itself: a little more
+ // room than the pushed devices need (~70 ms), still far less than the 340 ms the push model sat at.
+ constexpr std::size_t kPulledPrebufferFrames = 3072u;
++// Startup / stall-recovery pre-roll guard (44.1 kHz): prime up to 2 audio frames (~46 ms) after startup or a >100 ms
++// guest gap before counting underruns or draining past silence, bounded by 100 ms so short sounds still play promptly.
++constexpr std::uint64_t kStallGapFrames = 4410u;
++constexpr std::uint64_t kPrerollWatermarkFrames = 2048u;
++constexpr std::uint64_t kPrerollMaxHoldFrames = 4410u;
+ 
+ [[nodiscard]] std::int16_t saturate(std::int32_t value) noexcept {
+     return static_cast<std::int16_t>(std::clamp(value, -32768, 32767));
+@@ -146,6 +151,15 @@ struct AudioSink::Impl {
+     std::uint32_t restart_fade{64u};
+     std::uint64_t window_restart_fades{};
+ 
++    bool preroll_armed{true};
++    bool preroll_seen_write{false};
++    std::uint64_t preroll_audio_start{};
++    std::uint64_t preroll_held_frames{};
++    std::uint64_t empty_pull_frames{};
++    bool suppress_resync_underrun{true};
++    std::uint64_t suppressed_underruns{};
++    std::uint64_t suppressed_underrun_frames{};
++
+     // What each producer (a channel's cursor) had queued ahead of the device at its last write, and when (in pulls: the device's own
+     // clock). Eight producers are more than the game has channels.
+     struct ProducerMark {
+@@ -251,6 +265,30 @@ struct AudioSink::Impl {
+         window_peak = 0;
+         window_energy = 0.0;
+     }
++
++    // Outputs silent frames during startup/resync pre-roll without advancing ring audio or inflating underrun counts.
++    void emit_preroll_silence(std::int16_t *out, std::size_t frames, bool advance_read) {
++        std::memset(out, 0, frames * kChannels * sizeof(std::int16_t));
++        if (advance_read) {
++            read_position += frames;
++            write_end = std::max(write_end, read_position);
++        } else {
++            preroll_held_frames += frames;
++        }
++        window_frames += frames;
++        window_silent += frames;
++        total_frames += frames;
++        total_silent += frames;
++        const std::uint64_t prev_u = fader.underruns();
++        const std::uint64_t prev_uf = fader.underrun_frames();
++        fader.process(out, frames, 0u);
++        suppressed_underruns += fader.underruns() - prev_u;
++        suppressed_underrun_frames += fader.underrun_frames() - prev_uf;
++        (void)fader.take_new_underruns();
++        if (dump.active()) dump.write(out, frames * kChannels);
++        if (window_frames >= kSampleRate) report();
++        if (cushion_on) cushion.advance(frames);
++    }
+ };
+ 
+ namespace {
+@@ -284,6 +322,12 @@ void AudioSink::initialize() {
+     Impl &impl = *impl_;
+     if (impl.started) return;
+     impl.started = true;
++    impl.preroll_armed = true;
++    impl.preroll_seen_write = false;
++    impl.preroll_audio_start = 0u;
++    impl.preroll_held_frames = 0u;
++    impl.empty_pull_frames = 0u;
++    impl.suppress_resync_underrun = true;
+     impl.trace = portablekit::env("TRACE_AUDIO") != nullptr;
+     impl.enabled = portablekit::env("NO_AUDIO") == nullptr;
+     const settings::Settings &player = settings::current();
+@@ -408,15 +452,66 @@ void AudioSink::pull(std::int16_t *out, std::size_t frames) {
+         return;
+     }
+     ++impl.pulls_seen;
++
++    const std::uint64_t avail = impl.write_end > impl.read_position ? impl.write_end - impl.read_position : 0u;
++    if (impl.preroll_armed) {
++        const bool full_drain = (avail > 0u && frames >= avail);
++        const std::uint64_t queued_audio =
++            (impl.preroll_seen_write && impl.write_end > impl.preroll_audio_start)
++                ? (impl.write_end - impl.preroll_audio_start)
++                : 0u;
++        if (!full_drain) {
++            if (!impl.preroll_seen_write || avail == 0u) {
++                impl.emit_preroll_silence(out, frames, true);
++                return;
++            }
++            if (queued_audio < kPrerollWatermarkFrames && impl.preroll_held_frames < kPrerollMaxHoldFrames) {
++                impl.emit_preroll_silence(out, frames, false);
++                return;
++            }
++        }
++        impl.preroll_armed = false;
++        impl.preroll_seen_write = false;
++        impl.preroll_held_frames = 0u;
++        impl.empty_pull_frames = 0u;
++        if (full_drain) impl.suppress_resync_underrun = false;
++    }
++
+     const std::uint64_t written = impl.write_end > impl.read_position ? impl.write_end - impl.read_position : 0u;
+     impl.retire(frames, out, true);
++    const std::uint64_t prev_u = impl.fader.underruns();
++    const std::uint64_t prev_uf = impl.fader.underrun_frames();
+     impl.fader.process(out, frames, static_cast<std::size_t>(std::min<std::uint64_t>(written, frames)));
+-    if (impl.cushion_on) {
++    const std::uint64_t delta_u = impl.fader.underruns() - prev_u;
++    const std::uint64_t delta_uf = impl.fader.underrun_frames() - prev_uf;
++    const std::uint32_t new_underruns = impl.fader.take_new_underruns();
++    if (impl.suppress_resync_underrun) {
++        impl.suppressed_underruns += delta_u;
++        impl.suppressed_underrun_frames += delta_uf;
++        if (impl.read_position > impl.preroll_audio_start) {
++            impl.suppress_resync_underrun = false;
++        }
++        if (impl.cushion_on) {
++            impl.cushion.advance(frames);
++            impl.prebuffer = impl.cushion.frames();
++        }
++    } else if (impl.cushion_on) {
+         impl.cushion.advance(frames);
+-        for (std::uint32_t n = impl.fader.take_new_underruns(); n > 0u; --n) impl.cushion.on_underrun();
++        for (std::uint32_t n = new_underruns; n > 0u; --n) impl.cushion.on_underrun();
+         impl.prebuffer = impl.cushion.frames();
++    }
++
++    if (written < frames) {
++        impl.empty_pull_frames += (frames - static_cast<std::size_t>(written));
++        if (impl.empty_pull_frames >= kStallGapFrames) {
++            impl.preroll_armed = true;
++            impl.preroll_seen_write = false;
++            impl.preroll_audio_start = 0u;
++            impl.preroll_held_frames = 0u;
++            impl.suppress_resync_underrun = true;
++        }
+     } else {
+-        (void)impl.fader.take_new_underruns();
++        impl.empty_pull_frames = 0u;
+     }
+ }
+ 
+@@ -429,8 +524,12 @@ AudioSink::Telemetry AudioSink::telemetry() const {
+     t.dropped = impl.total_dropped;
+     t.restarts = impl.total_restarts;
+     t.writes = impl.total_writes;
+-    t.underruns = impl.fader.underruns();
+-    t.underrun_frames = impl.fader.underrun_frames();
++    t.underruns = impl.fader.underruns() >= impl.suppressed_underruns
++                      ? (impl.fader.underruns() - impl.suppressed_underruns)
++                      : 0u;
++    t.underrun_frames = impl.fader.underrun_frames() >= impl.suppressed_underrun_frames
++                            ? (impl.fader.underrun_frames() - impl.suppressed_underrun_frames)
++                            : 0u;
+     t.cushion = impl.prebuffer;
+     for (const auto &mark : impl.marks) {
+         if (mark.key == nullptr || impl.pulls_seen - mark.at > 20u) continue;   // about 0.4 s of 1024-frame periods
+@@ -536,6 +635,8 @@ void AudioSink::mix(std::uint64_t &cursor, const std::int16_t *frames, std::size
+         }
+     }
+ 
++    const std::uint64_t chunk_start = cursor;
++    const std::size_t orig_count = count;
+     const std::int32_t left_gain = static_cast<std::int32_t>(std::min<std::uint32_t>(left_volume, 0x8000u));
+     const std::int32_t right_gain = static_cast<std::int32_t>(std::min<std::uint32_t>(right_volume, 0x8000u));
+     if (restarted && impl.restart_fade != 0u && count != 0u) {
+@@ -604,6 +705,14 @@ void AudioSink::mix(std::uint64_t &cursor, const std::int16_t *frames, std::size
+     mix_chunk(0u, frames + first * kChannels, second);
+     cursor += count;
+     impl.write_end = std::max(impl.write_end, cursor);
++    if (impl.preroll_armed && orig_count > 0u) {
++        if (!impl.preroll_seen_write) {
++            impl.preroll_seen_write = true;
++            impl.preroll_audio_start = chunk_start;
++        } else {
++            impl.preroll_audio_start = std::min(impl.preroll_audio_start, chunk_start);
++        }
++    }
+ 
+     // Without a device nothing else drains the ring, so keep it moving here.
+     if (!device_drains) impl.drain_without_device();
+diff --git a/host/gpu/gl/gl_alpha_test.hpp b/host/gpu/gl/gl_alpha_test.hpp
+index 0d40e0f..ff477a2 100644
+--- a/host/gpu/gl/gl_alpha_test.hpp
++++ b/host/gpu/gl/gl_alpha_test.hpp
+@@ -90,8 +90,8 @@ enum class TexelAlpha : std::uint8_t {
+ // product of the ambient alpha and a colour alpha in [low, high], rounded outwards.
+ [[nodiscard]] constexpr Range lit_alpha(std::uint32_t ambient_alpha, Range colour) noexcept {
+     Range out;
+-    out.low = ambient_alpha * colour.low / 255u;
+-    out.high = (ambient_alpha * colour.high + 254u) / 255u;
++    out.low = ((ambient_alpha * colour.low) * 0x8081u) >> 23u;
++    out.high = ((ambient_alpha * colour.high + 254u) * 0x8081u) >> 23u;
+     return out;
+ }
+ 
+diff --git a/host/gpu/gl/gl_post.inc b/host/gpu/gl/gl_post.inc
+index 918a32a..b3b1c19 100644
+--- a/host/gpu/gl/gl_post.inc
++++ b/host/gpu/gl/gl_post.inc
+@@ -53,8 +53,15 @@
+     // Which targets take the multisample colour surface: the display-sized picture of the 3D scene (a 512-stride target drawn at about
+     // 480x272) and nothing else. The glow and blur chains, the radar and the PSP's own copy and effect targets (smaller strides, or a
+     // tall 512x512 target) stay at 1x: they are sampled as textures or resized freely, and 4x costs 4x the tile memory and the resolve.
+-    [[nodiscard]] static bool target_takes_msaa(const Target &target) {
+-        return target.stride >= 512u && !target.scene_twin && target.psp_width >= 400u && target.psp_height <= 288u;
++    [[nodiscard]] static bool target_takes_msaa(std::uint32_t stride, bool scene_twin, std::uint32_t psp_width,
++                                              std::uint32_t psp_height, bool offscreen_2d_feedback = false) noexcept {
++        return stride >= 512u && !scene_twin && !offscreen_2d_feedback && psp_width >= 400u && psp_height <= 288u;
++    }
++
++    [[nodiscard]] bool target_takes_msaa(const Target &target) const noexcept {
++        const bool is_presented = has_presented && target.address == presented;
++        const bool offscreen_2d_feedback = target.has_self_sample_history && !target.has_3d_draws && !is_presented;
++        return target_takes_msaa(target.stride, target.scene_twin, target.psp_width, target.psp_height, offscreen_2d_feedback);
+     }
+ 
+     [[nodiscard]] int desired_target_msaa() const {
+@@ -76,12 +83,14 @@
+         bool changed = false;
+         for (auto &entry : targets) {
+             Target &t = *entry.second;
+-            if (t.fbo == 0u || t.unusable || !target_takes_msaa(t) || t.msaa_samples == want) continue;
++            if (t.fbo == 0u || t.unusable) continue;
++            const int target_want = target_takes_msaa(t) ? want : 0;
++            if (t.msaa_samples == target_want) continue;
+             flush();
+             glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+             cache.fbo = t.fbo;
+-            glp::attach_color_multisample(t.color, want);
+-            t.msaa_samples = want;
++            glp::attach_color_multisample(t.color, target_want);
++            t.msaa_samples = target_want;
+             scene_fresh = true;
+             changed = true;
+         }
+@@ -1185,6 +1194,15 @@
+         // overwrite its levels with a smaller picture of another size (or of another texture).
+         if (entry.hd.replaced || entry.ui2x) return;   // an interface texture is 2x on the GPU: a chain built from its 1x texels would not fit
+         if (entry.tiny || !entry.power_of_two || entry.uv_verdict == 2u || (entry.volatile_until != 0u && entry.volatile_until >= frames)) return;
++        if (entry.gl_type == GL_UNSIGNED_SHORT_5_5_5_1 ||
++            (entry.gl_type != GL_UNSIGNED_BYTE && settings.cpu_mips && entry.traits.has_alpha())) {
++            // vitaGL's glGenerateMipmap maps U5U5U5U1_RGBA to SCE_GXM_TRANSFER_FORMAT_U1U5U5U5_ABGR,
++            // corrupting mip levels >= 1 on 5551 textures (and CPU alpha-weighted mips upload RGBA8888).
++            // Promote to 32-bit RGBA8888 before generating mips.
++            flush();
++            if (!decode_into(entry, memory, false, false, true) || entry.hd.replaced || entry.ui2x) return;
++            if (entry.gl_type == GL_UNSIGNED_BYTE) decoded_owner = &entry;
++        }
+         bind_texture(entry.id);
+         const std::uint32_t levels = mip_level_count(entry.width, entry.height);
+         bool cpu = false;
+@@ -1211,7 +1229,8 @@
+             glGenerateMipmap(GL_TEXTURE_2D);
+         }
+         entry.mip_levels = levels;
+-        const std::uint64_t extra = static_cast<std::uint64_t>(entry.width) * entry.height * 4u / 3u;
++        const std::size_t bpp = (entry.gl_type == GL_UNSIGNED_BYTE) ? 4u : 2u;
++        const std::uint64_t extra = static_cast<std::uint64_t>(entry.width) * entry.height * bpp / 3u;
+         entry.gpu_bytes += extra;
+         texture_bytes += extra;
+         ++st().mip_textures;
+diff --git a/host/gpu/gl/gl_renderer.cpp b/host/gpu/gl/gl_renderer.cpp
+index d8ce68b..8aefa74 100644
+--- a/host/gpu/gl/gl_renderer.cpp
++++ b/host/gpu/gl/gl_renderer.cpp
+@@ -298,6 +298,8 @@ struct Target {
+     GLuint copy_fbo{};          // gl_scene_opt=1: a framebuffer object with `copy` as its colour, the copy is drawn into it (a GPU pass)
+     bool copy_fbo_failed{};     // it could not be made: the copy is vitaGL's glCopyTexSubImage2D (a read-back) for good
+     bool scene_twin{};  // the smaller stand-in for a display target during the 3D picture (settings.scene_scale): keeps its own scale
++    bool has_self_sample_history{};  // ever performed a self-sampling draw (excludes 2D feedback targets from MSAA)
++    bool has_3d_draws{};             // ever received a non-through 3D draw (distinguishes 3D targets from 2D bloom/blur slabs)
+     int msaa_samples{}; // per-FBO hardware MSAA sample count (0, 2 or 4 with HAVE_ACCURATE_MSAA=1)
+     GLuint post{};  // the colour texture a post pass draws into; it swaps places with `color` (gfx.antialiasing=fxaa)
+     std::uint64_t copy_serial{~0ull};
+@@ -398,6 +400,8 @@ struct TextureEntry {
+     bool ui2x{};                   // the GPU holds the 2x picture (entry.width x height stay the guest's size)
+     bool ui_deferred{};            // the pass was put off by the frame's time budget: the original is on the GPU
+     std::uint64_t ui_tried{~0ull}; // the frame the pass was last tried in
++    GLenum gl_format{GL_RGBA};
++    GLenum gl_type{GL_UNSIGNED_BYTE};
+ };
+ 
+ struct Sampler {
+@@ -607,6 +611,7 @@ struct GlRenderer::Impl {
+     std::size_t target_verdict_count_{};
+     std::size_t target_verdict_cursor_{};
+     std::vector<std::uint32_t> decode_buffer;
++    std::vector<std::uint16_t> decode_buffer_16;
+     std::vector<std::uint8_t> wrap_scratch;  // a texture that wraps the end of VRAM, gathered into one run
+     GlHdTextures hd;          // HD texture pack (gfx.hd_textures) and the texture dump
+     GlHdMovieTexture hd_movie_texture;                       // the replacement picture of an HD movie (gfx.hd_movies)
+@@ -1952,7 +1957,11 @@ struct GlRenderer::Impl {
+         }
+         if (target.unusable && frames < target.retry_frame && target.stride == stride && target.psp_width == width && target.scale == scale)
+             return target;
+-        if (target.fbo == 0u || target.unusable || target.stride != stride || target.psp_width != width || target.scale != scale) {
++        const bool is_presented = has_presented && key == presented;
++        const bool offscreen_2d_feedback = target.has_self_sample_history && !target.has_3d_draws && !is_presented;
++        const int want_msaa = target_takes_msaa(stride, target.scene_twin, width, height, offscreen_2d_feedback) ? desired_target_msaa() : 0;
++        if (target.fbo == 0u || target.unusable || target.stride != stride || target.psp_width != width || target.scale != scale ||
++            target.msaa_samples != want_msaa) {
+             flush();
+             const bool created = target.fbo == 0u;
+             const std::uint32_t old_w = target.psp_width, old_h = target.psp_height, old_stride = target.stride;
+@@ -2211,7 +2220,36 @@ struct GlRenderer::Impl {
+         entry.gpu_bytes = bytes;
+     }
+ 
+-    bool decode_into(TextureEntry &entry, const GuestMemory &memory, bool create) {
++    static TextureTraits scan_texels_16(const std::uint16_t *texels, std::size_t count, TextureFormat format) noexcept {
++        TextureTraits traits;
++        traits.texels = static_cast<std::uint32_t>(count);
++        if (format == TextureFormat::Rgba5650) {
++            traits.opaque = static_cast<std::uint32_t>(count);
++            return traits;
++        }
++        if (format == TextureFormat::Rgba5551) {
++            std::uint32_t opaque = 0u;
++            for (std::size_t i = 0u; i < count; ++i) opaque += texels[i] & 1u;
++            traits.opaque = opaque;
++            traits.transparent = static_cast<std::uint32_t>(count) - opaque;
++            return traits;
++        }
++        // Rgba4444 packed as GL_UNSIGNED_SHORT_4_4_4_4 has A in bits 3..0.
++        std::uint32_t transparent = 0u;
++        std::uint32_t opaque = 0u;
++        for (std::size_t i = 0u; i < count; ++i) {
++            const std::uint16_t a = texels[i] & 0x000Fu;
++            if (a == 0u) ++transparent;
++            else if (a == 0x000Fu) ++opaque;
++        }
++        traits.transparent = transparent;
++        traits.opaque = opaque;
++        traits.translucent = static_cast<std::uint32_t>(count) - transparent - opaque;
++        return traits;
++    }
++
++    bool decode_into(TextureEntry &entry, const GuestMemory &memory, bool create,
++                     bool interface_draw = false, bool force_32 = false, bool force_respecify = false) {
+         struct Scope {
+             Impl &impl;
+             const TextureEntry &entry;
+@@ -2261,6 +2299,8 @@ struct GlRenderer::Impl {
+         if (hd.upload(entry.id, memory, entry.state, entry.hd)) {
+             entry.ui2x = false;   // the replacement's storage has its own size
+             entry.ui_deferred = false;
++            entry.gl_format = GL_RGBA;
++            entry.gl_type = GL_UNSIGNED_BYTE;
+             set_gpu_bytes(entry, entry.hd.gpu_bytes, counted);
+             ++st().texture_misses;
+             st().texture_upload_bytes += entry.hd.gpu_bytes;
+@@ -2268,17 +2308,84 @@ struct GlRenderer::Impl {
+         }
+         // A texture with a mip chain is specified anew, not patched: on vitaGL a level-0 update of a texture that has more
+         // levels keeps them and copies the whole chain out of GPU memory first (the chain is stale afterwards anyway).
+-        bool respecify = !create && entry.mip_levels > 1u;
++        bool respecify = force_respecify || (!create && entry.mip_levels > 1u);
+         if (entry.hd.respecify) {  // it was a replacement: its storage has the replacement's size, so specify it anew
+             respecify = true;
+             entry.hd.respecify = false;
+         }
++        const bool tex16_format = entry.state.format == TextureFormat::Rgba5650 ||
++                                  entry.state.format == TextureFormat::Rgba5551 ||
++                                  entry.state.format == TextureFormat::Rgba4444;
++        const bool power_of_two = (entry.width & (entry.width - 1u)) == 0u && (entry.height & (entry.height - 1u)) == 0u;
++        const bool tiny = entry.width * entry.height <= 256u || std::min(entry.width, entry.height) < 8u;
++        const bool will_gen_mips = !interface_draw && opt.mips && !tiny && power_of_two &&
++                                   entry.uv_verdict != 2u &&
++                                   (entry.volatile_until == 0u || entry.volatile_until < frames);
++        // vitaGL's glGenerateMipmap maps U5U5U5U1_RGBA to SCE_GXM_TRANSFER_FORMAT_U1U5U5U5_ABGR,
++        // corrupting mip levels >= 1 on 16-bit 5551 textures. Skip 16-bit decode upfront when mipmaps will be built.
++        const bool try_tex16 = settings.tex16_native && !force_32 && tex16_format &&
++                               !entry.ui_candidate && (respecify || entry.mip_levels <= 1u) &&
++                               !(will_gen_mips && entry.state.format == TextureFormat::Rgba5551);
++        if (try_tex16 && decode_texture_16(memory, entry.state, decode_buffer_16)) {
++            const std::size_t texels = static_cast<std::size_t>(entry.width) * entry.height;
++            entry.power_of_two = power_of_two;
++            entry.tiny = tiny;
++            entry.traits = scan_texels_16(decode_buffer_16.data(), decode_buffer_16.size(), entry.state.format);
++            entry.traits_known = true;
++            const bool need_32_for_mips = will_gen_mips && settings.cpu_mips && entry.traits.has_alpha();
++            if (!need_32_for_mips) {
++                GLenum upload_format = GL_RGBA;
++                GLenum upload_type = GL_UNSIGNED_SHORT_4_4_4_4;
++                if (entry.state.format == TextureFormat::Rgba5650) {
++                    upload_format = GL_RGB;
++                    upload_type = GL_UNSIGNED_SHORT_5_6_5;
++                } else if (entry.state.format == TextureFormat::Rgba5551) {
++                    upload_format = GL_RGBA;
++                    upload_type = GL_UNSIGNED_SHORT_5_5_5_1;
++                }
++                if (entry.ui2x || entry.gl_format != upload_format || entry.gl_type != upload_type) respecify = true;
++                entry.ui2x = false;
++                entry.gl_format = upload_format;
++                entry.gl_type = upload_type;
++                if (create || respecify) {
++                    create = true;
++                    entry.mip_levels = 1u;
++                    set_gpu_bytes(entry, static_cast<std::uint64_t>(texels) * 2u, counted);
++                }
++                if (decoded_owner == &entry) decoded_owner = nullptr;
++                bind_texture(entry.id);
++                if ((entry.width & 1u) != 0u) glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
++                if (create) {
++                    glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(upload_format),
++                                 static_cast<GLsizei>(entry.width), static_cast<GLsizei>(entry.height),
++                                 0, upload_format, upload_type, decode_buffer_16.data());
++                    if (glGetError() == GL_OUT_OF_MEMORY) {
++                        evict_textures(true, &entry);
++                        bind_texture(entry.id);
++                        glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(upload_format),
++                                     static_cast<GLsizei>(entry.width), static_cast<GLsizei>(entry.height),
++                                     0, upload_format, upload_type, decode_buffer_16.data());
++                    }
++                } else {
++                    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
++                                    static_cast<GLsizei>(entry.width), static_cast<GLsizei>(entry.height),
++                                    upload_format, upload_type, decode_buffer_16.data());
++                }
++                if ((entry.width & 1u) != 0u) glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
++                ++st().texture_misses;
++                st().texture_upload_bytes += static_cast<std::uint64_t>(texels) * 2u;
++                return true;
++            }
++        }
+         if (!decode_texture(memory, entry.state, decode_buffer)) return false;
+         const bool ui = ui_upscale_texture(entry);   // fills ui_buffer with the 2x picture
+-        if (ui != entry.ui2x) respecify = true;       // the storage changes size
++        if (ui != entry.ui2x || entry.gl_format != GL_RGBA || entry.gl_type != GL_UNSIGNED_BYTE) respecify = true;
+         entry.ui2x = ui;
++        entry.gl_format = GL_RGBA;
++        entry.gl_type = GL_UNSIGNED_BYTE;
+         if (respecify) {
+             create = true;
++            entry.mip_levels = 1u;
+             set_gpu_bytes(entry, static_cast<std::uint64_t>(entry.width) * entry.height * (ui ? 16u : 4u), counted);
+         }
+         const std::uint32_t scale = ui ? 2u : 1u;
+@@ -2287,6 +2394,12 @@ struct GlRenderer::Impl {
+         if (create) {
+             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(entry.width * scale), static_cast<GLsizei>(entry.height * scale),
+                          0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
++            if (glGetError() == GL_OUT_OF_MEMORY) {
++                evict_textures(true, &entry);
++                bind_texture(entry.id);
++                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(entry.width * scale), static_cast<GLsizei>(entry.height * scale),
++                             0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
++            }
+         } else {
+             glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(entry.width * scale), static_cast<GLsizei>(entry.height * scale),
+                             GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+@@ -2474,12 +2587,12 @@ struct GlRenderer::Impl {
+             entry->ui_candidate = interface_draw && ui_shape_suits(state);
+             entry->ui_tried = frames;
+             glGenTextures(1, &entry->id);
+-            if (!decode_into(*entry, memory, true)) {
++            if (!decode_into(*entry, memory, true, interface_draw)) {
+                 glDeleteTextures(1, &entry->id);
+                 return nullptr;
+             }
+             hash_all(data, bytes, entry->phase_hash);
+-            if (!entry->hd.replaced) decoded_owner = entry.get();   // decode_buffer holds this texture's texels (not when the HD pack's texture was uploaded instead)
++            if (!entry->hd.replaced && entry->gl_type == GL_UNSIGNED_BYTE) decoded_owner = entry.get();   // decode_buffer holds this texture's texels (not when HD or 16-bit was uploaded)
+             entry->created = entry->last_check = entry->last_used = frames;
+             entry->list_serial = list_serial;
+             entry->uses = 1u;
+@@ -2497,15 +2610,15 @@ struct GlRenderer::Impl {
+         if (entry.ui_deferred && entry.ui_tried != frames) {
+             entry.ui_tried = frames;
+             flush();   // the batch may be drawing with the original
+-            if (!decode_into(entry, memory, false)) return nullptr;
+-            entry.traits_known = false;
+-            if (!entry.hd.replaced) decoded_owner = &entry;
++            if (!decode_into(entry, memory, false, interface_draw)) return nullptr;
++            if (entry.gl_type == GL_UNSIGNED_BYTE) entry.traits_known = false;
++            if (!entry.hd.replaced && entry.gl_type == GL_UNSIGNED_BYTE) decoded_owner = &entry;
+         }
+         // Its HD replacement was being read by the pack's loader thread, the original drawn meanwhile: it has come.
+         if (entry.hd.pending && hd.ready(entry.hd)) {
+             flush();   // the batch may be drawing with the original
+-            if (!decode_into(entry, memory, false)) return nullptr;
+-            entry.traits_known = false;
++            if (!decode_into(entry, memory, false, interface_draw)) return nullptr;
++            if (entry.gl_type == GL_UNSIGNED_BYTE) entry.traits_known = false;
+             if (decoded_owner == &entry) decoded_owner = nullptr;
+         }
+         bool full = false;
+@@ -2546,12 +2659,12 @@ struct GlRenderer::Impl {
+                 ++st().texture_stale;
+                 entry.volatile_until = frames + kVolatileFrames;
+                 flush();  // the batch may be drawing with the old texels
+-                if (!decode_into(entry, memory, false)) return nullptr;
++                if (!decode_into(entry, memory, false, interface_draw)) return nullptr;
+                 // A texture that changes is not worth a mip chain: the levels above 0 are stale now and stay unused.
+                 entry.mip_levels = 1u;
+                 entry.mips_tried = true;
+-                entry.traits_known = false;
+-                if (!entry.hd.replaced) decoded_owner = &entry;   // an HD replacement was uploaded without decoding
++                if (entry.gl_type == GL_UNSIGNED_BYTE) entry.traits_known = false;
++                if (!entry.hd.replaced && entry.gl_type == GL_UNSIGNED_BYTE) decoded_owner = &entry;   // an HD/16-bit upload did not populate decode_buffer
+             }
+         }
+         return &entry;
+@@ -2586,20 +2699,22 @@ struct GlRenderer::Impl {
+         ++st().texture_evicted;
+     }
+ 
+-    // Past the budget, the least recently used textures go (never a batch's in flight).
+-    void evict_textures() {
+-        if (texture_bytes <= settings.texture_budget) return;
++    // Past the budget (or when `aggressive` is set after a GL OOM), the least recently used textures go
++    // (never a batch's in flight).
++    void evict_textures(bool aggressive = false, const TextureEntry *keep = nullptr) {
++        if (!aggressive && texture_bytes <= settings.texture_budget) return;
+         std::vector<std::pair<std::uint64_t, TextureKey>> order;
+         order.reserve(textures.size());
+         for (const auto &entry : textures) order.emplace_back(entry.second->last_used, entry.first);
+         std::sort(order.begin(), order.end(),
+                   [](const auto &a, const auto &b) { return a.first < b.first; });
+-        const std::uint64_t goal = settings.texture_budget / 10u * 8u;
++        const std::uint64_t goal = aggressive ? (texture_bytes / 2u) : (settings.texture_budget / 10u * 8u);
+         bool any = false;
+         for (const auto &[used, key] : order) {
+             if (texture_bytes <= goal) break;
+             if (used == frames) break;
+             const auto found = textures.find(key);
++            if (found == textures.end() || found->second.get() == keep) continue;
+             destroy_texture(*found->second, false);
+             textures.erase(found);
+             any = true;
+@@ -5182,6 +5297,12 @@ struct GlRenderer::Impl {
+             out.from_target = true;
+             out.from_offscreen_target = (from.stride < 512u);
+             out.opaque = texture.format == TextureFormat::Rgba5650;
++            if (&from == &drawn) {
++                if (!drawn.has_self_sample_history) {
++                    drawn.has_self_sample_history = true;
++                    last_target_ptr_ = nullptr;
++                }
++            }
+             if (&from == &drawn && call.through && !fxaa_done && drawn.stride >= 512u && scene_draws >= kFxaaMinDraws &&
+                 !direct_display_active && can_direct_display(drawn)) {
+                 // Transition to Display FBO 0 BEFORE the feedback-copy check so sampling Target A avoids a synchronous
+@@ -5779,36 +5900,52 @@ struct GlRenderer::Impl {
+             glow_checked_rt = false;
+         }
+         target.last_drawn_frame = frames;
++        bool clear_draw = false;
+         if (call.clear_mode) {
+-            if (settings.clear_sprites) {
+-                if (clear_sprite_batch(call,target)) return;
+-                if (!clear_fallback_logged) {
+-                    std::cerr << "[gl] clear sprite shape/resource unsupported; trying ordinary clear\n";
+-                    clear_fallback_logged=true;
+-                }
++            if (settings.clear_sprites || !settings.use_glclear) {
++                if (clear_sprite_batch(call, target)) return;
++            }
++            if (clear_rectangle(call, memory)) return;
++            if (!clear_fallback_logged) {
++                std::fprintf(stderr,
++                             "[gl] clear sprite shape/resource unsupported (through=%d prim=%u verts=%u compact=%u idx=%u flags=0x%x); executing via GE clear-mode draw\n",
++                             call.through ? 1 : 0, static_cast<unsigned>(call.primitive), static_cast<unsigned>(call.vertices.size()),
++                             call.compact_vertices.empty() ? 0u : 1u, static_cast<unsigned>(call.indices.size()), call.clear_flags);
++                clear_fallback_logged = true;
++            }
++            const bool c_rgb = (call.clear_flags & 1u) != 0u;
++            const bool c_alpha = (call.clear_flags & 2u) != 0u && target.format != 0u;
++            const bool c_depth = (call.clear_flags & 4u) != 0u;
++            if (!c_rgb && !c_alpha && !c_depth) {
++                ++st().clears;
++                return;
+             }
+-            if (!clear_rectangle(call, memory)) ++st().skipped_draws;
+-            return;
++            clear_draw = true;
++            ++st().clears;
+         }
+         if (call.primitive == PrimitiveType::Points) {
+             ++st().skipped_draws;
+             return;
+         }
+         const bool through = call.through;
+-        const bool alpha_enabled = settings.alpha_test && call.alpha_test.enabled;
++        if (!through && !clear_draw && !target.has_3d_draws) {
++            target.has_3d_draws = true;
++            last_target_ptr_ = nullptr;
++        }
++        const bool alpha_enabled = !clear_draw && settings.alpha_test && call.alpha_test.enabled;
+         if (alpha_enabled && call.alpha_test.function == 0u) {
+             ++st().skipped_draws;  // never passes
+             return;
+         }
+         bool alpha_test = alpha_enabled && call.alpha_test.function != 1u;
+-        const bool lit = call.lighting_enabled && settings.lighting && !through;
++        const bool lit = !clear_draw && call.lighting_enabled && settings.lighting && !through;
+         // gl_prep_offload: the block the poster made (null: derive it all here, as before). With gl_prep_verify the block is only compared.
+-        const GlPrep *const prep_block = (settings.prep_offload && call.gl_prep.valid == kGlPrepVersion) ? &call.gl_prep : nullptr;
++        const GlPrep *const prep_block = (!clear_draw && settings.prep_offload && call.gl_prep.valid == kGlPrepVersion) ? &call.gl_prep : nullptr;
+         const GlPrep *const prep = settings.prep_verify ? nullptr : prep_block;
+         const bool prep_check = prep_block != nullptr && settings.prep_verify;
+         std::uint32_t prep_bad = 0u;
+         cur_prep_ = prep;
+-        if (settings.prep_offload) {
++        if (settings.prep_offload && !clear_draw) {
+             if (prep != nullptr) ++prep_used_;
+             else if (!prep_check) ++prep_absent_;
+         }
+@@ -5820,20 +5957,20 @@ struct GlRenderer::Impl {
+                 if (!colour_alpha_range(call, lit, range) || range.low != prep_block->colour_low || range.high != prep_block->colour_high) prep_bad |= 1u << 7u;
+             }
+         }
+-        if (settings.skip_invisible && !lit &&
++        if (!clear_draw && settings.skip_invisible && !lit &&
+             (prep != nullptr && prep->facts_ready != 0u ? prep->frag_alpha_zero != 0u : fragment_alpha_is_0(call)) &&
+             writes_nothing_at_alpha_0(call, alpha_enabled, target)) {
+             ++st().invisible_skipped;
+             ++st().skipped_draws;
+             return;
+         }
+-        const bool fogged = call.fog.enabled && settings.fog && !through;
++        const bool fogged = !clear_draw && call.fog.enabled && settings.fog && !through;
+ 
+         if (prof_live) (void)prof_lap(kPbResolve);
+         prefetch_next_call(1u);
+         TextureBinding binding;
+         bool textured = false;
+-        if (call.texture.enabled) {
++        if (!clear_draw && call.texture.enabled) {
+             textured = resolve_texture(call, memory, target, binding, glow_checked_rt, glow_rt_source);
+             if (!textured) {
+                 ++st().skipped_draws;
+@@ -5862,10 +5999,12 @@ struct GlRenderer::Impl {
+         if (movie_picture) ++st().sharp_draws;
+         if (still_image) ++st().image_draws;
+         // gfx.antialiasing=fxaa and Direct-to-Display: the 3D picture of the display ends where glow composite or HUD begins.
+-        if (!fxaa_done && target.stride >= 512u && (opt.fxaa || opt.aa_auto || can_direct_display(target)))
+-            fxaa_scene_step(target, through, textured && binding.from_target);
+-        else if (direct_fbo0_frame && target.address == direct_display_target && !through && !composite_seen)
+-            ++scene_draws;
++        if (!clear_draw) {
++            if (!fxaa_done && target.stride >= 512u && (opt.fxaa || opt.aa_auto || can_direct_display(target)))
++                fxaa_scene_step(target, through, textured && binding.from_target);
++            else if (direct_fbo0_frame && target.address == direct_display_target && !through && !composite_seen)
++                ++scene_draws;
++        }
+         const bool pixel_lit = lit && opt.pixel_light;
+         if (pixel_lit) ++st().pixel_lit_draws;
+ 
+@@ -5881,7 +6020,19 @@ struct GlRenderer::Impl {
+         const bool direct_flip = direct_display_active && target.address == direct_display_target && glp::caps().window_flip_y;
+         place_view(call.viewport, through, direct_flip, target, state);
+ 
+-        if (prep != nullptr) {
++        if (clear_draw) {
++            // GE CLEARMODE hardware semantics: unconditional depth write when depth bit set,
++            // color/alpha mask from clear_flags, no culling, no blending, no alpha/texture/light/fog.
++            const bool c_rgb = (call.clear_flags & 1u) != 0u;
++            const bool c_alpha = (call.clear_flags & 2u) != 0u && target.format != 0u;
++            const bool c_depth = (call.clear_flags & 4u) != 0u;
++            state.depth_test = c_depth ? 1u : 0u;
++            state.depth_function = GL_ALWAYS;
++            state.depth_write = c_depth ? 1u : 0u;
++            state.cull = 0u;
++            state.front_face = GL_CCW;
++            state.color_mask = (c_rgb ? 7u : 0u) | (c_alpha ? 8u : 0u);
++        } else if (prep != nullptr) {
+             // The words of the block: depth, culling, colour mask (the front face still needs this target's flip).
+             state.depth_test = prep->depth_test;
+             state.depth_function = prep->depth_function;
+@@ -5918,7 +6069,9 @@ struct GlRenderer::Impl {
+         }
+         // Blending.
+         BlendPlan blend;
+-        if (prep != nullptr) {
++        if (clear_draw) {
++            // GE CLEARMODE disables blending completely.
++        } else if (prep != nullptr) {
+             blend.enable = prep->blend_enable != 0u;
+             blend.source = prep->blend_source;
+             blend.destination = prep->blend_destination;
+@@ -5963,6 +6116,11 @@ struct GlRenderer::Impl {
+         state.blend_constant = blend.constant ? 1u : 0u;
+         std::memcpy(state.blend_color, blend.color, sizeof(blend.color));
+         std::memcpy(state.shader_blend, blend.shader, sizeof(blend.shader));
++        // SGX543 HSR MASKFULL fix: promote color_mask 7 (1,1,1,0) -> 15 (1,1,1,1) only when target has no alpha
++        // (Rgba5650, format 0), so RGBA targets never lose destination alpha needed by later DST_ALPHA draws.
++        if (state.color_mask == 7u && target.format == 0u) {
++            state.color_mask = 15u;
++        }
+         // SGX543 TBDR HSR: elide `discard` on depth-write-off additive/alpha-blended particles where alpha == 0 writes
+         // 0 color/alpha delta (0 * src + 1 * dst == dst), no depth, and no stencil.
+         if (alpha_test && settings.alpha_elide && !call.stencil.enabled &&
+@@ -6156,7 +6314,7 @@ struct GlRenderer::Impl {
+ 
+         if (prof_live) (void)prof_lap(kPbGlue);
+         prefetch_next_call(3u);
+-        if (settings.static_vbo && call.static_mesh_key != 0u && !through && state.mode == GL_TRIANGLES) {
++        if (!clear_draw && settings.static_vbo && call.static_mesh_key != 0u && !through && state.mode == GL_TRIANGLES) {
+             if (const StaticVboEntry *static_entry = resolve_or_upload_static_vbo(call, draw_layout)) {
+                 if (batch_open) flush();
+                 if (!environment_valid || ((lit || fogged) && (call.environment_version == 0u || environment_version != call.environment_version)))
+@@ -6205,7 +6363,7 @@ struct GlRenderer::Impl {
+             if (lit || fogged) refresh_environment(call);
+         if (lit && (call.material_version == 0u || material_version != call.material_version)) refresh_material(call);
+ 
+-        const bool use_material_color = !call.has_vertex_color && !call.lighting_enabled;
++        const bool use_material_color = !call.has_vertex_color && (!call.lighting_enabled || clear_draw);
+         const bool was_open = batch_open;
+         if (!merge) {
+             std::memcpy(&batch_state, &state, kDrawStateCompared);
+@@ -6700,6 +6858,7 @@ bool apply_gl_setting(GlSettings &settings, const std::string &name, const std::
+     else if (name == "aa_auto_need_idle_us") settings.aa_auto_need_idle_us = u32;
+     else if (name == "skip_invisible") settings.skip_invisible = flag;
+     else if (name == "ui_upscale") settings.ui_upscale = flag;
++    else if (name == "tex16") settings.tex16_native = flag;
+     else if (name == "easu_branch") { settings.easu_branch = flag; glsl::set_easu_branch(flag); }
+     else if (name == "prewarm") settings.prewarm = flag;
+     else if (name == "variant_dir") settings.variant_dir = value;
+@@ -6766,7 +6925,7 @@ const std::vector<std::string> &gl_setting_names() {
+         "display_scale", "display_scale_percent", "offscreen_scale", "no_blend_color", "through_depth", "texture_check_interval",
+         "writeback", "texture_budget_mb", "stats_every", "timing", "gpu_timing", "prof", "precomp", "fast_state", "prep_offload", "prep_verify", "prep_stream_chunks", "prep_stream_depth", "prep_stream_on_walker", "prep_stream_idx_align", "scratch_buffers", "texture_always_validate", "merge", "null_draw", "fill_test", "specialize", "alpha_elide", "alpha_elide_range", "blend_elide", "alpha_census", "target_precreate", "geometry_target_extent", "warm_check", "vgl_gc_pause_ms", "scene_depth_trim", "scene_mask_skip", "scene_opt", "fxaa_quality", "aa_auto", "scene_scale", "scene_scale_percent", "scene_scale_retry_s", "scene_scale_need_idle_us", "aa_auto_retry_s", "aa_auto_need_idle_us", "aa_auto_budget_ms", "aa_auto_min_frames", "test_slow_ms", "test_slow_from", "test_slow_frames", "skip_invisible", "ui_upscale", "ui_upscale_budget_us", "ui_upscale_max_us", "prewarm", "variant_dir", "compact_vertices", "gpu_skin", "static_vbo", "static_vbo_budget_mb", "static_upload_budget", "hd_release_batch", "vgl_skip_redundant", "depth_bits", "target_textures",
+         "use_glclear", "clear_sprites", "quad_clear", "rect_clamp", "cull", "lighting", "fog", "alpha_test", "blend", "depth_test", "flip_winding",
+-        "trace", "trace_targets", "draw_first", "draw_last", "direct_display", "direct_fbo0", "auto_prefer_msaa", "trilinear", "shader_fp16",
++        "trace", "trace_targets", "draw_first", "draw_last", "direct_display", "direct_fbo0", "auto_prefer_msaa", "trilinear", "shader_fp16", "tex16",
+         "lod_bias", "msaa_override", "glow_mode", "easu_branch", "auto_msaa_samples", "target_budget_mb",
+         "shot_at_s", "shot_dir", "shot_flip"};
+     return names;
+diff --git a/host/gpu/gl/gl_renderer.hpp b/host/gpu/gl/gl_renderer.hpp
+index 2dbc7f4..9d74091 100644
+--- a/host/gpu/gl/gl_renderer.hpp
++++ b/host/gpu/gl/gl_renderer.hpp
+@@ -309,6 +309,9 @@ struct GlSettings {
+     // choices (msaa2, msaa4) are not affected. 4x is the better picture and costs about four times the tile memory and a heavier resolve
+     // (docs/GFX-QUALITY.md); it is not measured on a console, so the default stays 2.
+     std::uint32_t auto_msaa_samples{2u};
++    // Native 16-bit SGX543 uploads (gl_tex16=0/1): upload Rgba5650/5551/4444 directly as 2-bpp GL_UNSIGNED_SHORT_5_6_5 /
++    // 5_5_5_1 / 4_4_4_4 (halving VRAM and texture cache footprint).
++    bool tex16_native{true};
+ };
+ 
+ // Sets one field of GlSettings from a name and a number or on/off word ("1", "0", "on", "off");
+diff --git a/host/gpu/gl/gl_shaders.cpp b/host/gpu/gl/gl_shaders.cpp
+index b92b2a8..ec96582 100644
+--- a/host/gpu/gl/gl_shaders.cpp
++++ b/host/gpu/gl/gl_shaders.cpp
+@@ -119,11 +119,11 @@ const char *const kLightTerm = R"GLSL(
+         if (type > 0.5) {
+             to_light -= world_position;
+             float d2 = dot(to_light, to_light);
+-            float inv_d = inversesqrt(max(d2, 1e-20));
++            float inv_d = inversesqrt(max(d2, 6.2e-5));
+             float light_distance = d2 * inv_d;
+             vec3 k = u_light_attenuation[@I@].xyz;
+-            scale = clamp(1.0 / max(k.x + k.y * light_distance + k.z * d2, 1e-20), 0.0, 1.0);
+-            to_light = d2 > 0.0 ? (to_light * inv_d) : vec3(0.0, 0.0, 1.0);
++            scale = clamp(1.0 / max(k.x + k.y * light_distance + k.z * d2, 6.2e-5), 0.0, 1.0);
++            to_light = d2 > 6.2e-5 ? (to_light * inv_d) : vec3(0.0, 0.0, 1.0);
+         }
+         if (type > 1.5) {
+             float angle = dot(u_light_direction[@I@].xyz, -to_light);
+@@ -136,7 +136,9 @@ const char *const kLightTerm = R"GLSL(
+                 u_light_diffuse[@I@].rgb * diffuse_material * diffuse) * scale;
+         if (kind > 0.5 && kind < 1.5 && n_dot_l >= 0.0) {
+             // The viewer is taken to look down z, as the GE does.
+-            vec3 half_vector = normalize(to_light + vec3(0.0, 0.0, 1.0));
++            vec3 half_sum = to_light + vec3(0.0, 0.0, 1.0);
++            float half_len2 = dot(half_sum, half_sum);
++            vec3 half_vector = half_len2 > 6.2e-5 ? half_sum * inversesqrt(max(half_len2, 6.2e-5)) : vec3(0.0, 0.0, 1.0);
+             specular += u_light_specular[@I@].rgb * specular_material *
+                         pow(max(dot(normal, half_vector), 0.0), power) * scale;
+         }
+@@ -149,11 +151,11 @@ const char *const kLightTerm = R"GLSL(
+ const char *const kLightTermPoint = R"GLSL(
+         to_light -= world_position;
+         float d2 = dot(to_light, to_light);
+-        float inv_d = inversesqrt(max(d2, 1e-20));
++        float inv_d = inversesqrt(max(d2, 6.2e-5));
+         float light_distance = d2 * inv_d;
+         vec3 k = u_light_attenuation[@I@].xyz;
+-        scale = clamp(1.0 / max(k.x + k.y * light_distance + k.z * d2, 1e-20), 0.0, 1.0);
+-        to_light = d2 > 0.0 ? (to_light * inv_d) : vec3(0.0, 0.0, 1.0);
++        scale = clamp(1.0 / max(k.x + k.y * light_distance + k.z * d2, 6.2e-5), 0.0, 1.0);
++        to_light = d2 > 6.2e-5 ? (to_light * inv_d) : vec3(0.0, 0.0, 1.0);
+ )GLSL";
+ const char *const kLightTermSpot = R"GLSL(
+         float angle = dot(u_light_direction[@I@].xyz, -to_light);
+@@ -161,14 +163,18 @@ const char *const kLightTermSpot = R"GLSL(
+ )GLSL";
+ const char *const kLightTermSpecular = R"GLSL(
+         if (kind > 0.5 && kind < 1.5 && n_dot_l >= 0.0) {
+-            vec3 half_vector = normalize(to_light + vec3(0.0, 0.0, 1.0));
++            vec3 half_sum = to_light + vec3(0.0, 0.0, 1.0);
++            float half_len2 = dot(half_sum, half_sum);
++            vec3 half_vector = half_len2 > 6.2e-5 ? half_sum * inversesqrt(max(half_len2, 6.2e-5)) : vec3(0.0, 0.0, 1.0);
+             specular += u_light_specular[@I@].rgb * specular_material *
+                         pow(max(dot(normal, half_vector), 0.0), power) * scale;
+         }
+ )GLSL";
+ const char *const kLightTermSpecularDir = R"GLSL(
+         if (kind > 0.5 && kind < 1.5 && n_dot_l >= 0.0) {
+-            vec3 half_vector = normalize(to_light + vec3(0.0, 0.0, 1.0));
++            vec3 half_sum = to_light + vec3(0.0, 0.0, 1.0);
++            float half_len2 = dot(half_sum, half_sum);
++            vec3 half_vector = half_len2 > 6.2e-5 ? half_sum * inversesqrt(max(half_len2, 6.2e-5)) : vec3(0.0, 0.0, 1.0);
+             specular += u_light_specular[@I@].rgb * specular_material *
+                         pow(max(dot(normal, half_vector), 0.0), power);
+         }
+@@ -257,7 +263,7 @@ void main() {
+     // the GE's normalisation after the transform matters.
+     vec3 world_normal = (u_world * vec4(a_normal, 0.0)).xyz;
+     float length_squared = dot(world_normal, world_normal);
+-    world_normal = length_squared > 0.0 ? world_normal * inversesqrt(length_squared) : vec3(0.0, 0.0, 1.0);
++    world_normal = length_squared > 6.2e-5 ? world_normal * inversesqrt(max(length_squared, 6.2e-5)) : vec3(0.0, 0.0, 1.0);
+ #ifdef LIGHT_VERTEX
+     vec4 lit_color;
+     vec3 lit_specular;
+@@ -370,7 +376,7 @@ void main() {
+     // the GE's normalisation after the transform matters.
+     vec3 world_normal = (u_world * vec4(skin_nrm, 0.0)).xyz;
+     float length_squared = dot(world_normal, world_normal);
+-    world_normal = length_squared > 0.0 ? world_normal * inversesqrt(length_squared) : vec3(0.0, 0.0, 1.0);
++    world_normal = length_squared > 6.2e-5 ? world_normal * inversesqrt(max(length_squared, 6.2e-5)) : vec3(0.0, 0.0, 1.0);
+ #ifdef LIGHT_VERTEX
+     vec4 lit_color;
+     vec3 lit_specular;
+@@ -437,12 +443,12 @@ void main() {
+     vec4 pixel_color;
+     vec3 pixel_specular = vec3(0.0);
+     float pixel_length = dot(v_normal, v_normal);
+-    vec3 pixel_normal = pixel_length > 0.0 ? v_normal * inversesqrt(pixel_length) : vec3(0.0, 0.0, 1.0);
++    vec3 pixel_normal = pixel_length > 6.2e-5 ? v_normal * inversesqrt(max(pixel_length, 6.2e-5)) : vec3(0.0, 0.0, 1.0);
+     light_eval(v_world, pixel_normal, vec4(v_color), pixel_color, pixel_specular);
+     color = HVEC4(pixel_color);
+ #endif
+-#if defined(ALPHATEST) && defined(SPECIALIZED) && (!defined(TEXTURE) || !defined(TEXALPHA) || defined(TEXENV_DECAL))
+-    // Alpha is already final before texture fetch: discard immediately so TBDR punch-through skips texture2D + ALU.
++#if defined(ALPHATEST) && defined(SPECIALIZED) && (!defined(TEXTURE) || (!defined(MIPPED_TEXTURE) && (!defined(TEXALPHA) || defined(TEXENV_DECAL))))
++    // Alpha is already final before texture fetch (and texture is absent or unmipped): discard immediately so TBDR punch-through skips texture2D + ALU.
+     HFLOAT a_lo = u_alpha.z;
+     HFLOAT a_hi = u_alpha.w;
+ #ifdef ATEST_NEVER
+@@ -483,12 +489,14 @@ void main() {
+ #ifdef TEXRGB
+     texel.a = HFLOAT(1.0);
+ #endif
+-#if defined(ALPHATEST) && defined(TEXALPHA) && !defined(TEXENV_DECAL)
+-    // Compute final alpha and discard BEFORE RGB texenv, specular, and fog for earliest TBDR punch-through exit.
++#if defined(ALPHATEST) && ((defined(TEXALPHA) && !defined(TEXENV_DECAL)) || defined(MIPPED_TEXTURE))
++    // Compute final alpha and discard after mipped texture2D (preserving 2x2 quad LOD derivatives) and before RGB texenv/specular/fog.
++#if defined(TEXALPHA) && !defined(TEXENV_DECAL)
+ #ifdef TEXENV_REPLACE
+     color.a = texel.a;
+ #else
+     color.a *= texel.a;
++#endif
+ #endif
+     HFLOAT a_lo = u_alpha.z;
+     HFLOAT a_hi = u_alpha.w;
+@@ -620,7 +628,7 @@ void main() {
+         }
+     }
+ #endif
+-    gl_FragColor = vec4(color);
++    gl_FragColor = vec4(clamp(color, HVEC4(0.0, 0.0, 0.0, 0.0), HVEC4(1.0, 1.0, 1.0, 1.0)));
+ }
+ )GLSL";
+ 
+@@ -650,11 +658,11 @@ const char *const kLightTermPixel = R"GLSL(
+         if (type > HFLOAT(0.5)) {
+             vec3 to_light_fp = u_light_position[@I@].xyz - world_position;
+             float d2 = dot(to_light_fp, to_light_fp);
+-            float inv_d = inversesqrt(max(d2, 1e-20));
++            float inv_d = inversesqrt(max(d2, 6.2e-5));
+             float light_distance = d2 * inv_d;
+             vec3 k = u_light_attenuation[@I@].xyz;
+-            scale = HFLOAT(clamp(1.0 / max(k.x + k.y * light_distance + k.z * d2, 1e-20), 0.0, 1.0));
+-            to_light = d2 > 0.0 ? HVEC3(to_light_fp * inv_d) : HVEC3(0.0, 0.0, 1.0);
++            scale = HFLOAT(clamp(1.0 / max(k.x + k.y * light_distance + k.z * d2, 6.2e-5), 0.0, 1.0));
++            to_light = d2 > 6.2e-5 ? HVEC3(to_light_fp * inv_d) : HVEC3(0.0, 0.0, 1.0);
+         }
+         if (type > HFLOAT(1.5)) {
+             HFLOAT angle = dot(u_light_direction[@I@].xyz, -to_light);
+@@ -666,7 +674,9 @@ const char *const kLightTermPixel = R"GLSL(
+         sum += (u_light_ambient[@I@].rgb * ambient_material.rgb +
+                 u_light_diffuse[@I@].rgb * diffuse_material * diffuse) * scale;
+         if (kind > HFLOAT(0.5) && kind < HFLOAT(1.5) && n_dot_l >= HFLOAT(0.0)) {
+-            HVEC3 half_vector = normalize(to_light + HVEC3(0.0, 0.0, 1.0));
++            HVEC3 half_sum = to_light + HVEC3(0.0, 0.0, 1.0);
++            HFLOAT half_len2 = dot(half_sum, half_sum);
++            HVEC3 half_vector = half_len2 > HFLOAT(6.2e-5) ? half_sum * inversesqrt(max(half_len2, HFLOAT(6.2e-5))) : HVEC3(0.0, 0.0, 1.0);
+             specular += u_light_specular[@I@].rgb * specular_material *
+                         pow(max(dot(normal, half_vector), HFLOAT(0.0)), max(power, HFLOAT(1e-4))) * scale;
+         }
+@@ -676,11 +686,11 @@ const char *const kLightTermPixel = R"GLSL(
+ const char *const kLightTermPointPixel = R"GLSL(
+         vec3 to_light_fp = u_light_position[@I@].xyz - world_position;
+         float d2 = dot(to_light_fp, to_light_fp);
+-        float inv_d = inversesqrt(max(d2, 1e-20));
++        float inv_d = inversesqrt(max(d2, 6.2e-5));
+         float light_distance = d2 * inv_d;
+         vec3 k = u_light_attenuation[@I@].xyz;
+-        scale = HFLOAT(clamp(1.0 / max(k.x + k.y * light_distance + k.z * d2, 1e-20), 0.0, 1.0));
+-        HVEC3 to_light = d2 > 0.0 ? HVEC3(to_light_fp * inv_d) : HVEC3(0.0, 0.0, 1.0);
++        scale = HFLOAT(clamp(1.0 / max(k.x + k.y * light_distance + k.z * d2, 6.2e-5), 0.0, 1.0));
++        HVEC3 to_light = d2 > 6.2e-5 ? HVEC3(to_light_fp * inv_d) : HVEC3(0.0, 0.0, 1.0);
+ )GLSL";
+ 
+ const char *const kLightTermSpotPixel = R"GLSL(
+@@ -690,7 +700,9 @@ const char *const kLightTermSpotPixel = R"GLSL(
+ 
+ const char *const kLightTermSpecularPixel = R"GLSL(
+         if (kind > HFLOAT(0.5) && kind < HFLOAT(1.5) && n_dot_l >= HFLOAT(0.0)) {
+-            HVEC3 half_vector = normalize(to_light + HVEC3(0.0, 0.0, 1.0));
++            HVEC3 half_sum = to_light + HVEC3(0.0, 0.0, 1.0);
++            HFLOAT half_len2 = dot(half_sum, half_sum);
++            HVEC3 half_vector = half_len2 > HFLOAT(6.2e-5) ? half_sum * inversesqrt(max(half_len2, HFLOAT(6.2e-5))) : HVEC3(0.0, 0.0, 1.0);
+             specular += u_light_specular[@I@].rgb * specular_material *
+                         pow(max(dot(normal, half_vector), HFLOAT(0.0)), max(power, HFLOAT(1e-4))) * scale;
+         }
+@@ -698,7 +710,9 @@ const char *const kLightTermSpecularPixel = R"GLSL(
+ 
+ const char *const kLightTermSpecularDirPixel = R"GLSL(
+         if (kind > HFLOAT(0.5) && kind < HFLOAT(1.5) && n_dot_l >= HFLOAT(0.0)) {
+-            HVEC3 half_vector = normalize(to_light + HVEC3(0.0, 0.0, 1.0));
++            HVEC3 half_sum = to_light + HVEC3(0.0, 0.0, 1.0);
++            HFLOAT half_len2 = dot(half_sum, half_sum);
++            HVEC3 half_vector = half_len2 > HFLOAT(6.2e-5) ? half_sum * inversesqrt(max(half_len2, HFLOAT(6.2e-5))) : HVEC3(0.0, 0.0, 1.0);
+             specular += u_light_specular[@I@].rgb * specular_material *
+                         pow(max(dot(normal, half_vector), HFLOAT(0.0)), max(power, HFLOAT(1e-4)));
+         }
+@@ -768,7 +782,7 @@ void main() {
+ #endif
+     vec3 world_normal = (u_world * vec4(a_normal, 0.0)).xyz;
+     float length_squared = dot(world_normal, world_normal);
+-    world_normal = length_squared > 0.0 ? world_normal * inversesqrt(length_squared) : vec3(0.0, 0.0, 1.0);
++    world_normal = length_squared > 6.2e-5 ? world_normal * inversesqrt(max(length_squared, 6.2e-5)) : vec3(0.0, 0.0, 1.0);
+     v_normal = HVEC3(world_normal);
+ #ifdef FOG
+     v_fog = HFLOAT(clamp((dot(u_view_z, vec4(a_position.xyz, 1.0)) + u_fog.x) * u_fog.y, -256.0, 256.0));
+@@ -839,7 +853,7 @@ void main() {
+ #endif
+     vec3 world_normal = (u_world * vec4(skin_nrm, 0.0)).xyz;
+     float length_squared = dot(world_normal, world_normal);
+-    world_normal = length_squared > 0.0 ? world_normal * inversesqrt(length_squared) : vec3(0.0, 0.0, 1.0);
++    world_normal = length_squared > 6.2e-5 ? world_normal * inversesqrt(max(length_squared, 6.2e-5)) : vec3(0.0, 0.0, 1.0);
+     v_normal = HVEC3(world_normal);
+ #ifdef FOG
+     v_fog = HFLOAT(clamp((dot(u_view_z, vec4(skin_pos, 1.0)) + u_fog.x) * u_fog.y, -256.0, 256.0));
+@@ -881,7 +895,7 @@ void main() {
+     HVEC4 color = v_color;
+     color.a = clamp(u_ambient.a * ((u_flags.x > HFLOAT(0.5) && u_flags.y > HFLOAT(0.5)) ? v_color.a : u_material_ambient.a),
+                     HFLOAT(0.0), HFLOAT(1.0));
+-#if defined(ALPHATEST) && defined(SPECIALIZED) && (!defined(TEXTURE) || !defined(TEXALPHA) || defined(TEXENV_DECAL))
++#if defined(ALPHATEST) && defined(SPECIALIZED) && (!defined(TEXTURE) || (!defined(MIPPED_TEXTURE) && (!defined(TEXALPHA) || defined(TEXENV_DECAL))))
+     HFLOAT a_lo = u_alpha.z;
+     HFLOAT a_hi = u_alpha.w;
+ #ifdef ATEST_NEVER
+@@ -912,11 +926,13 @@ void main() {
+ #ifdef TEXRGB
+     texel.a = HFLOAT(1.0);
+ #endif
+-#if defined(ALPHATEST) && defined(TEXALPHA) && !defined(TEXENV_DECAL)
++#if defined(ALPHATEST) && ((defined(TEXALPHA) && !defined(TEXENV_DECAL)) || defined(MIPPED_TEXTURE))
++#if defined(TEXALPHA) && !defined(TEXENV_DECAL)
+ #ifdef TEXENV_REPLACE
+     color.a = texel.a;
+ #else
+     color.a *= texel.a;
++#endif
+ #endif
+     HFLOAT a_lo = u_alpha.z;
+     HFLOAT a_hi = u_alpha.w;
+@@ -976,7 +992,7 @@ void main() {
+     HVEC4 pixel_color;
+     HVEC3 pixel_specular = HVEC3(0.0, 0.0, 0.0);
+     HFLOAT pixel_length = dot(v_normal, v_normal);
+-    HVEC3 pixel_normal = pixel_length > HFLOAT(1e-4) ? v_normal * inversesqrt(pixel_length) : HVEC3(0.0, 0.0, 1.0);
++    HVEC3 pixel_normal = pixel_length > HFLOAT(6.2e-5) ? v_normal * inversesqrt(max(pixel_length, HFLOAT(6.2e-5))) : HVEC3(0.0, 0.0, 1.0);
+     light_eval(
+ #ifdef LIGHT_PIXEL_WORLD
+         v_world,
+@@ -1065,7 +1081,7 @@ void main() {
+         }
+     }
+ #endif
+-    gl_FragColor = vec4(color);
++    gl_FragColor = vec4(clamp(color, HVEC4(0.0, 0.0, 0.0, 0.0), HVEC4(1.0, 1.0, 1.0, 1.0)));
+ }
+ )GLSL";
+ 
+@@ -1711,7 +1727,7 @@ void main() {
+     HFLOAT dark = min(lowest.r, min(lowest.g, lowest.b));
+     HFLOAT bright = max(highest.r, max(highest.g, highest.b));
+     HFLOAT headroom = min(dark, HFLOAT(1.0) - bright);
+-    HFLOAT amplitude = sqrt(clamp(headroom / max(bright, HFLOAT(0.05)), HFLOAT(0.0), HFLOAT(1.0)));
++    HFLOAT amplitude = sqrt(max(clamp(headroom / max(bright, HFLOAT(0.05)), HFLOAT(0.0), HFLOAT(1.0)), HFLOAT(6.2e-5)));
+     HFLOAT weight = amplitude * v_peak;
+     HFLOAT scale = HFLOAT(1.0) / (HFLOAT(1.0) + HFLOAT(4.0) * weight);
+     HVEC3 result = (centre.rgb + (tap_n + tap_w + tap_e + tap_s) * weight) * scale;
+diff --git a/host/gpu/split_renderer.cpp b/host/gpu/split_renderer.cpp
+index bfa3013..44608c2 100644
+--- a/host/gpu/split_renderer.cpp
++++ b/host/gpu/split_renderer.cpp
+@@ -1514,8 +1514,30 @@ void SplitRenderer::upload_frame(std::uint32_t display_address, const std::uint8
+     }
+     if (pixels == nullptr || width == 0u || height == 0u || stride < width) return;
+     if (is_walker_thread() && skip_frame_) return;
+-    // The caller's pixels are only valid during the call: copied.
++    // The caller's pixels are only valid during the call: copied into a 3-slot reusable buffer pool.
+     const std::size_t bytes = static_cast<std::size_t>(stride) * height * 4u;
++    std::uint32_t slot = 0u;
++    bool pooled = false;
++    for (std::uint32_t i = 0u; i < kUploadFrameSlots; ++i) {
++        const std::uint32_t idx = (upload_frame_cursor_ + i) % kUploadFrameSlots;
++        if (!upload_frame_busy_[idx].load(std::memory_order_acquire)) {
++            slot = idx;
++            pooled = true;
++            break;
++        }
++    }
++    if (pooled) {
++        upload_frame_cursor_ = (slot + 1u) % kUploadFrameSlots;
++        auto &buf = upload_frame_pool_[slot];
++        if (buf.size() < bytes) buf.resize(bytes);
++        std::memcpy(buf.data(), pixels, bytes);
++        upload_frame_busy_[slot].store(true, std::memory_order_release);
++        post([this, display_address, width, height, stride, slot] {
++            inner_->upload_frame(display_address, upload_frame_pool_[slot].data(), width, height, stride);
++            upload_frame_busy_[slot].store(false, std::memory_order_release);
++        });
++        return;
++    }
+     post([this, display_address, width, height, stride, copy = std::vector<std::uint8_t>(pixels, pixels + bytes)] {
+         inner_->upload_frame(display_address, copy.data(), width, height, stride);
+     });
+diff --git a/host/gpu/split_renderer.hpp b/host/gpu/split_renderer.hpp
+index b4b3a28..cac824c 100644
+--- a/host/gpu/split_renderer.hpp
++++ b/host/gpu/split_renderer.hpp
+@@ -258,6 +258,12 @@ private:
+     bool skin_stats_on_{false};
+     std::uint32_t skin_max_verts_{255u};
+     skinmerge::Counters skin_c_{};
++
++    // 3-slot reusable pixel buffer pool for upload_frame() to avoid per-frame 522 KiB heap allocations.
++    static constexpr std::uint32_t kUploadFrameSlots = 3u;
++    std::array<std::vector<std::uint8_t>, kUploadFrameSlots> upload_frame_pool_;
++    std::array<std::atomic<bool>, kUploadFrameSlots> upload_frame_busy_{};
++    std::uint32_t upload_frame_cursor_{0u};
+     std::uint64_t skin_report_us_{0u};
+     bool skin_prev_valid_{false};                    // the previous draw was skinned (stats)
+     std::uint64_t skin_prev_state_{0u}, skin_prev_nw_{0u}, skin_prev_bones_{0u};
+diff --git a/host/gpu/texture_decode.cpp b/host/gpu/texture_decode.cpp
+index de791d3..898cd26 100644
+--- a/host/gpu/texture_decode.cpp
++++ b/host/gpu/texture_decode.cpp
+@@ -54,6 +54,30 @@ std::uint32_t expand_4444(std::uint16_t value) {
+     return (a << 24u) | (b << 16u) | (g << 8u) | r;
+ }
+ 
++// Bit-exact PSP 16-bit -> GLES2 16-bit repacking (matches GL_UNSIGNED_SHORT_5_6_5, 5_5_5_1, 4_4_4_4).
++inline std::uint16_t repack_5650(std::uint16_t value) noexcept {
++    const std::uint16_t r = value & 0x001Fu;
++    const std::uint16_t g = (value >> 5u) & 0x003Fu;
++    const std::uint16_t b = (value >> 11u) & 0x001Fu;
++    return static_cast<std::uint16_t>((r << 11u) | (g << 5u) | b);
++}
++
++inline std::uint16_t repack_5551(std::uint16_t value) noexcept {
++    const std::uint16_t r = value & 0x001Fu;
++    const std::uint16_t g = (value >> 5u) & 0x001Fu;
++    const std::uint16_t b = (value >> 10u) & 0x001Fu;
++    const std::uint16_t a = (value >> 15u) & 0x0001u;
++    return static_cast<std::uint16_t>((r << 11u) | (g << 6u) | (b << 1u) | a);
++}
++
++inline std::uint16_t repack_4444(std::uint16_t value) noexcept {
++    const std::uint16_t r = value & 0x000Fu;
++    const std::uint16_t g = (value >> 4u) & 0x000Fu;
++    const std::uint16_t b = (value >> 8u) & 0x000Fu;
++    const std::uint16_t a = (value >> 12u) & 0x000Fu;
++    return static_cast<std::uint16_t>((r << 12u) | (g << 8u) | (b << 4u) | a);
++}
++
+ #if defined(PK_TEX_NEON)
+ // Bit-exact 8-pixel 16-bit -> RGBA8888 expansion matching kChannel5/kChannel6 and * 17.
+ // 5-bit: (v * 1053) >> 7 == (v * 255) / 31 for all v in 0..31.
+@@ -106,6 +130,29 @@ inline void expand_4444_x8(const std::uint8_t *src, std::uint32_t *dst) {
+     vst4_u8(reinterpret_cast<std::uint8_t *>(dst), rgba);
+ }
+ 
++inline void repack_5650_x8(const std::uint8_t *src, std::uint16_t *dst) {
++    const uint16x8_t v = vreinterpretq_u16_u8(vld1q_u8(src));
++    const uint16x8_t r = vshlq_n_u16(v, 11);
++    const uint16x8_t g = vandq_u16(v, vdupq_n_u16(0x07E0u));
++    const uint16x8_t b = vshrq_n_u16(v, 11);
++    vst1q_u16(dst, vorrq_u16(vorrq_u16(r, g), b));
++}
++
++inline void repack_5551_x8(const std::uint8_t *src, std::uint16_t *dst) {
++    const uint16x8_t v = vreinterpretq_u16_u8(vld1q_u8(src));
++    const uint16x8_t r = vshlq_n_u16(v, 11);
++    const uint16x8_t g = vshlq_n_u16(vandq_u16(v, vdupq_n_u16(0x03E0u)), 1);
++    const uint16x8_t b = vshrq_n_u16(vandq_u16(v, vdupq_n_u16(0x7C00u)), 9);
++    const uint16x8_t a = vshrq_n_u16(v, 15);
++    vst1q_u16(dst, vorrq_u16(vorrq_u16(r, g), vorrq_u16(b, a)));
++}
++
++inline void repack_4444_x8(const std::uint8_t *src, std::uint16_t *dst) {
++    const uint8x16_t raw = vld1q_u8(src);
++    const uint8x16_t swapped_nibbles = vorrq_u8(vshlq_n_u8(raw, 4), vshrq_n_u8(raw, 4));
++    vst1q_u8(reinterpret_cast<std::uint8_t *>(dst), vrev16q_u8(swapped_nibbles));
++}
++
+ struct Clut4NeonTables {
+     uint8x8x2_t r;
+     uint8x8x2_t g;
+@@ -1007,6 +1054,122 @@ bool decode_snapshot(TextureSnapshot &snapshot, std::vector<std::uint32_t> &out)
+     return true;
+ }
+ 
++bool decode_texture_16(const GuestMemory &memory, const TextureState &texture, std::vector<std::uint16_t> &out) {
++    if (texture.format != TextureFormat::Rgba5650 && texture.format != TextureFormat::Rgba5551 &&
++        texture.format != TextureFormat::Rgba4444)
++        return false;
++    const std::uint32_t width = texture.width;
++    const std::uint32_t height = texture.height;
++    if (width == 0u || height == 0u || width > 1024u || height > 1024u) return false;
++
++    const std::uint32_t stride_texels = texture.buffer_width != 0u ? texture.buffer_width : width;
++    const std::uint32_t row_bytes = stride_texels * 2u;
++    const std::size_t total = static_cast<std::size_t>(row_bytes) * height;
++    if (total == 0u || !memory.contains(texture.address, total)) return false;
++
++    const std::size_t stored = texture.swizzled ? swizzled_stored_bytes(row_bytes, height) : total;
++    const std::size_t load = stored > total && memory.contains(texture.address, stored) ? stored : total;
++    const std::size_t pixel_count = static_cast<std::size_t>(width) * height;
++    const std::uint16_t black_fill = texture.format == TextureFormat::Rgba5650 ? 0x0000u
++                                   : texture.format == TextureFormat::Rgba5551 ? 0x0001u
++                                                                               : 0x000Fu;
++
++    const auto run_format = [&](auto fn_x8, auto fn_scalar) {
++#if !defined(PK_TEX_NEON)
++        (void)fn_x8;
++#endif
++        const auto repack_row = [&](const std::uint8_t *row, std::uint16_t *dst, std::uint32_t count) {
++            std::uint32_t x = 0u;
++#if defined(PK_TEX_NEON)
++            for (; x + 8u <= count; x += 8u) fn_x8(row + x * 2u, dst + x);
++#endif
++            for (; x < count; ++x)
++                dst[x] = fn_scalar(static_cast<std::uint16_t>(row[x * 2u] | (row[x * 2u + 1u] << 8u)));
++        };
++
++        if (!texture.swizzled) {
++            const std::uint8_t *raw = memory.raw_pointer(texture.address, total);
++            if (raw != nullptr) {
++                if (row_bytes / 2u < width) out.assign(pixel_count, black_fill);
++                else out.resize(pixel_count);
++                for (std::uint32_t y = 0u; y < height; ++y) {
++                    const std::size_t row_off = static_cast<std::size_t>(y) * row_bytes;
++                    const std::uint32_t row_texels =
++                        static_cast<std::uint32_t>(std::min<std::size_t>(width, (total - row_off) / 2u));
++                    repack_row(raw + row_off, out.data() + static_cast<std::size_t>(y) * width, row_texels);
++                }
++                return;
++            }
++        } else if (row_bytes / 2u >= width && load == stored) {
++            const std::uint8_t *raw = memory.raw_pointer(texture.address, stored);
++            if (raw != nullptr) {
++                out.resize(pixel_count);
++                const std::uint32_t block_columns = (row_bytes + 15u) / 16u;
++                const std::uint32_t block_rows = (height + 7u) / 8u;
++                for (std::uint32_t block_row = 0u; block_row < block_rows; ++block_row) {
++                    const std::uint32_t row_limit = std::min<std::uint32_t>(8u, height - block_row * 8u);
++                    for (std::uint32_t block_column = 0u; block_column < block_columns; ++block_column) {
++                        const std::uint32_t first = block_column * 8u;
++                        if (first >= width) continue;
++                        const std::uint8_t *block =
++                            raw + (static_cast<std::size_t>(block_row) * block_columns + block_column) * 128u;
++                        if (block_column + 1u < block_columns || block_row + 1u < block_rows)
++                            __builtin_prefetch(block + 128u, 0, 1);
++                        const std::uint32_t count = std::min<std::uint32_t>(8u, width - first);
++                        for (std::uint32_t row = 0u; row < row_limit; ++row) {
++                            const std::uint32_t y = block_row * 8u + row;
++                            const std::uint8_t *bytes = block + row * 16u;
++                            std::uint16_t *dst = out.data() + static_cast<std::size_t>(y) * width + first;
++#if defined(PK_TEX_NEON)
++                            if (count == 8u) {
++                                fn_x8(bytes, dst);
++                                continue;
++                            }
++#endif
++                            for (std::uint32_t x = 0u; x < count; ++x)
++                                dst[x] = fn_scalar(static_cast<std::uint16_t>(bytes[x * 2u] | (bytes[x * 2u + 1u] << 8u)));
++                        }
++                    }
++                }
++                return;
++            }
++        }
++
++        // General fallback: non-contiguous guest memory (VRAM wrap), truncated swizzle blocks, or buffer_width < width.
++        thread_local std::vector<std::uint8_t> kept;
++        std::vector<std::uint8_t> fresh;
++        std::vector<std::uint8_t> &data = reuse_buffers() ? kept : fresh;
++        data.resize(load);
++        const std::uint8_t *raw = memory.raw_pointer(texture.address, load);
++        if (raw != nullptr) {
++            std::memcpy(data.data(), raw, load);
++        } else {
++            memory.copy_out(texture.address, std::span<std::uint8_t>(data.data(), load));
++        }
++        if (texture.swizzled) unswizzle(data, row_bytes, height);
++
++        out.assign(pixel_count, black_fill);
++        const std::size_t size = data.size();
++        for (std::uint32_t y = 0u; y < height; ++y) {
++            const std::size_t row_off = static_cast<std::size_t>(y) * row_bytes;
++            if (row_off >= size) break;
++            const std::uint32_t count = static_cast<std::uint32_t>(std::min<std::size_t>(width, (size - row_off) / 2u));
++            repack_row(data.data() + row_off, out.data() + static_cast<std::size_t>(y) * width, count);
++        }
++    };
++
++#if defined(PK_TEX_NEON)
++    if (texture.format == TextureFormat::Rgba5650) run_format(repack_5650_x8, repack_5650);
++    else if (texture.format == TextureFormat::Rgba5551) run_format(repack_5551_x8, repack_5551);
++    else run_format(repack_4444_x8, repack_4444);
++#else
++    if (texture.format == TextureFormat::Rgba5650) run_format(nullptr, repack_5650);
++    else if (texture.format == TextureFormat::Rgba5551) run_format(nullptr, repack_5551);
++    else run_format(nullptr, repack_4444);
++#endif
++    return true;
++}
++
+ // Textures up to this size are keyed by all of their contents, larger ones by
+ // one word in every 256 bytes.
+ constexpr std::uint32_t kFullKeyBytes = 64u * 1024u;
+diff --git a/host/gpu/texture_decode.hpp b/host/gpu/texture_decode.hpp
+index 27e5368..1d6999d 100644
+--- a/host/gpu/texture_decode.hpp
++++ b/host/gpu/texture_decode.hpp
+@@ -12,6 +12,12 @@ namespace portablekit::gpu {
+ // and the swizzled layout. Returns false when the texture cannot be read.
+ bool decode_texture(const GuestMemory &memory, const TextureState &texture, std::vector<std::uint32_t> &out);
+ 
++// Unswizzles (if swizzled) and repacks a 16-bit direct-colour PSP texture
++// (Rgba5650 -> GL_UNSIGNED_SHORT_5_6_5, Rgba5551 -> GL_UNSIGNED_SHORT_5_5_5_1,
++// Rgba4444 -> GL_UNSIGNED_SHORT_4_4_4_4) into `out` (`width * height` texels).
++// Returns false for other formats or unreadable memory.
++bool decode_texture_16(const GuestMemory &memory, const TextureState &texture, std::vector<std::uint16_t> &out);
++
+ // What decoding a texture reads from guest memory, copied, so that it can be
+ // decoded on another thread while the game goes on changing memory.
+ struct TextureSnapshot {
+diff --git a/host/hle/hle_io.cpp b/host/hle/hle_io.cpp
+index e82d8ec..3bdc4f7 100644
+--- a/host/hle/hle_io.cpp
++++ b/host/hle/hle_io.cpp
+@@ -769,7 +769,10 @@ void register_async_io(HleRegistrar &hle) {
+         kernel().finish(ctx, collect_async(rt, arg(ctx, 0), arg(ctx, 1)));
+     };
+     hle.add("IoFileMgrForUser", "sceIoWaitAsync", collect);
+-    hle.add("IoFileMgrForUser", "sceIoWaitAsyncCB", collect);
++    hle.add("IoFileMgrForUser", "sceIoWaitAsyncCB", [collect](Runtime &rt, AllegrexContext &ctx) {
++        (void)kernel().deliver_callbacks();
++        collect(rt, ctx);
++    });
+     hle.add("IoFileMgrForUser", "sceIoPollAsync", collect);
+     // (fd, poll, res): the same whether it would wait or poll.
+     hle.add("IoFileMgrForUser", "sceIoGetAsyncStat", [](Runtime &rt, AllegrexContext &ctx) {
+@@ -1217,7 +1220,10 @@ void register_io(HleRegistrar &hle, const std::filesystem::path &disc_image, con
+     const auto wait_drive = [](Runtime &, AllegrexContext &ctx) {
+         kernel().finish(ctx, (drive_status() & arg(ctx, 0)) != 0u ? 0u : error::kWaitTimeout);
+     };
+-    hle.add("sceUmdUser", "sceUmdWaitDriveStatCB", wait_drive);
++    hle.add("sceUmdUser", "sceUmdWaitDriveStatCB", [wait_drive](Runtime &rt, AllegrexContext &ctx) {
++        (void)kernel().deliver_callbacks();
++        wait_drive(rt, ctx);
++    });
+     hle.add("sceUmdUser", "sceUmdWaitDriveStat", wait_drive);
+     // (stat, timeout in microseconds): the same, the timeout never reached.
+     hle.add("sceUmdUser", "sceUmdWaitDriveStatWithTimer", wait_drive);
+diff --git a/host/hle/hle_media.cpp b/host/hle/hle_media.cpp
+index 8fdd250..cc5e69b 100644
+--- a/host/hle/hle_media.cpp
++++ b/host/hle/hle_media.cpp
+@@ -1677,13 +1677,16 @@ void register_vblank_waits(HleRegistrar &hle) {
+         kernel().block(ctx, wait, 0u);
+     };
+     hle.add("sceDisplay", "sceDisplayWaitVblankStart", wait_for_vblank);
+-    // The CB forms also run the thread's pending callbacks. The kernel runs
+-    // them at the next scheduling point either way, so they wait the same.
+-    hle.add("sceDisplay", "sceDisplayWaitVblankStartCB", wait_for_vblank);
++    // The CB forms also run the thread's pending callbacks before waiting.
++    hle.add("sceDisplay", "sceDisplayWaitVblankStartCB", [wait_for_vblank](Runtime &rt, AllegrexContext &ctx) {
++        (void)kernel().deliver_callbacks();
++        wait_for_vblank(rt, ctx);
++    });
+     // MultiCB waits for that many vblanks: the wait's object counts them
+     // down (Kernel::on_vblank). Tenkawa waits two at a time while it loads a
+     // fight.
+     hle.add("sceDisplay", "sceDisplayWaitVblankStartMultiCB", [](Runtime &, AllegrexContext &ctx) {
++        (void)kernel().deliver_callbacks();
+         trace_pacing("sceDisplayWaitVblankStartMultiCB", arg(ctx, 0));
+         WaitState wait{};
+         wait.type = WaitType::VBlank;
+diff --git a/host/hle/hle_threadman.cpp b/host/hle/hle_threadman.cpp
+index 3a52fcc..2f81da1 100644
+--- a/host/hle/hle_threadman.cpp
++++ b/host/hle/hle_threadman.cpp
+@@ -103,7 +103,10 @@ void register_threads(HleRegistrar &hle) {
+         });
+     };
+     hle.add("ThreadManForUser", "sceKernelWaitThreadEnd", wait_thread_end);
+-    hle.add("ThreadManForUser", "sceKernelWaitThreadEndCB", wait_thread_end);
++    hle.add("ThreadManForUser", "sceKernelWaitThreadEndCB", [wait_thread_end](Runtime &rt, AllegrexContext &ctx) {
++        (void)kernel().deliver_callbacks();
++        wait_thread_end(rt, ctx);
++    });
+ 
+     // The *CB variants run the thread's notified callbacks before waiting.
+     const auto sleep_cb = [](Runtime &, AllegrexContext &ctx) {
+diff --git a/host/movie/avc_decoder.cpp b/host/movie/avc_decoder.cpp
+index c7ae6ef..b71700f 100644
+--- a/host/movie/avc_decoder.cpp
++++ b/host/movie/avc_decoder.cpp
+@@ -6,14 +6,21 @@
+ 
+ #include <atomic>
+ #include <chrono>
++#if !defined(__vita__)
+ #include <condition_variable>
++#endif
+ #include <cstring>
+ #include <ctime>
++#include <deque>
+ #include <mutex>
+ #include <string>
+ #include <thread>
+ #include "perf/fast_clock.hpp"
+ 
++#if defined(__vita__)
++#include <psp2/kernel/threadmgr.h>
++#endif
++
+ #if defined(PORTABLEKIT_HAS_FFMPEG)
+ extern "C" {
+ #include <libavcodec/avcodec.h>
+@@ -25,6 +32,37 @@ namespace portablekit::movie {
+ 
+ namespace {
+ 
++#if defined(__vita__)
++// Native Vita event flag so sceKernelCreateThread workers never touch std::condition_variable.
++struct DefaultEvent {
++    SceUID evf{-1};
++};
++void *default_event_create() {
++    auto *e = new DefaultEvent();
++    e->evf = sceKernelCreateEventFlag("pk_avc_ev", SCE_EVENT_WAITMULTIPLE, 0u, nullptr);
++    return e;
++}
++void default_event_destroy(void *event) {
++    auto *e = static_cast<DefaultEvent *>(event);
++    if (e->evf >= 0) sceKernelDeleteEventFlag(e->evf);
++    delete e;
++}
++void default_event_wait(void *event, std::uint64_t timeout_us) {
++    auto *e = static_cast<DefaultEvent *>(event);
++    if (e->evf < 0) {
++        const SceUInt delay = timeout_us > 0u && timeout_us < 1000u ? static_cast<SceUInt>(timeout_us) : 1000u;
++        sceKernelDelayThread(delay);
++        return;
++    }
++    SceUInt timeout = timeout_us > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<SceUInt>(timeout_us);
++    sceKernelWaitEventFlag(e->evf, 1u, SCE_EVENT_WAITOR | SCE_EVENT_WAITCLEAR, nullptr,
++                           timeout_us != 0u ? &timeout : nullptr);
++}
++void default_event_signal(void *event) {
++    auto *e = static_cast<DefaultEvent *>(event);
++    if (e->evf >= 0) sceKernelSetEventFlag(e->evf, 1u);
++}
++#else
+ // The default thread and event: std::thread and a condition variable.
+ struct DefaultEvent {
+     std::mutex mutex;
+@@ -47,6 +85,7 @@ void default_event_signal(void *event) {
+     }
+     e->wake.notify_all();
+ }
++#endif
+ struct DefaultThread {
+     std::thread thread;
+ };
+@@ -182,6 +221,9 @@ struct AvcDecoder::Impl {
+     std::unique_ptr<HwAvcBackend> hw;
+     bool need_sync{};                          // FFmpeg took over mid-stream: it starts at the next IDR
+     int verify_left{};                         // units still to be decoded by both, to compare (first movie of the process)
++    static constexpr std::size_t kMaxVerifyQueue = 6u;
++    std::deque<Picture> hw_verify_q_;
++    std::deque<Picture> sw_verify_q_;
+     std::vector<std::uint8_t> param_sets;      // the last SPS + PPS seen, for a switch in mid-stream
+     struct Stats {
+         unsigned units{}, pictures{};
+@@ -252,6 +294,8 @@ struct AvcDecoder::Impl {
+         draining = false;
+         need_sync = false;
+         verify_left = 0;
++        hw_verify_q_.clear();
++        sw_verify_q_.clear();
+         param_sets.clear();
+     }
+ 
+@@ -373,7 +417,7 @@ struct Spare {
+ };
+ std::mutex g_spare_mutex;
+ Spare g_spare;                    // an opened context waiting for the next open()
+-bool g_spare_building = false;    // the helper thread is opening one
++std::atomic<bool> g_spare_building{false};    // the helper thread is opening one
+ void *g_spare_thread = nullptr;   // its handle (joined by whoever needs the result, or by the next prewarm)
+ std::atomic<std::uint64_t> g_last_open_us{0};
+ 
+@@ -408,9 +452,11 @@ bool open_context(Spare &s) {
+ void spare_main(void *) {
+     Spare s;
+     const bool ok = open_context(s);
+-    std::lock_guard<std::mutex> lock(g_spare_mutex);
+-    if (ok) g_spare = s;
+-    g_spare_building = false;
++    {
++        std::lock_guard<std::mutex> lock(g_spare_mutex);
++        if (ok) g_spare = s;
++    }
++    g_spare_building.store(false, std::memory_order_release);
+ }
+ } // namespace
+ 
+@@ -461,6 +507,8 @@ void AvcDecoder::Impl::switch_to_software(bool dead, const char *why) {
+     if (dead) g_hw_dead.store(true, std::memory_order_relaxed);
+     need_sync = true;
+     verify_left = 0;
++    hw_verify_q_.clear();
++    sw_verify_q_.clear();
+     (void)ensure_sw();
+ }
+ 
+@@ -495,38 +543,55 @@ bool AvcDecoder::Impl::verify_step(std::span<const std::uint8_t> unit, bool hw_p
+     --verify_left;
+     if (!ensure_sw()) {
+         verify_left = 0;
++        hw_verify_q_.clear();
++        sw_verify_q_.clear();
+         g_hw_verified.store(true);
+         bench::out("[movie] hwdec: self-check skipped (FFmpeg did not open)\n");
+         return hw_produced;
+     }
++    if (hw_produced && hw_verify_q_.size() < kMaxVerifyQueue) {
++        hw_verify_q_.push_back(picture);
++    }
+     Picture sw;
+-    const bool sw_produced = decode_raw(unit, sw);
++    if (decode_raw(unit, sw) && sw_verify_q_.size() < kMaxVerifyQueue) {
++        sw_verify_q_.push_back(std::move(sw));
++    }
+     bool conclusive = false;
+-    if (hw_produced && sw_produced) {
+-        const double luma = mean_abs_diff(picture.y, sw.y);
+-        const double cb = mean_abs_diff(picture.cb, sw.cb), cr = mean_abs_diff(picture.cr, sw.cr);
+-        if (picture.width != sw.width || picture.height != sw.height || luma > 3.0) {
+-            bench::out("[movie] hwdec: self-check FAILED: hardware %ux%u vs FFmpeg %ux%u, luma mean error %.2f\n", picture.width, picture.height, sw.width,
+-                       sw.height, luma);
++    while (!hw_verify_q_.empty() && !sw_verify_q_.empty()) {
++        Picture hw_pic = std::move(hw_verify_q_.front());
++        hw_verify_q_.pop_front();
++        Picture sw_pic = std::move(sw_verify_q_.front());
++        sw_verify_q_.pop_front();
++
++        const double luma = mean_abs_diff(hw_pic.y, sw_pic.y);
++        const double cb = mean_abs_diff(hw_pic.cb, sw_pic.cb), cr = mean_abs_diff(hw_pic.cr, sw_pic.cr);
++        if (hw_pic.width != sw_pic.width || hw_pic.height != sw_pic.height || luma > 3.0) {
++            bench::out("[movie] hwdec: self-check FAILED: hardware %ux%u vs FFmpeg %ux%u, luma mean error %.2f\n",
++                       hw_pic.width, hw_pic.height, sw_pic.width, sw_pic.height, luma);
+             hw.reset();
+             g_hw_dead.store(true);
+             g_hw_verified.store(true);
+             need_sync = false;     // FFmpeg has decoded every unit since the first
+             verify_left = 0;
+-            picture = std::move(sw);
++            hw_verify_q_.clear();
++            sw_verify_q_.clear();
++            picture = std::move(sw_pic);
+             return true;
+         }
+-        const bool informative = mean_abs_dev_from(sw.cb, 128) + mean_abs_dev_from(sw.cr, 128) > 4.0;
++        const bool informative = mean_abs_dev_from(sw_pic.cb, 128) + mean_abs_dev_from(sw_pic.cr, 128) > 4.0;
+         if (informative) {
+-            const double sb = mean_abs_diff(picture.cb, sw.cr), sr = mean_abs_diff(picture.cr, sw.cb);
++            const double sb = mean_abs_diff(hw_pic.cb, sw_pic.cr), sr = mean_abs_diff(hw_pic.cr, sw_pic.cb);
+             if (cb <= 3.0 && cr <= 3.0) {
+-                bench::out("[movie] hwdec: self-check ok (luma error %.2f, chroma %.2f/%.2f, %ux%u)\n", luma, cb, cr, sw.width, sw.height);
++                bench::out("[movie] hwdec: self-check ok (luma error %.2f, chroma %.2f/%.2f, %ux%u)\n",
++                           luma, cb, cr, sw_pic.width, sw_pic.height);
+                 conclusive = true;
++                break;
+             } else if (sb <= 3.0 && sr <= 3.0) {
+                 bench::out("[movie] hwdec: self-check: the decoder's chroma planes are the other way round; swapping them from now on\n");
+                 hw->set_swap_chroma(true);
+-                std::swap(picture.cb, picture.cr);
++                if (hw_produced) std::swap(picture.cb, picture.cr);
+                 conclusive = true;
++                break;
+             } else {
+                 bench::out("[movie] hwdec: self-check FAILED: chroma error %.2f/%.2f (swapped %.2f/%.2f)\n", cb, cr, sb, sr);
+                 hw.reset();
+@@ -534,7 +599,9 @@ bool AvcDecoder::Impl::verify_step(std::span<const std::uint8_t> unit, bool hw_p
+                 g_hw_verified.store(true);
+                 need_sync = false;
+                 verify_left = 0;
+-                picture = std::move(sw);
++                hw_verify_q_.clear();
++                sw_verify_q_.clear();
++                picture = std::move(sw_pic);
+                 return true;
+             }
+         }
+@@ -547,6 +614,8 @@ bool AvcDecoder::Impl::verify_step(std::span<const std::uint8_t> unit, bool hw_p
+         bench::out("[movie] hwdec: self-check ended without a chroma verdict (flat pictures)\n");
+     }
+     if (verify_left == 0) {
++        hw_verify_q_.clear();
++        sw_verify_q_.clear();
+         free_sw();
+         need_sync = false;
+     }
+@@ -564,16 +633,19 @@ void AvcDecoder::prewarm() {
+     void *old = nullptr;
+     {
+         std::lock_guard<std::mutex> lock(g_spare_mutex);
+-        if (g_spare.context != nullptr || g_spare_building) return;
+-        g_spare_building = true;
++        if (g_spare.context != nullptr || g_spare_building.load(std::memory_order_acquire)) return;
++        g_spare_building.store(true, std::memory_order_release);
+         old = g_spare_thread;
+         g_spare_thread = nullptr;
+     }
+     if (old != nullptr) p.thread_join(old);   // a finished helper: only frees its handle
+     void *handle = p.thread_start(&spare_main, nullptr, "movie-warm", p.core, 256u * 1024u);
+-    std::lock_guard<std::mutex> lock(g_spare_mutex);
+-    g_spare_thread = handle;
+-    if (handle == nullptr) g_spare_building = false;
++    const bool failed = (handle == nullptr);
++    {
++        std::lock_guard<std::mutex> lock(g_spare_mutex);
++        g_spare_thread = handle;
++    }
++    if (failed) g_spare_building.store(false, std::memory_order_release);
+ }
+ 
+ double AvcDecoder::last_open_ms() noexcept { return static_cast<double>(g_last_open_us.load(std::memory_order_relaxed)) / 1000.0; }
+@@ -594,10 +666,17 @@ bool AvcDecoder::open() {
+         }
+     }
+     // Adopt the pre-opened context; when the helper is still opening it, waiting for it is no slower than opening one here.
++    while (g_spare_building.load(std::memory_order_acquire)) {
++#if defined(__vita__)
++        sceKernelDelayThread(1000);
++#else
++        std::this_thread::sleep_for(std::chrono::milliseconds(1));
++#endif
++    }
+     void *pending = nullptr;
+     {
+         std::lock_guard<std::mutex> lock(g_spare_mutex);
+-        if (g_spare_building && g_spare_thread != nullptr) {
++        if (g_spare_thread != nullptr) {
+             pending = g_spare_thread;
+             g_spare_thread = nullptr;
+         }
+@@ -675,7 +754,9 @@ void AvcDecoder::reset() {
+         impl.collect(discard);
+     }
+     if (impl.hw) impl.hw->reset();
+-    else if (impl.context != nullptr) avcodec_flush_buffers(impl.context);
++    if (impl.context != nullptr) avcodec_flush_buffers(impl.context);
++    impl.hw_verify_q_.clear();
++    impl.sw_verify_q_.clear();
+     impl.draining = false;
+ }
+ 
+diff --git a/host/settings/port_settings.cpp b/host/settings/port_settings.cpp
+index f058bb8..b36f053 100644
+--- a/host/settings/port_settings.cpp
++++ b/host/settings/port_settings.cpp
+@@ -109,7 +109,7 @@ const KeyInfo kTable[kKeyCount] = {
+     // Controls. The game only reads PSP buttons: the platform's pad code moves the Vita's buttons onto them (the left stick is
+     // the PSP's analog nub in both layouts). Nothing here costs frame time.
+     {Key::ControlsLayout, "controls.layout", Page::Controls, "Button layout",
+-     "Modern: twin-stick, R1 fire, L1 lock. Classic.", 2, 0,
++     "Modern: twin-stick, R fire, L viral. Classic.", 2, 0,
+      {"modern", "classic"}, {"Modern", "Classic"}, {N, N}, 0, false},
+     // The right stick, for a game with a control scheme (GameProfile::controls); the scheme names the choices.
+     {Key::ControlsRightStick, "controls.right_stick", Page::Controls, "Right stick",
+@@ -130,10 +130,10 @@ const KeyInfo kTable[kKeyCount] = {
+      "Radial deadzone for both analog sticks.", 4, 1,
+      {"5", "10", "15", "20"}, {"5%", "10%", "15%", "20%"}, {N, N, N, N}, 0, false},
+     {Key::ControlsRearTouch, "controls.rear_touch", Page::Controls, "Rear touch actions",
+-     "Vita back pad: Right Viral Gun, Left Boost.", 2, 0,
++     "Vita back pad: Right Lock-On, Left Boost.", 2, 0,
+      {"on", "off"}, {"On", "Off"}, {N, N}, 0, false},
+-    {Key::ControlsSwapTriggers, "controls.swap_triggers", Page::Controls, "Swap L1/R1 & L2/R2",
+-     "PSTV/DS4: swap shoulder and trigger buttons.", 2, 0,
++    {Key::ControlsSwapTriggers, "controls.swap_triggers", Page::Controls, "Swap triggers",
++     "Swap R/L (Vita), or L1/R1 & L2/R2 (DS4/PSTV).", 2, 0,
+      {"off", "on"}, {"Off", "On"}, {N, N}, 0, false},
+     // The next three take their choices from the game's control scheme (apply_scheme below); these entries are only the shape.
+     {Key::ControlsLeftTrigger, "controls.left_trigger", Page::Controls, "L2 / rear left",
+diff --git a/include/psprecomp/fast_inflate.hpp b/include/psprecomp/fast_inflate.hpp
+index ccfb4d8..970a97e 100644
+--- a/include/psprecomp/fast_inflate.hpp
++++ b/include/psprecomp/fast_inflate.hpp
+@@ -179,6 +179,7 @@ inline const Codes &fixed_dist() {
+     int bc = 0;  // may go negative only transiently at the very end of input (=> Truncated)
+ 
+     auto refill = [&]() {
++        if (bc >= kTop) return;
+         if (pend - p >= static_cast<std::ptrdiff_t>(sizeof(Word))) {
+             Word w;
+             std::memcpy(&w, p, sizeof(Word));
+@@ -332,7 +333,8 @@ inline const Codes &fixed_dist() {
+             std::uint32_t length = kLenBase[sym] + static_cast<std::uint32_t>(bb & ((1u << lx) - 1u));
+             bb >>= lx;
+             bc -= static_cast<int>(lx);
+-            if constexpr (kTop < 48) refill();  // distance code + extra needs up to 28 bits
++            if (bc < 0) return fail(Status::Truncated);
++            if constexpr (kTop < 48) refill();  // distance code alone needs up to 15 bits (24 >= 15)
+ 
+             e = dist->fast[bb & kFastMask];
+             if (e) {
+@@ -345,7 +347,9 @@ inline const Codes &fixed_dist() {
+             }
+             bb >>= used;
+             bc -= static_cast<int>(used);
++            if (bc < 0) return fail(Status::Truncated);
+             if (sym >= 30) return fail(Status::Invalid);
++            if constexpr (kTop < 48) refill();  // extra distance bits need up to 13 bits (24 >= 13)
+             const unsigned dx = kDistExtra[sym];
+             const std::uint32_t d = kDistBase[sym] + static_cast<std::uint32_t>(bb & ((1u << dx) - 1u));
+             bb >>= dx;
+diff --git a/src/arm_aot.cpp b/src/arm_aot.cpp
+index ff9dab9..fb06e41 100644
+--- a/src/arm_aot.cpp
++++ b/src/arm_aot.cpp
+@@ -557,10 +557,22 @@ public:
+         reset();
+     }
+ 
++    [[nodiscard]] std::uint8_t pinned_dirty() const noexcept { return pinned_dirty_; }
++    void set_pinned_dirty(std::uint8_t d) noexcept { pinned_dirty_ = d; }
++    void mark_all_pinned_dirty() noexcept {
++        for (std::uint8_t k = 0u; k < num_pinned_; ++k) {
++            if (pinned_[k].kind == SlotKind::GprVal &&
++                (pinned_[k].is_written || (pinned_[k].mips_reg >= 4u && pinned_[k].mips_reg <= 7u))) {
++                pinned_dirty_ = static_cast<std::uint8_t>(pinned_dirty_ | (1u << k));
++            }
++        }
++    }
++
+     void clear_pinned() noexcept {
+         for (auto &p : pinned_) p = PinnedSlot{};
+         num_pinned_ = 0u;
+         pinned_arm_mask_ = 0u;
++        pinned_dirty_ = 0u;
+         pinned_gpr_idx_.fill(-1);
+         pinned_hb_idx_.fill(-1);
+     }
+@@ -601,12 +613,16 @@ public:
+     }
+ 
+     void emit_load_pinned_at_entry(std::uint8_t valid_entry_args_mask) {
++        pinned_dirty_ = 0u;
+         for (std::uint8_t k = 0u; k < num_pinned_; ++k) {
+             const auto &p = pinned_[k];
+             if (p.kind != SlotKind::GprVal) continue;
+             if (p.mips_reg >= 4u && p.mips_reg <= 7u &&
+                 (valid_entry_args_mask & (1u << (p.mips_reg - 4u))) != 0u) {
+                 e_.mov(p.arm_reg, static_cast<Reg>(p.mips_reg - 4u));
++                // Value arrived in ARM r0..r3 only (not yet stored in g_cpu.gpr[]), so it is dirty
++                // relative to g_cpu.gpr[] and must be synced before any call/reload!
++                pinned_dirty_ = static_cast<std::uint8_t>(pinned_dirty_ | (1u << k));
+             } else {
+                 e_.ldr_imm(p.arm_reg, kRegCpu, kOffGpr + static_cast<std::int32_t>(p.mips_reg) * 4);
+             }
+@@ -651,7 +667,8 @@ public:
+         materialize_all_pinned_consts();
+         for (std::uint8_t k = 0u; k < num_pinned_; ++k) {
+             const auto &p = pinned_[k];
+-            if (p.kind == SlotKind::GprVal && p.is_written &&
++            if (p.kind == SlotKind::GprVal &&
++                (pinned_dirty_ & (1u << k)) != 0u &&
+                 (skip_mips_mask & (1u << p.mips_reg)) == 0u) {
+                 e_.str_imm(p.arm_reg, kRegCpu, kOffGpr + static_cast<std::int32_t>(p.mips_reg) * 4);
+             }
+@@ -663,6 +680,7 @@ public:
+             const auto &p = pinned_[k];
+             if (p.kind == SlotKind::GprVal) {
+                 e_.ldr_imm(p.arm_reg, kRegCpu, kOffGpr + static_cast<std::int32_t>(p.mips_reg) * 4);
++                pinned_dirty_ = static_cast<std::uint8_t>(pinned_dirty_ & ~(1u << k));
+             }
+         }
+         for (std::uint8_t k = 0u; k < num_pinned_; ++k) {
+@@ -686,6 +704,7 @@ public:
+         if (dst != src_arm) {
+             e_.mov(dst, src_arm);
+         }
++        pinned_dirty_ = static_cast<std::uint8_t>(pinned_dirty_ | (1u << pidx));
+         on_reg_written(mips_reg);
+     }
+ 
+@@ -815,6 +834,7 @@ public:
+             is_const_[mips_reg] = true;
+             const_val_[mips_reg] = val;
+             const_dirty_[mips_reg] = true;
++            pinned_dirty_ = static_cast<std::uint8_t>(pinned_dirty_ | (1u << pinned_gpr_idx_[mips_reg]));
+             return;
+         }
+         const std::int8_t arm = mips_to_arm_[mips_reg];
+@@ -895,6 +915,7 @@ public:
+             }
+             is_const_[mips_reg] = false;
+             const_dirty_[mips_reg] = false;
++            pinned_dirty_ = static_cast<std::uint8_t>(pinned_dirty_ | (1u << pinned_gpr_idx_[mips_reg]));
+             return pinned_[static_cast<std::size_t>(pinned_gpr_idx_[mips_reg])].arm_reg;
+         }
+         const std::int8_t existing = mips_to_arm_[mips_reg];
+@@ -1029,6 +1050,7 @@ public:
+         std::array<bool, 32> const_dirty{};
+         std::array<std::uint32_t, 32> const_val{};
+         bool any_host_base_off{false};
++        std::uint8_t pinned_dirty{0u};
+         std::uint32_t tick{0};
+     };
+ 
+@@ -1052,6 +1074,7 @@ public:
+         s.const_dirty = const_dirty_;
+         s.const_val = const_val_;
+         s.any_host_base_off = any_host_base_off_;
++        s.pinned_dirty = pinned_dirty_;
+         s.tick = tick_;
+         return s;
+     }
+@@ -1064,6 +1087,7 @@ public:
+         const_dirty_ = s.const_dirty;
+         const_val_ = s.const_val;
+         any_host_base_off_ = s.any_host_base_off;
++        pinned_dirty_ = s.pinned_dirty;
+         tick_ = s.tick;
+         locked_mask_ = 0u;
+     }
+@@ -1074,6 +1098,12 @@ public:
+         const std::uint8_t keep_locked = locked_mask_;
+         reset();
+         Snapshot s = snapshot();
++        for (std::uint8_t k = 0u; k < num_pinned_; ++k) {
++            if (pinned_[k].kind == SlotKind::GprVal &&
++                (pinned_[k].is_written || (pinned_[k].mips_reg >= 4u && pinned_[k].mips_reg <= 7u))) {
++                s.pinned_dirty = static_cast<std::uint8_t>(s.pinned_dirty | (1u << k));
++            }
++        }
+         restore(keep);
+         locked_mask_ = keep_locked;
+         return s;
+@@ -1102,6 +1132,7 @@ public:
+                 r.const_val[m] = a.const_val[m];
+             }
+         }
++        r.pinned_dirty = static_cast<std::uint8_t>(a.pinned_dirty | b.pinned_dirty);
+         r.tick = std::max(a.tick, b.tick);
+         return r;
+     }
+@@ -1308,6 +1339,13 @@ public:
+         }
+         if (sync_pinned) {
+             sync_pinned_to_cpu(dead_mask);
++            for (std::uint8_t k = 0u; k < num_pinned_; ++k) {
++                const auto &p = pinned_[k];
++                if (p.kind == SlotKind::GprVal &&
++                    (dead_mask & (1u << p.mips_reg)) == 0u) {
++                    pinned_dirty_ = static_cast<std::uint8_t>(pinned_dirty_ & ~(1u << k));
++                }
++            }
+         }
+ 
+         // Parallel move for needed $a0..$a3 -> r0..r3 (reads from pinned r4..r7 without clobbering them!)
+@@ -1440,6 +1478,7 @@ private:
+     std::array<PinnedSlot, 4> pinned_{};
+     std::uint8_t num_pinned_{0};
+     std::uint8_t pinned_arm_mask_{0};
++    std::uint8_t pinned_dirty_{0};
+     std::array<std::int8_t, 32> pinned_gpr_idx_{};
+     std::array<std::int8_t, 32> pinned_hb_idx_{};
+ 
+@@ -2133,6 +2172,7 @@ private:
+             ++g_cf_counters[0];
+         } else {
+             cache_.reset();
++            cache_.mark_all_pinned_dirty();
+             ++g_cf_counters[1];
+         }
+     }
+@@ -2603,6 +2643,7 @@ private:
+         }
+         if (const auto fit = ctx_.func_labels.find(target_pc); fit != ctx_.func_labels.end()) {
+             const FuncSummary callee_sum = ctx_.summary_of(target_pc);
++            const std::uint8_t saved_pinned_dirty = cache_.pinned_dirty();
+             Label skip;
+             if (jcond != Cond::AL) ctx_.e.b(skip, invert_cond(jcond));
+             cache_.sync_pinned_to_cpu(0u);
+@@ -2622,15 +2663,50 @@ private:
+                     ctx_.e.str_imm(Reg::R1, kRegCpu, kOffGpr + 3 * 4);
+                 }
+                 cache_.reload_pinned_from_cpu();
++                vfpu_pfx_.set_unknown();
+             } else {
+                 if (needs_lr_save_) {
+                     ctx_.e.pop(reg_bit(Reg::R12) | reg_bit(Reg::LR));
+                 }
+                 ctx_.e.b(fit->second);
+             }
+-            if (jcond != Cond::AL) ctx_.e.bind(skip);
++            if (jcond != Cond::AL) {
++                ctx_.e.bind(skip);
++                cache_.set_pinned_dirty(saved_pinned_dirty);
++            }
+             return;
+         }
++        // External fallback: target is outside this function and not a compiled AOT entry.
++        const std::uint8_t saved_pinned_dirty = cache_.pinned_dirty();
++        const RegCache::Snapshot saved_cache = cache_.snapshot();
++        const VfpuPrefixState saved_pfx = vfpu_pfx_;
++        Label skip;
++        if (jcond != Cond::AL) {
++            ctx_.e.b(skip, invert_cond(jcond));
++        }
++        emit_sync_full_context_before_c();
++        ctx_.e.mov_imm32(Reg::R0, target_pc);
++        const HelperId helper = ctx_.info.import_stubs.contains(target_pc)
++            ? HelperId::HleCall
++            : HelperId::InterpGuestCall;
++        emit_call_helper_raw(ctx_.e, helper, ctx_.relocs);
++        emit_reload_full_context_after_c();
++        if (!link) {
++            ctx_.e.ldr_imm(Reg::R0, kRegCpu, kOffGpr + 2 * 4);
++            ctx_.e.ldr_imm(Reg::R1, kRegCpu, kOffGpr + 3 * 4);
++            emit_return_epilogue();
++        }
++        if (jcond != Cond::AL) {
++            const std::uint8_t post_pd = cache_.pinned_dirty();
++            ctx_.e.bind(skip);
++            if (!link) {
++                cache_.restore(saved_cache);
++                vfpu_pfx_ = saved_pfx;
++            } else {
++                cache_.set_pinned_dirty(saved_pinned_dirty | post_pd);
++                vfpu_pfx_.set_unknown();
++            }
++        }
+     }
+ 
+     // Checks if fcr31 condition code (bit 23) is provably overwritten or unused on ALL paths after `b_pc`.
+@@ -2812,6 +2888,7 @@ private:
+         if (likely) {
+             emit_fcmp_and_mids();
+             cache_.flush_all(false);
++            const std::uint8_t saved_pd = cache_.pinned_dirty();
+             Label not_taken;
+             ctx_.e.b(not_taken, invert_cond(cond));
+             emit_simple_insn(slot_pc, slot);
+@@ -2819,6 +2896,7 @@ private:
+             emit_conditional_target_jump(taken_pc, Cond::AL, false);
+             ctx_.e.bind(not_taken);
+             cache_.reset();
++            cache_.set_pinned_dirty(saved_pd);
+             return total_bytes;
+         }
+ 
+@@ -2911,6 +2989,7 @@ private:
+         if (likely) {
+             emit_cmp();
+             cache_.flush_all(false);
++            const std::uint8_t saved_pd = cache_.pinned_dirty();
+             Label not_taken;
+             ctx_.e.b(not_taken, invert_cond(cond));
+             emit_simple_insn(slot_pc, slot);
+@@ -2918,6 +2997,7 @@ private:
+             emit_conditional_target_jump(taken_pc, Cond::AL, false);
+             ctx_.e.bind(not_taken);
+             cache_.reset();
++            cache_.set_pinned_dirty(saved_pd);
+             return true;
+         }
+ 
+@@ -4373,6 +4453,7 @@ private:
+             ctx_.e.bind(done_label);
+             emit_prof_mark();   // the slow path (indirect_slow_label) joins here
+             cache_.reload_pinned_from_cpu();
++            vfpu_pfx_.set_unknown();
+             finish_call_return(return_pc, true, true);
+         }
+     }
+@@ -4674,6 +4755,7 @@ private:
+                 cache_.set_const(31u, return_pc);
+             }
+             cache_.flush_all(false);
++            const std::uint8_t saved_pd = cache_.pinned_dirty();
+             Label not_taken;
+             ctx_.e.b(not_taken, invert_cond(cond));
+             emit_simple_insn(slot_pc, slot);
+@@ -4682,6 +4764,7 @@ private:
+             if (vq_on_ && hl_enabled(HlItem::Loop)) ctx_.e.bind_closed(not_taken);   // only the branch above refers to it
+             else ctx_.e.bind(not_taken);
+             cache_.reset();
++            cache_.set_pinned_dirty(saved_pd);
+             return true;
+         }
+ 
+diff --git a/src/arm_aot_hooks.cpp b/src/arm_aot_hooks.cpp
+index b500032..6610b68 100644
+--- a/src/arm_aot_hooks.cpp
++++ b/src/arm_aot_hooks.cpp
+@@ -129,6 +129,19 @@ inline void host_sw(std::uint32_t addr, std::uint32_t val) noexcept {
+     return n != 0u && (addr + n - 1u) >= addr && ((addr ^ (addr + n - 1u)) >> 24u) == 0u;
+ }
+ 
++// Contiguous bytes safely addressable directly via `g_ram + (addr & kHostMask)` without crossing
++// a 16 MiB RAM bank boundary or overflowing the 66 MiB arena (`kArenaBytes = 0x04200000`).
++[[nodiscard]] inline std::uint32_t arena_safe_span(std::uint32_t addr) noexcept {
++    const std::uint32_t off = addr & kHostMask;
++    if (off < 0x02000000u) {
++        return 0x01000000u - (addr & 0x00FFFFFFu);
++    }
++    if (off >= 0x04000000u && off < 0x04200000u) {
++        return 0x04200000u - off;
++    }
++    return 0u;
++}
++
+ [[nodiscard]] inline double u2d(std::uint32_t lo, std::uint32_t hi) noexcept {
+     const std::uint64_t u = static_cast<std::uint64_t>(lo) | (static_cast<std::uint64_t>(hi) << 32u);
+     return std::bit_cast<double>(u);
+@@ -1117,27 +1130,37 @@ template <class Post>
+     const std::uint8_t *s = g_ram + soff;
+ 
+     const bool starts_inside_dst = soff >= doff && soff < std::uint64_t{doff} + cap;
+-    const bool tail_inside_dst = src_len != 0u && soff < doff && std::uint64_t{soff} + src_len > doff;
++    const bool tail_inside_dst = soff < doff && (src_len == 0u || std::uint64_t{soff} + src_len > doff);
+     std::unique_ptr<std::uint8_t[]> snap;
++    std::unique_ptr<std::uint8_t[]> tmp_out;
+     std::uint32_t snap_len = 0u;
++    std::uint8_t *decode_dst = d;
+     if (starts_inside_dst || tail_inside_dst) {
+         std::uint64_t end = std::min<std::uint64_t>(0x02000000ull, std::uint64_t{doff} + cap + 4096u);
+         if (src_len != 0u) end = std::uint64_t{soff} + src_len;
+-        else if (tail_inside_dst) return false;
+-        snap_len = static_cast<std::uint32_t>(end - soff);
+-        snap.reset(new (std::nothrow) std::uint8_t[snap_len]);
+-        if (!snap) return false;
+-        std::memcpy(snap.get(), s, snap_len);
+-        s = snap.get();
+-        avail = snap_len;
++        if (src_len == 0u && tail_inside_dst && (end - soff) > cap) {
++            tmp_out.reset(new (std::nothrow) std::uint8_t[cap]);
++            if (!tmp_out) return false;
++            decode_dst = tmp_out.get();
++        } else {
++            snap_len = static_cast<std::uint32_t>(end - soff);
++            snap.reset(new (std::nothrow) std::uint8_t[snap_len]);
++            if (!snap) return false;
++            std::memcpy(snap.get(), s, snap_len);
++            s = snap.get();
++            avail = snap_len;
++        }
+     }
+ 
+-    const auto r = psprecomp::fastinflate::inflate_raw(s, static_cast<std::size_t>(avail), d, cap);
+-    bool ok = r.status == psprecomp::fastinflate::Status::Ok && post(s, r.in_consumed, d, r.out_size);
++    const auto r = psprecomp::fastinflate::inflate_raw(s, static_cast<std::size_t>(avail), decode_dst, cap);
++    bool ok = r.status == psprecomp::fastinflate::Status::Ok && post(s, r.in_consumed, decode_dst, r.out_size);
+     if (!ok) {
+         if (snap) std::memcpy(g_ram + soff, snap.get(), snap_len);
+         return false;
+     }
++    if (tmp_out && r.out_size > 0u) {
++        std::memcpy(d, tmp_out.get(), r.out_size);
++    }
+     produced = r.out_size;
+     consumed = r.in_consumed;
+     return true;
+@@ -1311,9 +1334,10 @@ std::uint32_t aot_hook_memset(std::uint32_t dst, std::uint32_t val, std::uint32_
+     return dst;
+ }
+ 
++PK_PURE_INT_HOOK
+ std::int32_t aot_hook_strcmp(std::uint32_t a, std::uint32_t b) {
+-    const std::uint32_t ra = 0x01000000u - (a & 0x00FFFFFFu);
+-    const std::uint32_t rb = 0x01000000u - (b & 0x00FFFFFFu);
++    const std::uint32_t ra = arena_safe_span(a);
++    const std::uint32_t rb = arena_safe_span(b);
+     const std::uint32_t safe = ra < rb ? ra : rb;
+     const std::uint8_t *p = host_ptr(a);
+     const std::uint8_t *q = host_ptr(b);
+@@ -1342,9 +1366,9 @@ std::int32_t aot_hook_strcmp(std::uint32_t a, std::uint32_t b) {
+ }
+ 
+ std::uint32_t aot_hook_strlen(std::uint32_t s) {
+-    const std::uint32_t safe = 0x01000000u - (s & 0x00FFFFFFu);
++    const std::uint32_t safe = arena_safe_span(s);
+     const std::uint8_t *p = host_ptr(s);
+-    const void *nul = std::memchr(p, 0, safe);
++    const void *nul = safe > 0u ? std::memchr(p, 0, safe) : nullptr;
+     if (nul != nullptr) {
+         return static_cast<std::uint32_t>(static_cast<const std::uint8_t *>(nul) - p);
+     }
+@@ -1357,8 +1381,8 @@ PK_PURE_INT_HOOK
+ std::uint32_t aot_hook_strcpy(std::uint32_t dst, std::uint32_t src) {
+ #if defined(__vita__)
+     // Pure-integer byte copy on Vita (zero VFP/NEON instructions so skip_vfp_save is safe).
+-    const std::uint32_t safe_s = 0x01000000u - (src & 0x00FFFFFFu);
+-    const std::uint32_t safe_d = 0x01000000u - (dst & 0x00FFFFFFu);
++    const std::uint32_t safe_s = arena_safe_span(src);
++    const std::uint32_t safe_d = arena_safe_span(dst);
+     const std::uint32_t safe = safe_s < safe_d ? safe_s : safe_d;
+     const std::uint8_t *s = host_ptr(src);
+     std::uint8_t *d = host_ptr(dst);
+@@ -1376,9 +1400,9 @@ std::uint32_t aot_hook_strcpy(std::uint32_t dst, std::uint32_t src) {
+     }
+     return dst;
+ #else
+-    const std::uint32_t safe_s = 0x01000000u - (src & 0x00FFFFFFu);
++    const std::uint32_t safe_s = arena_safe_span(src);
+     const std::uint8_t *s = host_ptr(src);
+-    const void *nul = std::memchr(s, 0, safe_s);
++    const void *nul = safe_s > 0u ? std::memchr(s, 0, safe_s) : nullptr;
+     if (nul != nullptr) {
+         const std::uint32_t n = static_cast<std::uint32_t>(static_cast<const std::uint8_t *>(nul) - s) + 1u;
+         if (range_ok(dst, n)) {
+diff --git a/src/arm_aot_mem.cpp b/src/arm_aot_mem.cpp
+index 7e8257e..030c558 100644
+--- a/src/arm_aot_mem.cpp
++++ b/src/arm_aot_mem.cpp
+@@ -50,11 +50,6 @@ void set_err(std::string *err, const std::string &msg) {
+     }
+ }
+ 
+-#if defined(__vita__) && defined(PORTABLEKIT_VITA_KUBRIDGE)
+-// Process-wide cached capability probe for kuKernelMemProtect (-1 = unknown, 0 = unsupported, 1 = supported).
+-std::atomic<int> g_ku_mprotect_cap{-1};
+-#endif
+-
+ [[nodiscard]] bool resolve_and_patch_reloc(const AotRelocRecord &r,
+                                            std::uint32_t *code_words,
+                                            std::size_t word_count,
+@@ -415,60 +410,35 @@ bool ExecCodeBuffer::allocate(std::size_t bytes, std::string *err) {
+         return false;
+     }
+ 
+-    // Fast W^X path (kubridge v0.3+): allocate standard USER_RW, memcpy at full speed in write_and_flush,
+-    // and flip page permissions to RX via kuKernelMemProtect. Falls back to kuKernelAllocMemBlock(USER_MAIN_RX)
+-    // + kuKernelCpuUnrestrictedMemcpy on older kubridge versions without kuKernelMemProtect.
+-    SceUID uid = -1;
+-    void *ptr = nullptr;
+-    bool uses_mprotect = false;
+-    int cap = g_ku_mprotect_cap.load(std::memory_order_acquire);
+-    if (cap != 0) {
+-        uid = sceKernelAllocMemBlock("pk_aot_rx", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, static_cast<SceSize>(aligned), nullptr);
+-        if (uid >= 0 && sceKernelGetMemBlockBase(uid, &ptr) >= 0 && ptr != nullptr) {
+-            const bool mprotect_ok =
+-                kuKernelMemProtect(ptr, static_cast<SceSize>(aligned), KU_KERNEL_PROT_READ | KU_KERNEL_PROT_EXEC) >= 0;
+-            if (cap < 0) {
+-                g_ku_mprotect_cap.store(mprotect_ok ? 1 : 0, std::memory_order_release);
+-            }
+-            if (mprotect_ok) {
+-                uses_mprotect = true;
+-            } else {
+-                sceKernelFreeMemBlock(uid);
+-                uid = -1;
+-                ptr = nullptr;
+-            }
+-        } else if (uid >= 0) {
+-            sceKernelFreeMemBlock(uid);
+-            uid = -1;
+-            ptr = nullptr;
+-        }
++    // Always allocate native Vita RX memory directly (kubridge USER_MAIN_RX).
++    // Flipping 4 KB pages via kuKernelMemProtect inside a multi-MB USER_RW block
++    // breaks on 1 MB section-mapped pages (causing Prefetch Abort at 0x90100000).
++    // With native RX memory and uses_mprotect_ = false, write_and_flush() uses
++    // kuKernelCpuUnrestrictedMemcpy + kuKernelFlushCaches while pages stay RX.
++    SceKernelAllocMemBlockKernelOpt opt{};
++    opt.size = sizeof(opt);
++    constexpr auto kUserMainRx = static_cast<SceKernelMemBlockType>(0x0C20D050u);
++    const SceUID uid = kuKernelAllocMemBlock("pk_aot_rx", kUserMainRx, static_cast<SceSize>(aligned), &opt);
++    if (uid < 0) {
++        char buf[160];
++        std::snprintf(buf, sizeof(buf),
++                      "kuKernelAllocMemBlock(%llu bytes) failed: 0x%08X (ensure kubridge.skprx is loaded)",
++                      static_cast<unsigned long long>(aligned), static_cast<unsigned>(uid));
++        set_err(err, buf);
++        return false;
+     }
+-
+-    if (!uses_mprotect) {
+-        SceKernelAllocMemBlockKernelOpt opt{};
+-        opt.size = sizeof(opt);
+-        constexpr auto kUserMainRx = static_cast<SceKernelMemBlockType>(0x0C20D050u);
+-        uid = kuKernelAllocMemBlock("pk_aot_rx", kUserMainRx, static_cast<SceSize>(aligned), &opt);
+-        if (uid < 0) {
+-            char buf[160];
+-            std::snprintf(buf, sizeof(buf),
+-                          "kuKernelAllocMemBlock(%llu bytes) failed: 0x%08X (ensure kubridge.skprx is loaded)",
+-                          static_cast<unsigned long long>(aligned), static_cast<unsigned>(uid));
+-            set_err(err, buf);
+-            return false;
+-        }
+-        const int rc = sceKernelGetMemBlockBase(uid, &ptr);
+-        if (rc < 0 || ptr == nullptr) {
+-            sceKernelFreeMemBlock(uid);
+-            char buf[128];
+-            std::snprintf(buf, sizeof(buf), "sceKernelGetMemBlockBase failed: 0x%08X", static_cast<unsigned>(rc));
+-            set_err(err, buf);
+-            return false;
+-        }
++    void *ptr = nullptr;
++    const int rc = sceKernelGetMemBlockBase(uid, &ptr);
++    if (rc < 0 || ptr == nullptr) {
++        sceKernelFreeMemBlock(uid);
++        char buf[128];
++        std::snprintf(buf, sizeof(buf), "sceKernelGetMemBlockBase failed: 0x%08X", static_cast<unsigned>(rc));
++        set_err(err, buf);
++        return false;
+     }
+ 
+     block_uid_ = static_cast<std::int32_t>(uid);
+-    uses_mprotect_ = uses_mprotect;
++    uses_mprotect_ = false;
+     base_ = static_cast<std::uint8_t *>(ptr);
+     capacity_ = aligned;
+     size_ = bytes;
+@@ -506,85 +476,14 @@ bool ExecCodeBuffer::allocate(std::size_t bytes, std::string *err) {
+ }
+ 
+ bool ExecCodeBuffer::allocate_rw(std::size_t bytes, std::string *err) {
+-    release();
+     if (bytes == 0u) {
++        release();
+         set_err(err, "ExecCodeBuffer::allocate_rw: requested size is 0");
+         return false;
+     }
+-
+-#if defined(__vita__)
+-#  if defined(PORTABLEKIT_VITA_KUBRIDGE)
+-    const std::size_t aligned = align_up(bytes, 4096u);
+-    if (aligned == 0u || aligned > static_cast<std::size_t>(std::numeric_limits<SceSize>::max())) {
+-        set_err(err, "ExecCodeBuffer::allocate_rw: size overflow");
+-        return false;
+-    }
+-
+-    SceUID uid = -1;
+-    void *ptr = nullptr;
+-    bool uses_mprotect = false;
+-    int cap = g_ku_mprotect_cap.load(std::memory_order_acquire);
+-    if (cap != 0) {
+-        uid = sceKernelAllocMemBlock("pk_aot_rx", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, static_cast<SceSize>(aligned), nullptr);
+-        if (uid >= 0 && sceKernelGetMemBlockBase(uid, &ptr) >= 0 && ptr != nullptr) {
+-            if (cap < 0) {
+-                // Probe kuKernelMemProtect capability once per process instead of repeating on every warm load.
+-                cap = (kuKernelMemProtect(ptr, static_cast<SceSize>(4096u),
+-                                          KU_KERNEL_PROT_READ | KU_KERNEL_PROT_WRITE) >= 0) ? 1 : 0;
+-                g_ku_mprotect_cap.store(cap, std::memory_order_release);
+-            }
+-            if (cap == 1) {
+-                uses_mprotect = true;
+-            } else {
+-                sceKernelFreeMemBlock(uid);
+-                uid = -1;
+-                ptr = nullptr;
+-            }
+-        } else if (uid >= 0) {
+-            sceKernelFreeMemBlock(uid);
+-            uid = -1;
+-            ptr = nullptr;
+-        }
+-    }
+-
+-    if (!uses_mprotect) {
+-        SceKernelAllocMemBlockKernelOpt opt{};
+-        opt.size = sizeof(opt);
+-        constexpr auto kUserMainRx = static_cast<SceKernelMemBlockType>(0x0C20D050u);
+-        uid = kuKernelAllocMemBlock("pk_aot_rx", kUserMainRx, static_cast<SceSize>(aligned), &opt);
+-        if (uid < 0) {
+-            char buf[160];
+-            std::snprintf(buf, sizeof(buf),
+-                          "kuKernelAllocMemBlock(%llu bytes) failed: 0x%08X (ensure kubridge.skprx is loaded)",
+-                          static_cast<unsigned long long>(aligned), static_cast<unsigned>(uid));
+-            set_err(err, buf);
+-            return false;
+-        }
+-        const int rc = sceKernelGetMemBlockBase(uid, &ptr);
+-        if (rc < 0 || ptr == nullptr) {
+-            sceKernelFreeMemBlock(uid);
+-            char buf[128];
+-            std::snprintf(buf, sizeof(buf), "sceKernelGetMemBlockBase failed: 0x%08X", static_cast<unsigned>(rc));
+-            set_err(err, buf);
+-            return false;
+-        }
+-    }
+-
+-    block_uid_ = static_cast<std::int32_t>(uid);
+-    uses_mprotect_ = uses_mprotect;
+-    base_ = static_cast<std::uint8_t *>(ptr);
+-    capacity_ = aligned;
+-    size_ = bytes;
+-    writable_ = uses_mprotect;
+-    return true;
+-#  else
+-    (void)bytes;
+-    set_err(err, "ExecCodeBuffer unavailable: built without PORTABLEKIT_VITA_KUBRIDGE");
+-    return false;
+-#  endif
+-#else
++    // On Vita, always delegate to allocate() (native kubridge USER_MAIN_RX) so warm boots
++    // never allocate USER_RW + kuKernelMemProtect (which faults on 1 MB section-mapped pages).
+     return allocate(bytes, err);
+-#endif
+ }
+ 
+ bool ExecCodeBuffer::protect_rx_and_flush(std::string *err) {
+@@ -663,8 +562,14 @@ bool ExecCodeBuffer::write_and_flush(std::size_t offset, const void *src, std::s
+             kuKernelCpuUnrestrictedMemcpy(base_ + offset, src, bytes);
+         } else {
+             std::memcpy(base_ + offset, src, bytes);
+-            kuKernelMemProtect(reinterpret_cast<void *>(start_addr), prot_len,
+-                               KU_KERNEL_PROT_READ | KU_KERNEL_PROT_EXEC);
++            const int rc = kuKernelMemProtect(reinterpret_cast<void *>(start_addr), prot_len,
++                                              KU_KERNEL_PROT_READ | KU_KERNEL_PROT_EXEC);
++            if (rc < 0) {
++                char buf[128];
++                std::snprintf(buf, sizeof(buf), "kuKernelMemProtect(RX) failed: 0x%08X", static_cast<unsigned>(rc));
++                set_err(err, buf);
++                return false;
++            }
+             writable_ = false;
+         }
+     } else {
+diff --git a/src/arm_aot_vfpu.cpp b/src/arm_aot_vfpu.cpp
+index 2509d14..5f5f1f5 100644
+--- a/src/arm_aot_vfpu.cpp
++++ b/src/arm_aot_vfpu.cpp
+@@ -3376,10 +3376,16 @@ bool VfpuQCache::try_rewrite(std::uint32_t w, std::vector<std::uint32_t> &out) {
+             else if (dc && gmr(idx + 2) >= 0) { kind[1] = 3; ra[1] = gmr(idx + 2); }
+         }
+         if (kind[0] < 0 || kind[1] < 0) return false;
++        if (kind[0] == 1 && kind[1] == 1 && src[0] == h0 + 1 && src[1] == h0) return false;
+         const int nwords = (kind[0] != 0 ? 1 : 0) + (kind[1] != 0 ? 1 : 0);
+         const bool uses_core = kind[0] >= 2 || kind[1] >= 2;
+         if (nwords == 2 && !(resizable_ && uses_core)) return false;
+-        for (int h = 0; h < 2; ++h) {
++        const int h_order[2] = {
++            (kind[0] != 0 && kind[1] == 1 && src[1] == h0) ? 1 : 0,
++            (kind[0] != 0 && kind[1] == 1 && src[1] == h0) ? 0 : 1,
++        };
++        for (int hi = 0; hi < 2; ++hi) {
++            const int h = h_order[hi];
+             if (kind[h] == 0) continue;
+             const std::uint32_t dd = d + static_cast<std::uint32_t>(h);
+             std::uint32_t nw;
+-- 
+2.54.0
+

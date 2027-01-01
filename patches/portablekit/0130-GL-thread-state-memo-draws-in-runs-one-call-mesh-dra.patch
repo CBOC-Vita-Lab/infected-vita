@@ -1,0 +1,2070 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 16:01:21 -0500
+Subject: [PATCH 130/134] GL thread: state memo, draws in runs, one-call mesh
+ draws, optional core 3 preparation
+
+gl_memo: a draw whose state was derived before takes it from a table. ge_draw_runs: draws go to the GL thread in runs of up to 8 with one
+set of barriers. gl_mapped_draw: meshes and batches in GPU memory use one vitaGL call (vitaGL patch 0020). ge_prep_stage (off): the draw
+preparation on core 3. gl_prof adds the time outside the draws. Pictures are the same with each switch on and off.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ docs/GL_RENDERER.md            |  29 ++
+ host/gpu/ge_state.hpp          |  41 +-
+ host/gpu/ge_worker.hpp         |   5 +
+ host/gpu/gl/gl_platform.h      |  16 +
+ host/gpu/gl/gl_post.inc        |   5 +-
+ host/gpu/gl/gl_renderer.cpp    | 676 ++++++++++++++++++++++++++++++++-
+ host/gpu/gl/gl_renderer.hpp    |  17 +
+ host/gpu/renderer.hpp          |   5 +
+ host/gpu/split_renderer.cpp    | 254 ++++++++++++-
+ host/gpu/split_renderer.hpp    |  50 ++-
+ host/perf/frame_stats.cpp      |   4 +-
+ host/perf/frame_stats.hpp      |   4 +-
+ tests/split_renderer_tests.cpp | 106 ++++++
+ tools/ge_replay/ge_replay.cpp  |  43 ++-
+ 14 files changed, 1183 insertions(+), 72 deletions(-)
+
+diff --git a/docs/GL_RENDERER.md b/docs/GL_RENDERER.md
+index b884096..94ddc76 100644
+--- a/docs/GL_RENDERER.md
++++ b/docs/GL_RENDERER.md
+@@ -357,3 +357,32 @@ pixel at 19 of 21 flips (menus, loading, a mission, death); the other two were s
+   CPU-written picture, no block transfer and no flip from main memory; the picture stays frozen for the length of the
+   movie. That is what the guest does under the bring-up HLE, not something the renderer was asked to draw, so it is a
+   bring-up question (movie presentation or audio sync), not a renderer one.
++
++## The GL thread of the Vita
++
++With the split renderer (`host/gpu/split_renderer.hpp`) a frame passes through the walker (core 2), the preparation of each draw, and the GL thread
++(core 1). Four things keep the last two short. Each has a switch, and none may change a pixel.
++
++**`gl_memo`.** `submit()` derives a draw's state (target, texture, alpha facts, elisions, filters, program) from some twenty cache lines of the call. In a level
++nearly every draw has the state of a draw before it. The poster (`build_memo_key()`) hashes the words the state comes from; `submit_memo()` finds the derived
++state in a table and does the rest of the draw as `submit()` does: matrices, lights, material, bones, counters, batching. An entry is used only
++
++- in a run of such draws that follows a 3D draw `submit()` handled in full, to the same target. Every other renderer call ends the run (`end_memo_run()`);
++- while no texture, target or option it was made with has changed (`memo_gen_`, `TextureEntry::content`);
++- after its texture has passed `acquire_texture()`'s own test once in the display list.
++
++States that are equal but for the texture share a number, and `apply_state()` then sets the texture alone. **When you add an input to the derivation, add it to
++`build_memo_key()`**, and call `end_memo_run()` from any new entry point that touches GL. `gl_memo_verify=1` derives every draw as before, compares, and counts the
++differences in the `[glmemo]` line.
++
++**`ge_prep_stage`** (off by default: not measured on the console yet)**.** `Renderer::prepare_state()` runs on a helper core (`GeWorkerPlatform::helper_core`). `DrawSlot::prep` holds the draw's number and an owner; whoever gets
++there first takes the draw with a compare-and-swap. A GL thread ahead of the stage prepares the draw itself, a walker that sees 96 draws waiting does it as
++it would without the stage, and a preparation that takes longer than 60 us is not waited for (`submit_unprepared()`; the walker waits before it uses the slot again).
++
++**`ge_draw_runs`.** Up to 8 draws in a row are one job of the GL queue, with one set of memory barriers. A run ends when it is full, before any other job, when the walker
++waits, at the end of a list, and at once while the GL thread sleeps.
++
++**`gl_mapped_draw`.** Meshes and batches that lie in GPU memory go to vitaGL in one call (the port's vitaGL patch 0020).
++
++`ge_replay --split` sends recorded frames through the whole pipeline; the pictures have to be the same with every switch on and off. `gl_prof=16` prints where the GL
++thread's time goes; `[glprof2]` has the parts outside `submit()` and the uploads, which are not in the per-draw figures.
+diff --git a/host/gpu/ge_state.hpp b/host/gpu/ge_state.hpp
+index 86fffdd..187d1bf 100644
+--- a/host/gpu/ge_state.hpp
++++ b/host/gpu/ge_state.hpp
+@@ -262,38 +262,53 @@ struct FogState {
+ // was not made for (a replayed or directly submitted one, a clear): submit() then derives everything itself, as before.
+ struct GlPrep {
+     std::uint32_t valid{};               // 0: absent; otherwise the layout version that made it (kGlPrepVersion)
++    // gl_memo (docs/GL_RENDERER.md, "The GL thread of the Vita"): what the GL thread needs of a common 3D draw when it has seen the draw's state before, first and together, so
++    // that such a draw reads these lines of the slot and no others. m_valid is kGlMemoValid when the draw may take that path at all; m_lo/m_hi
++    // is the hash of every word of the call the renderer derives a draw's state from, except the matrices, the lights, the material, the fog
++    // values and the bones (those have versions of their own below).
++    std::uint32_t m_valid{};
++    std::uint32_t m_lo{}, m_hi{};
++    std::uint32_t m_target{};            // canonical DrawCall::target.color_address (not in the hash)
++    std::uint32_t m_vcount{};            // DrawCall::vertex_count (or vertices.size())
++    std::uint32_t m_skin{};              // DrawCall::skin_bones when the draw is skinned by its program, else 0
++    std::uint32_t m_bone_serial{};
++    std::uint32_t m_mesh_lo{}, m_mesh_hi{};      // DrawCall::static_mesh_key
++    std::uint32_t m_matrix_lo{}, m_matrix_hi{};  // DrawCall::matrix_version
++    std::uint32_t lit{}, fogged{};       // the draw is lit / fogged after the settings and through mode
++    std::uint32_t material_low{}, material_high{}, environment_low{}, environment_high{};
++    float fog[2]{};                      // fog end and scale of a fogged draw
++    // Phase 2 (gl_prep_offload=2): where the poster wrote this draw's vertices and indices, in the stream (GlRenderer::Impl::PrepStream: chunks of
++    // GPU-visible memory the poster fills in submission order). stream_valid is kGlStreamValid when they are there; the GL thread then does not
++    // copy them, it only chains the range into the batch. Vertices: s_vcount of s_stride bytes at byte s_voff of chunk s_chunk (s_voff is a
++    // multiple of s_stride, s_vstart = s_voff / s_stride is the draw's first vertex number in the chunk). Indices: s_icount real ones followed by
++    // degenerate padding up to s_ipad, at element s_ioff of the chunk's index buffer, already counted from the chunk's first vertex. s_sseq numbers
++    // the stream draws in order: two draws that follow each other in the chunk have consecutive numbers, so they are contiguous.
++    std::uint32_t stream_valid{};
++    std::uint32_t s_chunk{}, s_voff{}, s_vstart{}, s_vcount{}, s_stride{}, s_layout{}, s_ioff{}, s_icount{}, s_ipad{}, s_sseq{};
++    // The derived words (a draw the memo does not know).
+     std::uint32_t mode{};                // GL_TRIANGLES or GL_LINES
+     std::uint32_t depth_test{}, depth_function{}, depth_write{};
+     std::uint32_t cull{}, cull_cw{};     // cull: the face culling is on; cull_cw: call.cull_clockwise (the GL front face needs the target's flip)
+     std::uint32_t color_mask{};
+     std::uint32_t blend_enable{}, blend_source{}, blend_destination{}, blend_equation{}, blend_constant{}, blend_shader_mode{};
+     std::uint32_t light_codes{};         // glsl::light_code of the first four lights, 3 bits each (0 when the draw is not lit)
+-    std::uint32_t lit{}, fogged{};       // the draw is lit / fogged after the settings and through mode
+     std::uint32_t colour_known{}, colour_low{}, colour_high{};   // alpha_test::Range of the colour alpha (see colour_alpha_range)
+     std::uint32_t facts_ready{};         // the vertex-derived words (colour_*, frag_alpha_zero) were taken from a call whose vertex facts were final
+     std::uint32_t frag_alpha_zero{};     // fragment_alpha_is_0(call) (with facts_ready)
+     std::uint32_t blend_unsupported{};   // how many factors plan_blend() could not express (GlStats::unsupported_blend counts them per draw)
+-    std::uint32_t material_low{}, material_high{}, environment_low{}, environment_high{};
+     float blend_color[4]{}, blend_shader[4]{};
+     float flags[4]{};                    // u_flags of a lit draw
+-    float fog[2]{};                      // fog end and scale of a fogged draw
+-    // Phase 2 (gl_prep_offload=2): where the poster wrote this draw's vertices and indices, in the stream (GlRenderer::Impl::PrepStream: chunks of
+-    // GPU-visible memory the poster fills in submission order). stream_valid is kGlStreamValid when they are there; the GL thread then does not
+-    // copy them, it only chains the range into the batch. Vertices: s_vcount of s_stride bytes at byte s_voff of chunk s_chunk (s_voff is a
+-    // multiple of s_stride, s_vstart = s_voff / s_stride is the draw's first vertex number in the chunk). Indices: s_icount real ones followed by
+-    // degenerate padding up to s_ipad, at element s_ioff of the chunk's index buffer, already counted from the chunk's first vertex. s_sseq numbers
+-    // the stream draws in order: two draws that follow each other in the chunk have consecutive numbers, so they are contiguous.
+-    std::uint32_t stream_valid{};
+-    std::uint32_t s_chunk{}, s_voff{}, s_vstart{}, s_vcount{}, s_stride{}, s_layout{}, s_ioff{}, s_icount{}, s_ipad{}, s_sseq{};
+ };
+-inline constexpr std::uint32_t kGlPrepVersion = 1u;
++inline constexpr std::uint32_t kGlPrepVersion = 2u;
+ inline constexpr std::uint32_t kGlStreamValid = 0x53545231u;   // "STR1"
++inline constexpr std::uint32_t kGlMemoValid = 0x4D454D31u;     // "MEM1"
+ // The poster's view of the frames, for Renderer::prepare_state: `posted` is the number of presents posted so far (the frame the draw belongs
+ // to, or a later one), `done` the number the GL thread has finished (shown or not). See GlRenderer's stream_write for when a chunk is reused.
+ struct PrepClock {
+     std::uint64_t posted{};
+     std::uint64_t done{};
+-    bool helper{};   // called from the core 3 decode stage (not the walker)
++    bool helper{};   // called from the core 3 decode stage or the prep stage (not the walker)
++    bool brief{};    // called by the GL thread itself, which got there first: only what is quicker than submit()'s own way (no stream)
+ };
+ 
+ // A draw call: decoded vertices plus the state they are drawn with.
+diff --git a/host/gpu/ge_worker.hpp b/host/gpu/ge_worker.hpp
+index 26ee04a..e56e834 100644
+--- a/host/gpu/ge_worker.hpp
++++ b/host/gpu/ge_worker.hpp
+@@ -41,6 +41,9 @@ struct GeWorkerPlatform {
+     void (*pin_current_thread)(int core) = nullptr;
+     // Microseconds on a monotonic clock, for the statistics. Optional.
+     std::uint64_t (*monotonic_us)() = nullptr;
++    // A core with little to do that helper threads may use without sharing it with the guest, the walker or the GL thread (the Vita's core 3, when the
++    // system lets the application have it); -1: none.
++    int helper_core = -1;
+ };
+ 
+ void set_ge_worker_platform(const GeWorkerPlatform &platform) noexcept;
+@@ -118,6 +121,8 @@ public:
+     // Queues a fast-path job without firing the seq_cst wake-up fence; pair with periodic/end-of-batch flush_wake().
+     void post_fast_deferred_wake(FastFn fn, void *context, std::uint64_t arg);
+     void flush_wake() noexcept;
++    // The consumer sleeps or is about to (a hint, no fence: for a producer that decides whether to hold something back).
++    [[nodiscard]] bool consumer_sleeping() const noexcept { return consumer_sleeping_.load(std::memory_order_relaxed); }
+     [[nodiscard]] std::uint64_t posted() const noexcept { return tail_p_->load(std::memory_order_acquire); }
+     [[nodiscard]] std::uint64_t completed() const noexcept { return completed_p_->load(std::memory_order_acquire); }
+     // Blocks the calling (guest) thread in host time until completed() >= target. For shutdown and tests; the kernel's
+diff --git a/host/gpu/gl/gl_platform.h b/host/gpu/gl/gl_platform.h
+index 887abd2..7e59a47 100644
+--- a/host/gpu/gl/gl_platform.h
++++ b/host/gpu/gl/gl_platform.h
+@@ -88,6 +88,22 @@ inline void buffer_use_mapped(GLenum target, const void *data) {
+     (void)data;
+ #endif
+ }
++// vitaGL (the port's patch 0020): a triangle list from mapped memory in one call; false where the library does not have it (nothing was drawn).
++inline constexpr bool kHasMappedTriangles =
++#if defined(__vita__) && defined(VGL_HAVE_MAPPED_TRIANGLES)
++    true;
++#else
++    false;
++#endif
++inline void draw_mapped_triangles(GLsizei count, const void *vertices, const void *indices) {
++#if defined(__vita__) && defined(VGL_HAVE_MAPPED_TRIANGLES)
++    vglDrawMappedTriangles(count, vertices, indices);
++#else
++    (void)count;
++    (void)vertices;
++    (void)indices;
++#endif
++}
+ // Persistent GPU-visible RAM allocations (vitaGL VGL_MEM_RAM, USER_RW_UNCACHE) for cached static vertex/index buffers.
+ // Avoids CDRAM contention with textures and render targets. Returns nullptr on platforms without mapped GPU RAM.
+ inline void *alloc_static_gpu(std::size_t bytes) {
+diff --git a/host/gpu/gl/gl_post.inc b/host/gpu/gl/gl_post.inc
+index b3b1c19..f613d8d 100644
+--- a/host/gpu/gl/gl_post.inc
++++ b/host/gpu/gl/gl_post.inc
+@@ -110,6 +110,7 @@
+         const std::uint32_t generation = port::settings().generation();
+         if (!force && generation == options_generation) return;
+         options_generation = generation;
++        ++memo_gen_;   // what a draw's state is derived from may change
+         Options next;
+         next.smooth = port::texture_filter_smooth();
+         next.mips = port::mipmaps();
+@@ -969,10 +970,10 @@
+         if (shot_next_ < settings.shot_at_s.size()) take_shot();
+         client_arrays();   // ensure default VAO 0 is bound so platform overlay compositing never modifies our scratch VAOs
+         if (settings.timing == 0u) {
+-            glp::swap_buffers();
++            { const ProfPartScope prof_swap(*this, kPpSwap); glp::swap_buffers(); }
+         } else {
+             const Clock::time_point start = Clock::now();
+-            glp::swap_buffers();
++            { const ProfPartScope prof_swap(*this, kPpSwap); glp::swap_buffers(); }
+             gt.swap_us += micros_since(start);
+         }
+         scene_fresh = true;   // the window's next picture is a new scene
+diff --git a/host/gpu/gl/gl_renderer.cpp b/host/gpu/gl/gl_renderer.cpp
+index 3538f28..b472a1d 100644
+--- a/host/gpu/gl/gl_renderer.cpp
++++ b/host/gpu/gl/gl_renderer.cpp
+@@ -271,13 +271,16 @@ struct DrawState {
+     std::uint32_t matrix_serial_low, matrix_serial_high;  // GlRenderer::Impl::memo_serial; 0 in through mode
+     std::uint32_t bone_serial;
+     std::uint32_t vertex_layout;
++    // Not compared. gl_memo: the number of everything above but the texture, its sampler and the words in memo_dynamic(); 0: not known (apply_state()
++    // then looks at each word). It names those words, so it is copied with them and set to 0 where they are written one by one.
++    std::uint32_t base_id;
+     // Not compared (see above), and only written when the draw's program uses them.
+     float transform[16];
+     float world[16];
+     float view_z[4];
+     float bones[96];
+ };
+-constexpr std::size_t kDrawStateCompared = offsetof(DrawState, transform);
++constexpr std::size_t kDrawStateCompared = offsetof(DrawState, base_id);
+ static_assert(sizeof(DrawState) % 4u == 0u);
+ 
+ // ---- render targets --------------------------------------------------------------------------
+@@ -383,6 +386,7 @@ struct TextureEntry {
+     std::uint64_t list_serial{~0ull};
+     std::uint32_t uses{};
+     std::uint32_t checks{};
++    std::uint32_t content{};   // moves when its texels, replacement or traits may have changed (gl_memo)
+     TextureState state;  // as it was keyed, for re-decoding
+     // ---- what the filtering options need to know (gfx.texture_filter, gfx.mipmaps) ----
+     TextureTraits traits;          // a scan of the decoded texels' alpha, when traits_known
+@@ -793,6 +797,19 @@ struct GlRenderer::Impl {
+     // The port's graphics options, post passes and the overlay's picture (gl_post.inc).
+ #include "gl_post.inc"
+ 
++    // The perf line's per-draw events, summed here and handed over once a frame: each was one or two 64-bit atomic additions on lines
++    // that other threads write too.
++    struct PerfEvents {
++        std::uint32_t alpha_draws{}, alpha_dropped{}, blend_draws{}, blend_elided{};
++    } pev_;
++    void flush_perf_events() {
++        if (pev_.alpha_draws != 0u) perf::count_alpha_test_draw(pev_.alpha_draws);
++        if (pev_.alpha_dropped != 0u) perf::count_alpha_test_dropped(pev_.alpha_dropped);
++        if (pev_.blend_draws != 0u) perf::count_gl_event(perf::GlEvent::BlendDraws, pev_.blend_draws);
++        if (pev_.blend_elided != 0u) perf::count_gl_event(perf::GlEvent::BlendElided, pev_.blend_elided);
++        pev_ = PerfEvents{};
++    }
++
+     // ---- small helpers -------------------------------------------------------------------------
+ 
+     GlStats &st() { return frame_stats; }
+@@ -1335,6 +1352,33 @@ struct GlRenderer::Impl {
+         bool on;
+         std::uint8_t prev{kPbOutside};
+     };
++    // The rare, long things of a frame, always timed when settings.prof is on (a few clock reads a frame): what the thread does outside submit()
++    // (present, the lists' beginnings), and the uploads inside it. An upload is taken out of the bucket it happened in: with one submit in
++    // N timed, a single 12 ms texture that a timed submit met used to be printed as 6 us on every draw (the "resolve spikes" of 29 Dec).
++    enum ProfPart : std::uint8_t { kPpPresent, kPpSwap, kPpList, kPpClear, kPpTexture, kPpMesh, kPpCount };
++    struct ProfParts {
++        std::uint64_t us[kPpCount]{};
++        std::uint32_t n[kPpCount]{}, max[kPpCount]{};
++    } pp;
++    struct ProfPartScope {
++        ProfPartScope(Impl &owner, ProfPart which) : impl(owner), part(which), on(owner.settings.prof != 0u) {
++            if (on) start = prof_clock_us();
++        }
++        ~ProfPartScope() {
++            if (!on) return;
++            const std::uint64_t took = prof_clock_us() - start;
++            impl.pp.us[part] += took;
++            ++impl.pp.n[part];
++            impl.pp.max[part] = std::max(impl.pp.max[part], static_cast<std::uint32_t>(took));
++            if (impl.prof_live) impl.prof_last += took;   // not the running bucket's time
++        }
++        ProfPartScope(const ProfPartScope &) = delete;
++        ProfPartScope &operator=(const ProfPartScope &) = delete;
++        Impl &impl;
++        ProfPart part;
++        bool on;
++        std::uint64_t start{};
++    };
+     // One submit(): decides whether it is timed (one in settings.prof) and brackets it.
+     struct ProfSubmit {
+         explicit ProfSubmit(Impl &owner) : impl(owner) {
+@@ -1421,6 +1465,16 @@ struct GlRenderer::Impl {
+                       (body + per_draw) * all / f / 1000.0, us[kPbDraw] * all / f / 1000.0, body * all / f / 1000.0,
+                       us[kPbOutside] / f / 1000.0, settings.prof > 1u ? " (with the submits not timed)" : " (idle included)");
+         std::cout << line << std::endl;
++        {
++            const double k = 1.0 / f / 1000.0;
++            std::snprintf(line, sizeof(line),
++                          "[glprof2] ms per frame outside the timed draws' figures: present %.2f (of it the swap %.2f), list starts %.2f (%u in all), clears %.2f (%u) | uploads: textures %u, "
++                          "%.1f ms in all, longest %.1f ms; meshes %u, %.1f ms in all, longest %.2f ms",
++                          pp.us[kPpPresent] * k, pp.us[kPpSwap] * k, pp.us[kPpList] * k, pp.n[kPpList], pp.us[kPpClear] * k, pp.n[kPpClear], pp.n[kPpTexture],
++                          pp.us[kPpTexture] / 1000.0, pp.max[kPpTexture] / 1000.0, pp.n[kPpMesh], pp.us[kPpMesh] / 1000.0, pp.max[kPpMesh] / 1000.0);
++            std::cout << line << std::endl;
++            pp = ProfParts{};
++        }
+         if (precomp_on_) {
+             std::uint32_t now_pc[8];
+             glp::precomp_stats(now_pc);
+@@ -1702,6 +1756,7 @@ struct GlRenderer::Impl {
+     // Makes (or remakes at a new size) the colour texture, the depth and the framebuffer object of a target, and clears it.
+     // False, with the target marked unusable, when GL could not.
+     bool allocate_target(Target &target) {
++        ++memo_gen_;
+         target.width = static_cast<std::uint32_t>(std::lround(static_cast<float>(target.psp_width) * target.scale));
+         target.height = static_cast<std::uint32_t>(std::lround(static_cast<float>(target.psp_height) * target.scale));
+         const bool fresh = target.fbo == 0u;
+@@ -1788,6 +1843,7 @@ struct GlRenderer::Impl {
+ 
+     // Releases the GL objects of an idle target; the Target entry stays (fbo 0: recreated by target_for on next draw).
+     void release_target(Target &t) {
++        ++memo_gen_;
+         const auto drop_texture = [this](GLuint &id) {
+             if (id == 0u) return;
+             glDeleteTextures(1, &id);
+@@ -2298,6 +2354,8 @@ struct GlRenderer::Impl {
+ 
+     bool decode_into(TextureEntry &entry, const GuestMemory &memory, bool create,
+                      bool interface_draw = false, bool force_32 = false, bool force_respecify = false) {
++        ++entry.content;
++        const ProfPartScope prof_upload(*this, kPpTexture);
+         struct Scope {
+             Impl &impl;
+             const TextureEntry &entry;
+@@ -2744,6 +2802,7 @@ struct GlRenderer::Impl {
+     }
+ 
+     void destroy_texture(TextureEntry &entry, bool clear_front = true) {
++        ++memo_gen_;
+         clear_hot_tex_memo();
+         if (clear_front) texture_front.fill(TextureFront{});
+         if (cache.texture == entry.id) cache.texture = ~0u;
+@@ -3056,9 +3115,97 @@ struct GlRenderer::Impl {
+         }
+     }
+ 
++    // gl_memo: the key of a common 3D draw, made by the poster (GlPrep::m_*). The words are every field of the call that submit(), resolve_texture()
++    // and the elisions read to derive the draw's state, less what has a version of its own (matrices, lights, material, bones, fog values).
++    // A field that is added to the derivation has to be added here; gl_memo_verify=1 finds one that was forgotten.
++    bool build_memo_key(const DrawCall &call, GlPrep &p) const noexcept {
++        const TextureState &t = call.texture;
++        // Only what the memo's path draws: a triangle draw that is a static mesh or lies in the stream, not through, seen by at least one
++        // fragment, of a texture that cannot be a render target (submit() asks find_target_texture() about a direct-colour linear one).
++        if (p.facts_ready == 0u || p.colour_known == 0u || p.frag_alpha_zero != 0u || call.through || call.clear_mode || p.mode != GL_TRIANGLES ||
++            (call.static_mesh_key == 0u && p.stream_valid != kGlStreamValid) || call.matrix_version == 0u || call.target.color_address == 0u ||
++            (call.alpha_test.enabled && call.alpha_test.function == 0u) || call.primitive == PrimitiveType::Sprites ||
++            (t.enabled && !t.swizzled && static_cast<std::uint32_t>(t.format) <= 3u) ||
++            ((p.lit | p.fogged) != 0u && call.environment_version == 0u) || (p.lit != 0u && call.material_version == 0u))
++            return false;
++        const std::uint8_t skin = (settings.gpu_skin && call.skin_bones != 0u && call.bone_rows != nullptr) ? call.skin_bones : 0u;
++        if (skin != 0u && call.bone_serial == 0u) return false;
++        std::uint32_t k[64];
++        std::uint32_t *w = k;
++        *w++ = (t.enabled ? 1u : 0u) | (t.enabled && t.swizzled ? 2u : 0u) | (t.enabled && t.alpha_from_texture ? 4u : 0u) | (call.blend.enabled ? 8u : 0u) |
++               (call.depth.test_enabled ? 16u : 0u) | (call.depth.write_enabled ? 32u : 0u) | (call.alpha_test.enabled ? 64u : 0u) |
++               (call.culling_enabled ? 128u : 0u) | (call.cull_clockwise ? 256u : 0u) | (call.stencil.enabled ? 512u : 0u) |
++               (call.lighting_enabled ? 1024u : 0u) | (call.has_vertex_color ? 2048u : 0u) | (call.fog.enabled ? 4096u : 0u) | (p.lit << 13u) | (p.fogged << 14u) |
++               (static_cast<std::uint32_t>(skin) << 16u);
++        *w++ = call.target.color_stride;   // the address is p.m_target: a game draws the same into its two display buffers in turn
++        *w++ = call.target.color_format;
++        *w++ = call.depth.function;
++        *w++ = call.pixel_mask_rgb;
++        *w++ = call.pixel_mask_alpha;
++        // Of the colour's alpha range only what the elisions ask of it (gl_alpha_test.hpp, gl_blend_elide.hpp): the range itself takes hundreds of
++        // values in a frame and would make as many states of one.
++        std::uint32_t alpha = (p.colour_low == 255u ? 1u : 0u) | (p.colour_high == 0u ? 2u : 0u);
++        if (call.alpha_test.enabled) {
++            alpha_test::Facts facts;
++            facts.colour = {p.colour_low, p.colour_high};
++            facts.texel = alpha_test::texel_alpha_use(t.enabled, t.alpha_from_texture, t.function);
++            for (const bool opaque : {false, true}) {
++                facts.texel_opaque = opaque;
++                if (alpha_test::cannot_fail(call.alpha_test.function, call.alpha_test.reference, facts)) alpha |= opaque ? 8u : 4u;
++            }
++        }
++        *w++ = alpha | (p.lit != 0u ? call.lighting.material_update << 16u : 0u);
++        *w++ = p.light_codes;
++        std::memcpy(w, &call.viewport, sizeof(ViewportState));
++        w += sizeof(ViewportState) / 4u;
++        if (call.blend.enabled) {
++            *w++ = call.blend.source_factor;
++            *w++ = call.blend.destination_factor;
++            *w++ = call.blend.equation;
++            *w++ = call.blend.fixed_source;
++            *w++ = call.blend.fixed_destination;
++        }
++        if (call.alpha_test.enabled) {
++            *w++ = call.alpha_test.function;
++            *w++ = call.alpha_test.reference;
++            *w++ = call.alpha_test.mask;
++        }
++        if (t.enabled) {
++            *w++ = GuestMemory::canonical(t.address);
++            *w++ = t.buffer_width;
++            *w++ = static_cast<std::uint32_t>(t.width) << 16u | t.height;
++            *w++ = static_cast<std::uint32_t>(t.format);
++            *w++ = GuestMemory::canonical(t.clut_address);
++            *w++ = t.clut_format;
++            *w++ = t.clut_shift;
++            *w++ = t.clut_mask;
++            *w++ = t.clut_offset;
++            *w++ = t.function;
++            *w++ = t.min_filter;
++            *w++ = t.mag_filter;
++            *w++ = t.wrap_s;
++            *w++ = t.wrap_t;
++            std::memcpy(w, &t.scale_u, 4u * sizeof(float));
++            w += 4;
++        }
++        const std::uint64_t hash = XXH3_64bits(k, static_cast<std::size_t>(w - k) * 4u);
++        p.m_lo = static_cast<std::uint32_t>(hash);
++        p.m_hi = static_cast<std::uint32_t>(hash >> 32u);
++        p.m_vcount = static_cast<std::uint32_t>(call.vertex_count != 0u ? call.vertex_count : call.vertices.size());
++        p.m_target = GuestMemory::canonical(call.target.color_address);
++        p.m_skin = skin;
++        p.m_bone_serial = call.bone_serial;
++        p.m_mesh_lo = static_cast<std::uint32_t>(call.static_mesh_key);
++        p.m_mesh_hi = static_cast<std::uint32_t>(call.static_mesh_key >> 32u);
++        p.m_matrix_lo = static_cast<std::uint32_t>(call.matrix_version);
++        p.m_matrix_hi = static_cast<std::uint32_t>(call.matrix_version >> 32u);
++        return p.m_vcount != 0u;
++    }
++
+     void prepare_state(DrawCall &call, bool vertex_facts_ready, const PrepClock &clock) const noexcept {
+         GlPrep &p = call.gl_prep;
+         p.stream_valid = 0u;
++        p.m_valid = 0u;
+         if (call.clear_mode || call.primitive == PrimitiveType::Points) {   // drawn (or dropped) before anything here is read
+             p.valid = 0u;
+             bump(prep_skipped_);
+@@ -3071,7 +3218,7 @@ struct GlRenderer::Impl {
+         build_prep(call, p, vertex_facts_ready);
+         p.valid = kGlPrepVersion;
+         // Phase 2: only when the call's vertices are final (not GE_PREPARE_ON_GL's, which the GL thread converts).
+-        if (vertex_facts_ready && settings.prep_offload >= 2u && (clock.helper || settings.prep_stream_on_walker)) {
++        if (vertex_facts_ready && settings.prep_offload >= 2u && !clock.brief && (clock.helper || settings.prep_stream_on_walker)) {
+             // The stream write's own cost (the same one-in-16 lap timer), apart from phase 1's.
+             const std::uint64_t t1 = sample ? prof_clock_us() : 0u;
+             if (stream_write(call, p, clock) && sample) {
+@@ -3079,6 +3226,7 @@ struct GlRenderer::Impl {
+                 bump(pst_samples_);
+             }
+         }
++        if (settings.memo && build_memo_key(call, p)) p.m_valid = kGlMemoValid;
+         bump(prep_made_);
+         if (sample) {
+             bump(prep_sample_us_, static_cast<std::uint32_t>(prof_clock_us() - t0));
+@@ -3465,6 +3613,14 @@ struct GlRenderer::Impl {
+                       secs, settings.prep_verify ? "VERIFY" : "on", made, skipped, prep_used_, prep_absent_, prep_bad_, per, samples,
+                       prep_clock_us_, per * made / 1000.0 / secs);
+         std::cout << line << std::endl;
++        if (settings.memo) {
++            std::snprintf(line, sizeof(line), "[glmemo] %.1fs %s: used %u draws (%u drawn with only the texture changed), derived %u (first of a run %u, new state %u, texture %u, mesh %u), entries made %u | verify: compared %u, mismatches %u", secs,
++                          settings.memo_verify ? "VERIFY" : "on", memo_used_, memo_short_, memo_missed_, memo_no_run_, memo_new_, memo_tex_, memo_mesh_, memo_made_, memo_checked_, memo_bad_);
++            std::cout << line << std::endl;
++            memo_short_ = 0u;
++            memo_no_run_ = memo_new_ = memo_tex_ = memo_mesh_ = 0u;
++            memo_used_ = memo_missed_ = memo_made_ = memo_checked_ = 0u;
++        }
+         if (settings.prep_offload >= 2u) {
+             const std::uint32_t wrote = pst_made_.exchange(0u, std::memory_order_relaxed);
+             const std::uint32_t inelig = pst_inelig_.exchange(0u, std::memory_order_relaxed);
+@@ -3495,6 +3651,20 @@ struct GlRenderer::Impl {
+             if (was < kPbState) prof_resume = was;
+             ++gp.applies;
+         }
++        if (applied_ok_ && state.base_id != 0u && state.base_id == applied_base_) {
++            const DynamicWords now = memo_dynamic(state);
++            if (same_words(now.w, applied_dynamic_.w, 10u)) {   // the same program, target, state words and uniforms
++                ++memo_short_;
++                if (state.texture != 0u) {
++                    if (prof) (void)prof_lap(kPbTexture);
++                    bind_texture(state.texture);
++                    set_sampler(state.texture, state.min_filter, state.mag_filter, state.wrap_s, state.wrap_t);
++                }
++                if (prof) (void)prof_lap(kPbVertex);
++                return true;
++            }
++        }
++        applied_ok_ = false;
+         Program *program = program_for(state.program_flags);
+         Target *target = find_target(state.target);
+         if (program == nullptr || target == nullptr) {
+@@ -3555,6 +3725,11 @@ struct GlRenderer::Impl {
+         }
+         if (prof) (void)prof_lap(kPbUniforms);
+         upload_uniforms(*program, state);
++        if (state.base_id != 0u && !settings.fill_test) {
++            applied_ok_ = true;
++            applied_base_ = state.base_id;
++            applied_dynamic_ = memo_dynamic(state);
++        }
+         if (prof) (void)prof_lap(kPbVertex);   // closed by timed_draw()
+         return true;
+     }
+@@ -4073,6 +4248,37 @@ struct GlRenderer::Impl {
+         return static_vbo_bytes_ + need_bytes <= budget;
+     }
+ 
++    struct StaticFront {
++        std::uint64_t key{};
++        std::uint32_t slot{};
++    };
++    static constexpr std::size_t kStaticFronts = 1024u;
++    std::array<StaticFront, kStaticFronts> static_front_{};
++    static std::size_t static_front_slot(std::uint64_t key) noexcept {
++        return static_cast<std::size_t>(static_cast<std::uint32_t>(key) ^ static_cast<std::uint32_t>(key >> 32u)) & (kStaticFronts - 1u);
++    }
++
++    // The resident mesh with this key, or null. The way a mesh was found in last is one line of a table; its set is up to eight entries.
++    const StaticVboEntry *find_static_vbo(std::uint64_t key, VertexLayoutKind want_layout) {
++        StaticFront &front = static_front_[static_front_slot(key)];
++        StaticVboEntry *found = &static_vbo_slots_[front.slot];
++        if (front.key != key || found->key != key || found->layout != want_layout) {
++            found = nullptr;
++            const std::size_t base = (static_cast<std::size_t>(key) & StaticVboDirectory::kSetMask) * StaticVboDirectory::kWays;
++            for (std::size_t w = 0u; w < StaticVboDirectory::kWays && found == nullptr; ++w) {
++                StaticVboEntry &cand = static_vbo_slots_[base + w];
++                if (cand.key == key && cand.layout == want_layout) {
++                    found = &cand;
++                    front = StaticFront{key, static_cast<std::uint32_t>(base + w)};
++                }
++            }
++            if (found == nullptr) return nullptr;
++        }
++        found->last_used_frame = frames;
++        found->last_used_list = list_serial;
++        return found;
++    }
++
+     const StaticVboEntry *resolve_or_upload_static_vbo(const DrawCall &call, VertexLayoutKind want_layout) {
+         if (call.static_mesh_key == 0u) return nullptr;
+         const std::size_t base =
+@@ -4113,6 +4319,7 @@ struct GlRenderer::Impl {
+             ++ub_used_;
+             ++ub_win_uploaded_;
+         }
++        const ProfPartScope prof_upload(*this, kPpMesh);
+         StaticVboEntry &slot = static_vbo_slots_[slot_idx];
+         if (slot.key != 0u) {
+             static_vbo_dir_.resident_key[slot_idx].store(0u, std::memory_order_release);
+@@ -4228,9 +4435,14 @@ struct GlRenderer::Impl {
+                     scratch_bound = false;
+                 }
+             }
+-            glp::buffer_use_mapped(GL_ARRAY_BUFFER, entry.vbo_ptr);
+-            glp::buffer_use_mapped(GL_ELEMENT_ARRAY_BUFFER, entry.ibo_ptr);
+-            if (!settings.null_draw) {
++            const bool direct = glp::kHasMappedTriangles && settings.mapped_draw && !precomp_on_ && state.mode == GL_TRIANGLES;
++            if (!direct) {
++                glp::buffer_use_mapped(GL_ARRAY_BUFFER, entry.vbo_ptr);
++                glp::buffer_use_mapped(GL_ELEMENT_ARRAY_BUFFER, entry.ibo_ptr);
++            }
++            if (direct) {
++                if (!settings.null_draw) timed_draw([&] { glp::draw_mapped_triangles(static_cast<GLsizei>(entry.index_count), entry.vbo_ptr, entry.ibo_ptr); });
++            } else if (!settings.null_draw) {
+                 if (precomp_on_) {
+                     timed_draw([&] { glp::draw_static_elements(state.mode, static_cast<GLsizei>(entry.index_count)); }, kPbDrawPc);
+                     if (prof_live) ++gp.pc_calls;
+@@ -4280,6 +4492,7 @@ struct GlRenderer::Impl {
+         // Batches in scratch memory are drawn where they are, as buffer objects (the driver neither copies client
+         // arrays nor scans the indices for the vertex range); others from client arrays.
+         const bool scratch = mapped && !settings.null_draw;
++        const bool direct = glp::kHasMappedTriangles && scratch && settings.mapped_draw && glp::has_vao() && state.mode == GL_TRIANGLES;
+         const std::uint8_t *base = vdata;
+         const void *indices = idata;
+         const bool compact = batch_layout != VertexLayoutKind::Full40;
+@@ -4325,8 +4538,10 @@ struct GlRenderer::Impl {
+                     scratch_layout_ = batch_layout;
+                 }
+             }
+-            glp::buffer_use_mapped(GL_ARRAY_BUFFER, vdata);
+-            glp::buffer_use_mapped(GL_ELEMENT_ARRAY_BUFFER, idata);
++            if (!direct) {
++                glp::buffer_use_mapped(GL_ARRAY_BUFFER, vdata);
++                glp::buffer_use_mapped(GL_ELEMENT_ARRAY_BUFFER, idata);
++            }
+             indices = nullptr;
+             ++st().scratch_batches;
+         } else {
+@@ -4341,7 +4556,8 @@ struct GlRenderer::Impl {
+                     glp::scratch_mark_dirty(idata, icount * sizeof(std::uint16_t));
+             }
+             timed_draw([&] {
+-                glDrawElements(state.mode, static_cast<GLsizei>(icount), GL_UNSIGNED_SHORT, indices);
++                if (direct) glp::draw_mapped_triangles(static_cast<GLsizei>(icount), vdata, idata);
++                else glDrawElements(state.mode, static_cast<GLsizei>(icount), GL_UNSIGNED_SHORT, indices);
+             });
+         }
+         ++st().gl_draws;
+@@ -5828,6 +6044,359 @@ struct GlRenderer::Impl {
+         for (std::size_t offset = 0u; offset < kPart; offset += 32u) __builtin_prefetch(at + offset, 0, 3);
+     }
+ 
++    // ---- gl_memo: the derived state of the draws seen before (docs/GL_RENDERER.md, "The GL thread of the Vita") ----------------------------------------------------
++    // In a level most draws have the state of a draw of the frame before; only the mesh, the matrices and the vertices are new. submit()
++    // derived that state (target, texture lookup, alpha facts, elisions, filters, program flags) anew each time, from some twenty cache lines of a call that
++    // another core wrote. Here the poster's hash of those words finds it in a table. What a draw does besides its state is done as submit() does it:
++    // matrices, lights, material, bones, counters, batching and the draw itself.
++    // An entry is used only while
++    //  - nothing but such draws came since a draw that submit() handled in full, to the same target (memo_env_: a present, a picture upload, a
++    //    read-back, a 2D draw, a clear end it), so the steps submit() makes for the frame and the target have been made;
++    //  - no texture, target or option it was derived with has changed (memo_gen_, TextureEntry::content);
++    //  - its texture is valid in this display list: the first use in a list repeats acquire_texture()'s own test for a known texture (palette
++    //    fingerprint, age, periodic content check), and whenever that would do more than look, submit() does it.
++    enum MemoCount : std::uint32_t {
++        kMcAlphaTested = 1u, kMcAlphaElided = 2u, kMcBlend = 4u, kMcBlendElided = 8u, kMcSmooth = 16u, kMcMips = 32u, kMcPackMips = 64u, kMcPixelLit = 128u
++    };
++    struct MemoNote {   // of the draw submit() is working on
++        std::uint32_t counts{};
++        std::uint64_t scene_draws{}, frame_xform{};
++    };
++    struct MemoEnv {
++        bool ok{};
++        std::uint32_t scene_inc{}, xform_inc{};   // what one more 3D draw adds to scene_draws and ss_frame_xform
++        std::uint32_t cls{};                      // memo_class() of the target
++        Target *target{};
++    } memo_env_;
++    // What a state takes from its target besides the address: targets that agree in these words give the same state (a game's two display buffers).
++    struct TargetClass {
++        std::uint32_t stride{}, format{}, width{}, height{}, psp_width{}, psp_height{}, scale_bits{}, flip{};
++    };
++    static constexpr std::size_t kMemoClasses = 8u;
++    std::array<TargetClass, kMemoClasses> memo_classes_{};
++    std::uint32_t memo_class_count_{};
++    std::uint32_t memo_class(const Target &t, bool flip) {
++        TargetClass c{t.stride, t.format, t.width, t.height, t.psp_width, t.psp_height, 0u, flip ? 1u : 0u};
++        std::memcpy(&c.scale_bits, &t.scale, sizeof(c.scale_bits));
++        for (std::uint32_t i = 0u; i < memo_class_count_; ++i)
++            if (same_words(&memo_classes_[i], &c, sizeof(c) / 4u)) return i;
++        if (memo_class_count_ == kMemoClasses) {   // never seen: a game has a few targets; the entries' numbers start again
++            memo_class_count_ = 0u;
++            ++memo_gen_;
++        }
++        memo_classes_[memo_class_count_] = c;
++        return memo_class_count_++;
++    }
++    struct MemoEntry {
++        std::uint32_t lo{}, hi{};
++        std::uint32_t gen{};              // memo_gen_ it was made in; 0: empty
++        std::uint32_t tex_content{};
++        TextureEntry *tex{};
++        std::uint32_t cls{};
++        std::uint32_t base_id{};          // memo_base() of its words
++        std::uint64_t tex_list{};         // the display list its texture was last looked at in
++        std::uint32_t clut_at{}, clut_len{};
++        std::array<std::uint32_t, 4> clut_fp{};
++        std::uint32_t counts{};
++        alignas(16) std::uint32_t words[kDrawStateCompared / 4u]{};   // the DrawState, without what a version names
++    };
++    static constexpr std::size_t kMemoEntries = 512u;   // sets of two (a street of 850 draws has about 260 states)
++    std::array<std::array<MemoEntry, 2>, kMemoEntries> memo_table_{};
++    std::uint32_t memo_gen_{1u};
++    bool ignore_prep_{};                 // submit_unprepared(): the draw's gl_prep may be half written
++    DrawState memo_state_{};             // the state of the last memo draw
++    const MemoEntry *memo_state_of_{};   // whose words it holds (null: nobody's)
++    std::uint32_t memo_no_run_{}, memo_new_{}, memo_tex_{}, memo_mesh_{};   // why submit() had to: nothing to follow, a state not known, its texture, its mesh
++    std::uint32_t memo_short_{};   // draws whose GL state was the last one's but for the texture
++    std::uint32_t memo_used_{}, memo_missed_{}, memo_checked_{}, memo_bad_{}, memo_logged_{}, memo_made_{};
++
++    // The words of a state that change without the key changing: they are filled in per draw.
++    static void memo_blank(DrawState &state) noexcept {
++        state.target = 0u;
++        state.fog[0] = state.fog[1] = 0.0f;
++        state.environment_low = state.environment_high = state.material_low = state.material_high = 0u;
++        state.matrix_serial_low = state.matrix_serial_high = 0u;
++        state.bone_serial = 0u;
++    }
++
++    // Two thirds of a level's draws differ from the draw before them in the texture alone. States that are equal without the texture and its sampler get the same
++    // number here, and apply_state() leaves out everything but the texture when the number and the words that change per draw are those it applied last.
++    // The number is made by comparing the words, not from a hash.
++    static constexpr std::size_t kMemoBases = 192u;
++    struct BaseWords {
++        std::uint32_t w[kDrawStateCompared / 4u];
++    };
++    std::vector<BaseWords> memo_bases_;
++    std::uint32_t memo_base(DrawState &blanked) {
++        blanked.texture = 0u;
++        blanked.min_filter = blanked.mag_filter = blanked.wrap_s = blanked.wrap_t = 0u;
++        BaseWords words;
++        std::memcpy(words.w, &blanked, sizeof(words.w));
++        for (std::size_t i = 0u; i < memo_bases_.size(); ++i)
++            if (same_words(memo_bases_[i].w, words.w, kDrawStateCompared / 4u)) return static_cast<std::uint32_t>(i) + 1u;
++        if (memo_bases_.capacity() == 0u) memo_bases_.reserve(kMemoBases);
++        memo_bases_.push_back(words);
++        return static_cast<std::uint32_t>(memo_bases_.size());
++    }
++    // The words memo_blank() clears: everything a numbered state still depends on.
++    struct DynamicWords {
++        std::uint32_t w[10];
++    };
++    static DynamicWords memo_dynamic(const DrawState &s) noexcept {
++        DynamicWords d{{s.target, 0u, 0u, s.environment_low, s.environment_high, s.material_low, s.material_high, s.matrix_serial_low, s.matrix_serial_high, s.bone_serial}};
++        std::memcpy(&d.w[1], s.fog, 2u * sizeof(float));
++        return d;
++    }
++    // What apply_state() applied last, while nothing else has touched the GL state since: only draws in a run of the memo's leave it standing.
++    bool applied_ok_{};
++    std::uint32_t applied_base_{};
++    DynamicWords applied_dynamic_{};
++    void end_memo_run() noexcept {
++        memo_env_.ok = false;
++        applied_ok_ = false;
++    }
++
++    // The entry for a draw, or null: submit() has to handle it. Its texture is valid for this display list afterwards.
++    MemoEntry *memo_find(const GlPrep &p, const GuestMemory &memory) {
++        auto &set = memo_table_[p.m_lo & (kMemoEntries - 1u)];
++        MemoEntry *m = &set[0];
++        if (m->lo != p.m_lo || m->hi != p.m_hi) m = &set[1];
++        if (m->lo != p.m_lo || m->hi != p.m_hi || m->gen != memo_gen_ || m->cls != memo_env_.cls || p.m_target != memo_env_.target->address) {
++            ++memo_new_;
++            return nullptr;
++        }
++        if (m->tex != nullptr) {
++            TextureEntry &entry = *m->tex;
++            if (entry.content != m->tex_content || entry.hd.pending || entry.upload_failed || entry.ui_deferred) {
++                ++memo_tex_;
++                return nullptr;
++            }
++            if (m->tex_list != list_serial) {
++                // acquire_texture()'s test of a texture it knows; anything else is its work.
++                if (settings.texture_always_validate || entry.volatile_until >= frames || entry.uses <= kYoungUses ||
++                    (settings.texture_check_interval != 0u && frames - entry.last_check >= settings.texture_check_interval) ||
++                    (m->clut_len != 0u && clut_fingerprint(memory.raw_pointer(m->clut_at, m->clut_len), m->clut_len) != m->clut_fp)) {
++                    ++memo_tex_;
++                    return nullptr;
++                }
++                m->tex_list = list_serial;
++            }
++        }
++        return m;
++    }
++
++    bool submit_memo(const DrawCall &call, const GlPrep &p, const GuestMemory &memory) {
++        MemoEntry *const m = memo_find(p, memory);
++        if (m == nullptr) return false;
++        const auto layout = static_cast<VertexLayoutKind>(reinterpret_cast<const DrawState *>(m->words)->vertex_layout);
++        // The mesh first: nothing may have been counted when submit() has to upload it.
++        const std::uint64_t mesh = static_cast<std::uint64_t>(p.m_mesh_hi) << 32u | p.m_mesh_lo;
++        const StaticVboEntry *mesh_entry = nullptr;
++        if (mesh != 0u) {
++            if (!settings.static_vbo) return false;
++            mesh_entry = find_static_vbo(mesh, layout);
++            if (mesh_entry == nullptr) {
++                ++memo_mesh_;
++                return false;
++            }
++        } else if (p.stream_valid != kGlStreamValid || settings.prep_offload < 2u || !stream_usable(p, layout)) {
++            return false;
++        }
++        // From here on the draw is this function's. What submit() counts:
++        Target &target = *memo_env_.target;
++        GlStats &stats = st();
++        ++stats.submits;
++        ++draws;
++        ++frame_draws;
++        ++prep_used_;
++        ++memo_used_;
++        stats.vertices_in += p.m_vcount;
++        scene_draws += memo_env_.scene_inc;
++        ss_frame_xform += memo_env_.xform_inc;
++        const std::uint32_t counts = m->counts;
++        if ((counts & kMcAlphaTested) != 0u) {
++            ++stats.alpha_tested;
++            ++pev_.alpha_draws;
++            if ((counts & kMcAlphaElided) != 0u) {
++                ++stats.alpha_elided;
++                ++pev_.alpha_dropped;
++            }
++        }
++        if ((counts & kMcBlend) != 0u) {
++            ++stats.blend_draws;
++            ++pev_.blend_draws;
++            if ((counts & kMcBlendElided) != 0u) {
++                ++stats.blend_elided;
++                ++pev_.blend_elided;
++            }
++        }
++        if ((counts & (kMcSmooth | kMcMips | kMcPackMips | kMcPixelLit)) != 0u) {
++            if ((counts & kMcSmooth) != 0u) ++stats.smooth_draws;
++            if ((counts & kMcMips) != 0u) ++stats.mip_draws;
++            if ((counts & kMcPackMips) != 0u) ++stats.mip_draws;
++            if ((counts & kMcPixelLit) != 0u) ++stats.pixel_lit_draws;
++        }
++        if (p.m_skin != 0u) ++stats.gpu_skin_draws;
++        if (m->tex != nullptr) {
++            TextureEntry &entry = *m->tex;
++            ++stats.texture_hits;
++            entry.last_used = frames;
++            entry.list_serial = list_serial;
++            ++entry.uses;
++        }
++        if (prof_live) (void)prof_lap(kPbDerive);
++        // The matrices, as submit() has them.
++        const std::uint64_t matrix_version = static_cast<std::uint64_t>(p.m_matrix_hi) << 32u | p.m_matrix_lo;
++        if (!memo_valid || matrix_version != memo_matrix_version) {
++            memo_matrices(call);
++        }
++        DrawState &state = memo_state_;
++        if (memo_state_of_ != m) {
++            std::memcpy(&state, m->words, kDrawStateCompared);
++            state.base_id = m->base_id;
++            memo_state_of_ = m;
++        }
++        const bool lit = p.lit != 0u, fogged = p.fogged != 0u;
++        state.target = target.address;
++        state.matrix_serial_low = static_cast<std::uint32_t>(memo_serial);
++        state.matrix_serial_high = static_cast<std::uint32_t>(memo_serial >> 32u);
++        state.fog[0] = p.fog[0];
++        state.fog[1] = p.fog[1];
++        state.environment_low = p.environment_low;
++        state.environment_high = p.environment_high;
++        state.material_low = p.material_low;
++        state.material_high = p.material_high;
++        state.bone_serial = p.m_skin != 0u ? p.m_bone_serial : 0u;
++        if (prof_live) (void)prof_lap(kPbGlue);
++        bool merge = false;
++        if (mesh_entry == nullptr) {
++            merge = settings.merge_draws && batch_open && batch_is_stream_ && sb_.chunk == p.s_chunk && sb_.last_sseq + 1u == p.s_sseq &&
++                    same_words(&state, &batch_state, kDrawStateCompared / 4u);
++        }
++        if (batch_open && !merge) {
++            if (settings.merge_break_stats && mesh_entry == nullptr) count_merge_break(state);
++            flush();
++        }
++        if (lit || fogged) {
++            if (!environment_valid || environment_version != (static_cast<std::uint64_t>(p.environment_high) << 32u | p.environment_low)) refresh_environment(call);
++            if (lit && material_version != (static_cast<std::uint64_t>(p.material_high) << 32u | p.material_low)) refresh_material(call);
++        }
++        DrawState *into = &state;
++        if (mesh_entry == nullptr) {
++            if (!merge) {
++                std::memcpy(&batch_state, &state, kDrawStateCompared);
++                batch_state.base_id = state.base_id;
++            }
++            into = &batch_state;
++        }
++        if (!merge) {
++            std::memcpy(into->transform, memo_transform.data(), sizeof(into->transform));
++            if (lit) std::memcpy(into->world, memo_world.data(), sizeof(into->world));   // the call's: one version, one set of matrices
++            if (fogged) {
++                into->view_z[0] = memo_view_world[2];
++                into->view_z[1] = memo_view_world[6];
++                into->view_z[2] = memo_view_world[10];
++                into->view_z[3] = memo_view_world[14];
++            }
++            if (p.m_skin != 0u) std::memcpy(into->bones, call.bone_rows, (p.m_skin <= 4u ? 48u : 96u) * sizeof(float));
++        }
++        if (mesh_entry != nullptr) {
++            draw_static_vbo(state, *mesh_entry, target);   // counts the target's draws
++            return true;
++        }
++        batch_open = true;
++        stream_append(p, merge);
++        ++pst_used_;
++        if (merge) ++stats.merged;
++        ++target.draw_serial;
++        ++target.draws;
++        if (!settings.merge_draws) flush();
++        return true;
++    }
++
++    // submit() has drawn a 3D draw in full: the next ones may use the memo, and this one's state goes into it when the draw can (`keep`).
++    void memo_note(const DrawCall &call, const GuestMemory &memory, const DrawState &state, Target &target, const TextureBinding &binding, bool textured,
++                   bool direct_flip, bool keep, const MemoNote &note) {
++        if (call.through || call.clear_mode || composite_seen || pending_picture == &target || last_target_ptr_ != &target || target.unusable ||
++            target.last_drawn_frame != frames || target.guest_word_count == 0u ||
++            (call.target.color_stride >= 512u && (ss_phase != SsPhase::Done || ss_active_frame)) || settings.draw_first != 0u || settings.draw_last != 0u ||
++            settings.alpha_census || settings.trace || settings.prep_verify || hd.dumping())
++            return;
++        memo_env_.ok = true;
++        memo_env_.cls = memo_class(target, direct_flip);
++        memo_env_.target = &target;
++        memo_env_.scene_inc = static_cast<std::uint32_t>(scene_draws - note.scene_draws);
++        memo_env_.xform_inc = static_cast<std::uint32_t>(ss_frame_xform - note.frame_xform);
++        if (!keep) return;
++        if (memo_bases_.size() >= kMemoBases) {   // another level, another set of states: the numbers start again, and with them the entries
++            memo_bases_.clear();
++            ++memo_gen_;
++            applied_ok_ = false;
++            batch_state.base_id = 0u;
++        }
++        TextureEntry *const entry = textured ? binding.entry : nullptr;
++        if (textured) {
++            // Only a texture nothing is outstanding for: note_3d_use() has nothing left to find out or to build.
++            if (entry == nullptr || binding.from_target || binding.hd_movie || binding.cpu_picture || entry->hd.pending || entry->ui_deferred || entry->upload_failed)
++                return;
++            if ((opt.smooth || opt.mips) && !entry->hd.replaced &&
++                (!entry->traits_known || (opt.mips && !entry->mips_tried) ||
++                 (entry->uv_verdict == 0u && entry->uv_checks < 2u && (call.texture.wrap_s != 0u || call.texture.wrap_t != 0u))))
++                return;
++        }
++        const GlPrep &p = call.gl_prep;
++        auto &set = memo_table_[p.m_lo & (kMemoEntries - 1u)];
++        MemoEntry *m = &set[0];
++        if (m->lo != p.m_lo || m->hi != p.m_hi) {
++            // The one with the same key, else one that is stale, else the first (its entry moves to the second place).
++            if ((set[1].lo != p.m_lo || set[1].hi != p.m_hi) && set[1].gen == memo_gen_ && m->gen == memo_gen_) set[1] = set[0];
++            else if (m->gen == memo_gen_) m = &set[1];
++        }
++        memo_state_of_ = nullptr;
++        m->lo = p.m_lo;
++        m->hi = p.m_hi;
++        m->gen = memo_gen_;
++        m->cls = memo_env_.cls;
++        m->counts = note.counts;
++        m->tex = entry;
++        m->tex_content = entry != nullptr ? entry->content : 0u;
++        m->tex_list = ~0ull;
++        m->clut_at = m->clut_len = 0u;
++        if (entry != nullptr && is_indexed(call.texture.format)) {
++            std::uint32_t first = 0u, last = 0u;
++            clut_range(call.texture, first, last);
++            m->clut_at = call.texture.clut_address + first;
++            m->clut_len = last - first;
++            m->clut_fp = clut_fingerprint(memory.raw_pointer(m->clut_at, m->clut_len), m->clut_len);
++        }
++        alignas(DrawState) unsigned char copy[kDrawStateCompared];
++        std::memcpy(copy, &state, kDrawStateCompared);
++        memo_blank(*reinterpret_cast<DrawState *>(copy));
++        std::memcpy(m->words, copy, kDrawStateCompared);
++        m->base_id = memo_base(*reinterpret_cast<DrawState *>(copy));
++        ++memo_made_;
++    }
++
++    // gl_memo_verify: `state` is what submit() derived for the draw that `m` was found for.
++    void memo_check(const MemoEntry &m, const DrawState &state, const MemoNote &note, VertexLayoutKind layout) {
++        alignas(DrawState) unsigned char copy[kDrawStateCompared];
++        std::memcpy(copy, &state, kDrawStateCompared);
++        memo_blank(*reinterpret_cast<DrawState *>(copy));
++        ++memo_checked_;
++        std::uint32_t at = ~0u;
++        std::uint32_t words[kDrawStateCompared / 4u];
++        std::memcpy(words, copy, sizeof(words));
++        for (std::uint32_t i = 0u; i < kDrawStateCompared / 4u && at == ~0u; ++i)
++            if (words[i] != m.words[i]) at = i;
++        if (at == ~0u && m.counts == note.counts && reinterpret_cast<const DrawState *>(m.words)->vertex_layout == static_cast<std::uint32_t>(layout)) return;
++        ++memo_bad_;
++        if (memo_logged_ < 16u) {
++            ++memo_logged_;
++            std::cerr << "[glmemo] MISMATCH draw " << draws << ": word " << static_cast<int>(at) << " of the state (now " << std::hex << (at != ~0u ? words[at] : 0u) << ", kept "
++                      << (at != ~0u ? m.words[at] : 0u) << "), counts " << note.counts << "/" << m.counts << std::dec << std::endl;
++        }
++    }
++
+     void memo_matrices(const DrawCall &call) {
+         memo_view_world = multiply(call.view, call.world);
+         memo_transform = multiply(call.projection, memo_view_world);
+@@ -5858,6 +6427,21 @@ struct GlRenderer::Impl {
+         if (!ready) return;
+         const Span timing_submit(*this, &GlTimes::submit_us);
+         const ProfSubmit prof_submit(*this);
++        const bool memo_able = settings.memo && !ignore_prep_ && call.gl_prep.valid == kGlPrepVersion && call.gl_prep.m_valid == kGlMemoValid;
++        const MemoEntry *memo_ref = nullptr;   // gl_memo_verify: what the memo would have used for this draw
++        if (memo_able) {
++            if (!settings.memo_verify) {
++                if (memo_env_.ok && submit_memo(call, call.gl_prep, memory)) return;
++            } else if (memo_env_.ok) {
++                memo_ref = memo_find(call.gl_prep, memory);
++            }
++            ++memo_missed_;
++            if (!memo_env_.ok) ++memo_no_run_;
++        }
++        end_memo_run();   // set again at the end, by a 3D draw that leaves everything as the next one will find it
++        MemoNote note;
++        note.scene_draws = scene_draws;
++        note.frame_xform = ss_frame_xform;
+         if (settings.fast_state) {
+             // The draw after this one: the next slot of the ring this call lies in (see prefetch_next_call).
+             const auto here = reinterpret_cast<std::uintptr_t>(&call);
+@@ -6001,6 +6585,7 @@ struct GlRenderer::Impl {
+         target.last_drawn_frame = frames;
+         bool clear_draw = false;
+         if (call.clear_mode) {
++            const ProfPartScope prof_clear(*this, kPpClear);
+             if (settings.clear_sprites || !settings.use_glclear) {
+                 if (clear_sprite_batch(call, target)) return;
+             }
+@@ -6039,7 +6624,7 @@ struct GlRenderer::Impl {
+         bool alpha_test = alpha_enabled && call.alpha_test.function != 1u;
+         const bool lit = !clear_draw && call.lighting_enabled && settings.lighting && !through;
+         // gl_prep_offload: the block the poster made (null: derive it all here, as before). With gl_prep_verify the block is only compared.
+-        const GlPrep *const prep_block = (!clear_draw && settings.prep_offload && call.gl_prep.valid == kGlPrepVersion) ? &call.gl_prep : nullptr;
++        const GlPrep *const prep_block = (!clear_draw && settings.prep_offload && !ignore_prep_ && call.gl_prep.valid == kGlPrepVersion) ? &call.gl_prep : nullptr;
+         const GlPrep *const prep = settings.prep_verify ? nullptr : prep_block;
+         const bool prep_check = prep_block != nullptr && settings.prep_verify;
+         std::uint32_t prep_bad = 0u;
+@@ -6080,11 +6665,13 @@ struct GlRenderer::Impl {
+         bool alpha_facts_ready = false;
+         if (alpha_test) {
+             ++st().alpha_tested;
+-            perf::count_alpha_test_draw();
++            ++pev_.alpha_draws;
++            note.counts |= kMcAlphaTested;
+             if (settings.alpha_elide && alpha_test_cannot_fail(call, binding, textured, lit, memory, alpha_facts, alpha_facts_ready)) {
+                 alpha_test = false;
++                note.counts |= kMcAlphaElided;
+                 ++st().alpha_elided;
+-                perf::count_alpha_test_dropped();
++                ++pev_.alpha_dropped;
+             }
+         }
+         const bool can_rect_clamp = through && textured && settings.rect_clamp;
+@@ -6112,6 +6699,7 @@ struct GlRenderer::Impl {
+         // Only the compared words are cleared: the matrices after them are written when the program uses them.
+         DrawState state;
+         std::memset(&state, 0, kDrawStateCompared);
++        state.base_id = 0u;
+         state.mode = call.primitive == PrimitiveType::Lines || call.primitive == PrimitiveType::LineStrip ? GL_LINES
+                                                                                                          : GL_TRIANGLES;
+         state.target = target.address;
+@@ -6196,7 +6784,8 @@ struct GlRenderer::Impl {
+         bool blend_elided = false;
+         if (blend.enable) {
+             ++st().blend_draws;
+-            perf::count_gl_event(perf::GlEvent::BlendDraws);
++            ++pev_.blend_draws;
++            note.counts |= kMcBlend;
+             if (settings.blend_elide && blend_cannot_change_source(call, blend, binding, textured, lit, memory, alpha_facts, alpha_facts_ready)) {
+                 // Drawn as ONE / ZERO with blending off: the same colour, and the alpha written is the source's either way.
+                 blend.enable = false;
+@@ -6230,8 +6819,9 @@ struct GlRenderer::Impl {
+             (call.alpha_test.mask & 0xFFu) == 0xFFu && call.alpha_test.reference == 0u &&
+             (call.alpha_test.function == 6u || call.alpha_test.function == 3u)) {
+             alpha_test = false;
++            note.counts |= kMcAlphaElided;
+             ++st().alpha_elided;
+-            perf::count_alpha_test_dropped();
++            ++pev_.alpha_dropped;
+         }
+         // Texture.
+         if (textured) {
+@@ -6248,10 +6838,12 @@ struct GlRenderer::Impl {
+                 // part of an atlas.
+                 if (opt.smooth && filterable && texture.traits.transparent == 0u && (!linear_min || !linear_mag)) {
+                     linear_min = linear_mag = true;
++                    note.counts |= kMcSmooth;
+                     ++st().smooth_draws;
+                 }
+                 if (opt.mips && filterable && texture.mip_levels > 1u) {
+                     with_mips = true;
++                    note.counts |= kMcMips;
+                     ++st().mip_draws;
+                 }
+             }
+@@ -6273,7 +6865,10 @@ struct GlRenderer::Impl {
+                 const GLenum hd_mip_min = (settings.trilinear || opt.mip_blend) ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR_MIPMAP_NEAREST;
+                 state.min_filter = pack_mips ? hd_mip_min : GL_LINEAR;
+                 state.mag_filter = (smooth || linear_mag) ? GL_LINEAR : GL_NEAREST;
+-                if (pack_mips && !through) ++st().mip_draws;
++                if (pack_mips && !through) {
++                    note.counts |= kMcPackMips;
++                    ++st().mip_draws;
++                }
+             }
+             if (sharpen) {
+                 // The shader's weights assume the hardware's bilinear fetch.
+@@ -6404,6 +6999,9 @@ struct GlRenderer::Impl {
+ 
+         if (prof_live) (void)prof_lap(kPbGlue);
+         prefetch_next_call(3u);
++        if (blend_elided) note.counts |= kMcBlendElided;
++        if (pixel_lit) note.counts |= kMcPixelLit;
++        if (memo_ref != nullptr) memo_check(*memo_ref, state, note, draw_layout);
+         if (!clear_draw && settings.static_vbo && call.static_mesh_key != 0u && !through && state.mode == GL_TRIANGLES) {
+             if (const StaticVboEntry *static_entry = resolve_or_upload_static_vbo(call, draw_layout)) {
+                 if (batch_open) flush();
+@@ -6416,9 +7014,10 @@ struct GlRenderer::Impl {
+                     std::memcpy(state.bones, call.bone_rows, (skin_bones <= 4u ? 48u : 96u) * sizeof(float));
+                 }
+                 draw_static_vbo(state, *static_entry, target);
++                if (settings.memo) memo_note(call, memory, state, target, binding, textured, direct_flip, memo_able, note);
+                 if (blend_elided) {
+                     ++st().blend_elided;
+-                    perf::count_gl_event(perf::GlEvent::BlendElided);
++                    ++pev_.blend_elided;
+                 }
+                 if (settings.trace) {
+                     std::uint64_t signature = 1469598103934665603ull;
+@@ -6457,6 +7056,7 @@ struct GlRenderer::Impl {
+         const bool was_open = batch_open;
+         if (!merge) {
+             std::memcpy(&batch_state, &state, kDrawStateCompared);
++            batch_state.base_id = 0u;
+             if (!through) std::memcpy(batch_state.transform, memo_transform.data(), sizeof(batch_state.transform));
+             if (lit) std::memcpy(batch_state.world, call.world.data(), sizeof(batch_state.world));
+             if (fogged) std::memcpy(batch_state.view_z, state.view_z, sizeof(batch_state.view_z));
+@@ -6483,7 +7083,7 @@ struct GlRenderer::Impl {
+         if (merge && (sref != nullptr || batch_indices.size() > 0u)) ++st().merged;
+         if (blend_elided) {
+             ++st().blend_elided;
+-            perf::count_gl_event(perf::GlEvent::BlendElided);
++            ++pev_.blend_elided;
+             if (settings.alpha_census) {
+                 float box[4];
+                 if (draw_bounds(call, through, target, batch_state.transform, box)) {
+@@ -6500,6 +7100,7 @@ struct GlRenderer::Impl {
+         }
+         ++target.draw_serial;
+         ++target.draws;
++        if (settings.memo) memo_note(call, memory, state, target, binding, textured, direct_flip, memo_able && sref != nullptr, note);
+         if (settings.trace) {
+             // sig: a hash of the compared words, so a trace shows which draws could have shared a batch.
+             std::uint64_t signature = 1469598103934665603ull;
+@@ -6600,6 +7201,7 @@ struct GlRenderer::Impl {
+     void upload(std::uint32_t display_address, const std::uint8_t *pixels, std::uint32_t width, std::uint32_t height,
+                 std::uint32_t stride) {
+         if (!ready || pixels == nullptr || width == 0u || height == 0u || stride < width) return;
++        end_memo_run();
+         CpuPicture &pic = acquire_cpu_picture(display_address);
+         pic.slot ^= 1u;
+         GLuint &tex = pic.tex[pic.slot];
+@@ -6652,6 +7254,9 @@ struct GlRenderer::Impl {
+     }
+ 
+     bool present(std::uint32_t display_address) {
++        const ProfPartScope prof_present(*this, kPpPresent);
++        flush_perf_events();
++        end_memo_run();
+         const bool need_present_clock = fast_forward || settings.timing != 0u || (settings.use_port_options && opt.aa_auto);
+         const Clock::time_point present_start = need_present_clock ? Clock::now() : Clock::time_point{};
+         const std::uint64_t ge_draws = frame_draws;
+@@ -6785,6 +7390,7 @@ struct GlRenderer::Impl {
+ 
+     // The last picture again, with the overlay on top and no game drawing: the paused menu's tick.
+     bool present_overlay() {
++        end_memo_run();
+         if (!ready || !has_presented) return false;
+         flush();
+         Target *target = find_target(presented);
+@@ -6914,6 +7520,9 @@ bool apply_gl_setting(GlSettings &settings, const std::string &name, const std::
+     else if (name == "prof") settings.prof = u32;
+     else if (name == "fast_state") settings.fast_state = flag;
+     else if (name == "prep_offload") settings.prep_offload = std::min(u32, 2u);
++    else if (name == "memo") settings.memo = flag;
++    else if (name == "mapped_draw") settings.mapped_draw = flag;
++    else if (name == "memo_verify") settings.memo_verify = flag;
+     else if (name == "prep_verify") settings.prep_verify = flag;
+     else if (name == "prep_stream_chunks") settings.prep_stream_chunks = std::min(u32, 64u);
+     else if (name == "prep_stream_on_walker") settings.prep_stream_on_walker = flag;
+@@ -7015,7 +7624,7 @@ bool apply_gl_setting(GlSettings &settings, const std::string &name, const std::
+ const std::vector<std::string> &gl_setting_names() {
+     static const std::vector<std::string> names = {
+         "display_scale", "display_scale_percent", "offscreen_scale", "no_blend_color", "through_depth", "texture_check_interval",
+-        "writeback", "texture_budget_mb", "stats_every", "timing", "gpu_timing", "prof", "precomp", "fast_state", "prep_offload", "prep_verify", "prep_stream_chunks", "prep_stream_depth", "prep_stream_on_walker", "prep_stream_idx_align", "scratch_buffers", "texture_always_validate", "merge", "null_draw", "fill_test", "specialize", "alpha_elide", "alpha_elide_range", "blend_elide", "alpha_census", "target_precreate", "geometry_target_extent", "warm_check", "vgl_gc_pause_ms", "scene_depth_trim", "scene_mask_skip", "scene_opt", "fxaa_quality", "aa_auto", "scene_scale", "scene_scale_percent", "scene_scale_retry_s", "scene_scale_need_idle_us", "aa_auto_retry_s", "aa_auto_need_idle_us", "aa_auto_budget_ms", "aa_auto_min_frames", "test_slow_ms", "test_slow_from", "test_slow_frames", "skip_invisible", "ui_upscale", "ui_upscale_budget_us", "ui_upscale_max_us", "prewarm", "variant_dir", "compact_vertices", "gpu_skin", "static_vbo", "static_vbo_budget_mb", "static_upload_budget", "hd_release_batch", "vgl_skip_redundant", "depth_bits", "target_textures",
++        "writeback", "texture_budget_mb", "stats_every", "timing", "gpu_timing", "prof", "precomp", "fast_state", "prep_offload", "prep_verify", "memo", "memo_verify", "mapped_draw", "prep_stream_chunks", "prep_stream_depth", "prep_stream_on_walker", "prep_stream_idx_align", "scratch_buffers", "texture_always_validate", "merge", "null_draw", "fill_test", "specialize", "alpha_elide", "alpha_elide_range", "blend_elide", "alpha_census", "target_precreate", "geometry_target_extent", "warm_check", "vgl_gc_pause_ms", "scene_depth_trim", "scene_mask_skip", "scene_opt", "fxaa_quality", "aa_auto", "scene_scale", "scene_scale_percent", "scene_scale_retry_s", "scene_scale_need_idle_us", "aa_auto_retry_s", "aa_auto_need_idle_us", "aa_auto_budget_ms", "aa_auto_min_frames", "test_slow_ms", "test_slow_from", "test_slow_frames", "skip_invisible", "ui_upscale", "ui_upscale_budget_us", "ui_upscale_max_us", "prewarm", "variant_dir", "compact_vertices", "gpu_skin", "static_vbo", "static_vbo_budget_mb", "static_upload_budget", "hd_release_batch", "vgl_skip_redundant", "depth_bits", "target_textures",
+         "use_glclear", "clear_sprites", "quad_clear", "rect_clamp", "cull", "lighting", "fog", "alpha_test", "blend", "depth_test", "flip_winding",
+         "trace", "trace_targets", "draw_first", "draw_last", "direct_display", "direct_fbo0", "auto_prefer_msaa", "trilinear", "shader_fp16", "tex16",
+         "lod_bias", "msaa_override", "glow_mode", "easu_branch", "auto_msaa_samples", "target_budget_mb",
+@@ -7108,6 +7717,7 @@ bool GlRenderer::initialize(const RendererConfig &, std::string &error) {
+ }
+ 
+ void GlRenderer::shutdown() {
++    impl_->end_memo_run();
+     Impl &impl = *impl_;
+     if (!impl.ready) return;
+     impl.ready = false;
+@@ -7178,6 +7788,7 @@ bool GlRenderer::available() const noexcept { return impl_->ready; }
+ void GlRenderer::begin_display_list() {
+     Impl &impl = *impl_;
+     if (!impl.ready) return;
++    const Impl::ProfPartScope prof_list(impl, Impl::kPpList);
+     impl.flush();
+     if (impl.hd.tick(impl.frames)) clear_texture_cache();  // gfx.hd_textures changed: every texture is uploaded again
+     if (impl.settings.stats_every != 0u && impl.frames >= impl.next_stats_frame) {
+@@ -7226,6 +7837,30 @@ const StaticVboDirectory *GlRenderer::static_vbo_directory() const noexcept {
+ 
+ void GlRenderer::submit(const DrawCall &call, const GuestMemory &memory) { impl_->submit(call, memory); }
+ 
++void GlRenderer::submit_unprepared(const DrawCall &call, const GuestMemory &memory) {
++    impl_->ignore_prep_ = true;
++    impl_->submit(call, memory);
++    impl_->ignore_prep_ = false;
++}
++
++void GlRenderer::prefetch_draw(const DrawCall &call, unsigned distance) const noexcept {
++    const Impl &impl = *impl_;
++    if (!impl.settings.memo) return;
++    const GlPrep &p = call.gl_prep;
++    if (distance > 1u) {   // the words submit_memo() reads, and those that follow the call in the ring's slot
++        const char *at = reinterpret_cast<const char *>(&p);
++        for (std::size_t o = 0u; o < offsetof(GlPrep, mode) + 32u; o += 32u) __builtin_prefetch(at + o, 0, 3);
++        __builtin_prefetch(at + sizeof(GlPrep), 0, 3);
++        return;
++    }
++    if (p.m_valid != kGlMemoValid) return;
++    const char *entry = reinterpret_cast<const char *>(&impl.memo_table_[p.m_lo & (Impl::kMemoEntries - 1u)][0]);
++    __builtin_prefetch(entry, 0, 3);
++    __builtin_prefetch(entry + 32, 0, 3);
++    if ((p.m_mesh_lo | p.m_mesh_hi) != 0u)
++        __builtin_prefetch(&impl.static_front_[Impl::static_front_slot(static_cast<std::uint64_t>(p.m_mesh_hi) << 32u | p.m_mesh_lo)], 0, 3);
++}
++
+ void GlRenderer::prepare_draw(DrawCall &call) const {
+     if (call.static_mesh_key != 0u && !call.static_mesh_upload) return;
+     // Whether every vertex is opaque (for the alpha-test elision of submit()).
+@@ -7261,6 +7896,7 @@ bool GlRenderer::state_prep_enabled() const noexcept { return impl_->settings.pr
+ void GlRenderer::prepare_state(DrawCall &call, bool vertex_facts_ready, const PrepClock &clock) const noexcept { impl_->prepare_state(call, vertex_facts_ready, clock); }
+ 
+ void GlRenderer::write_back_frame(GuestMemory &memory) {
++    impl_->end_memo_run();
+     Impl &impl = *impl_;
+     if (!impl.ready || !impl.has_presented || impl.settings.writeback == 0u) return;
+     if (++impl.writeback_frames % impl.settings.writeback != 0u) return;
+@@ -7270,6 +7906,7 @@ void GlRenderer::write_back_frame(GuestMemory &memory) {
+ }
+ 
+ void GlRenderer::read_back_framebuffer(std::uint32_t source, GuestMemory &memory) {
++    impl_->end_memo_run();
+     Impl &impl = *impl_;
+     if (!impl.ready) return;
+     impl.scene_scale_end(false, false);
+@@ -7312,6 +7949,7 @@ void GlRenderer::pause_interpolation() {
+ }
+ 
+ void GlRenderer::set_fast_forward(bool on) {
++    impl_->end_memo_run();
+     if (impl_->fast_forward == on) return;
+     impl_->fast_forward = on;
+     impl_->fast_forward_shown = {};
+@@ -7332,6 +7970,7 @@ GlRenderer::AutoAaInfo GlRenderer::auto_aa_info() const noexcept {
+ }
+ 
+ bool GlRenderer::capture_frame(const std::string &path) {
++    impl_->end_memo_run();
+     std::vector<std::uint8_t> rgba;
+     std::uint32_t width = 0u, height = 0u;
+     if (!read_presented(rgba, width, height)) return false;
+@@ -7342,6 +7981,7 @@ std::uint64_t GlRenderer::frames_presented() const noexcept { return impl_->fram
+ std::uint64_t GlRenderer::draws_submitted() const noexcept { return impl_->draws; }
+ 
+ bool GlRenderer::warm_up_step(std::uint64_t quiet_us) {
++    impl_->end_memo_run();
+     Impl &impl = *impl_;
+     if (!impl.ready) return false;
+     const bool cached_only = Impl::warmup_cached_only();
+@@ -7494,6 +8134,7 @@ bool GlRenderer::warm_up_step(std::uint64_t quiet_us) {
+ }
+ 
+ std::size_t GlRenderer::prewarm_shaders() {
++    impl_->end_memo_run();
+     Impl &impl = *impl_;
+     if (!impl.ready) return 0;
+     std::size_t built = 0, failed = 0;
+@@ -7544,6 +8185,7 @@ void GlRenderer::flush() {
+ }
+ 
+ void GlRenderer::finish() {
++    impl_->end_memo_run();
+     if (impl_->ready) {
+         impl_->flush();
+         glFinish();
+diff --git a/host/gpu/gl/gl_renderer.hpp b/host/gpu/gl/gl_renderer.hpp
+index 4def523..e0a4e7c 100644
+--- a/host/gpu/gl/gl_renderer.hpp
++++ b/host/gpu/gl/gl_renderer.hpp
+@@ -81,6 +81,18 @@ struct GlSettings {
+     // gl_prep_verify=1 (with gl_prep_offload=1): the GL thread derives everything as before, compares each prepared word with its own and
+     // counts the differences ([glprep] line, first ones logged); the prepared block is not used. For hardware runs and the replayer.
+     bool prep_verify{false};
++    // gl_memo=1 (with gl_prep_offload): a common 3D draw whose state the renderer has derived before takes the derived state from a table instead of
++    // deriving it again: the poster hashes the words the state comes from (GlPrep::m_*), the GL thread checks that the target, the texture (still
++    // valid in this display list, palette included) and the options are the ones it was derived with. The GL calls are the same.
++    // gl_memo_verify=1: every draw is derived as before and what the table would have given is compared with it ([glmemo] line).
++    // On by default on the Vita: on recorded frames of a mission (600 to 850 draws) the pictures are the same byte for byte with and without it, and
++    // gl_memo_verify finds no difference. gl_memo=0 derives every draw.
++#ifdef __vita__
++    bool memo{true};
++#else
++    bool memo{false};
++#endif
++    bool memo_verify{false};
+     // gl_prep_stream_chunks (phase 2): 1 MiB vertex + 128 KiB index chunks of GPU memory for the stream (0: no stream, phase 1 only); gl_prep_stream_depth:
+     // a chunk written in frame F is reused when the GL thread has finished F + 1 + depth presents; gl_prep_stream_idx_align (1, 2, 4 or 8): each
+     // draw's indices start at a multiple of it, the gap filled with degenerate triangles (8 = the 16-byte alignment batches have always had).
+@@ -102,6 +114,9 @@ struct GlSettings {
+     // texture or vertex streams the previous draw set. An experiment (off): on the Vita each glDrawElements took about
+     // 15 us, and most of what it sets is what the draw before it set.
+     bool vgl_skip_redundant{false};
++    // gl_mapped_draw=1 (vitaGL patch 0020; nothing elsewhere): the draws whose vertices and indices lie in GPU-visible memory (static meshes, the stream, the
++    // scratch batches) go to vitaGL in one call instead of three. The GXM calls are the same.
++    bool mapped_draw{true};
+     // gl_precomp=N (vitaGL variant vcsprecomp, the port's vitaGL patch 0014; off by default): the static-VBO draws (a mesh the
+     // renderer already holds in GPU memory) go through vglDrawElementsPrecomp(), which issues a cached SceGxmPrecomputedDraw
+     // (vertex stream, index pointer, count) in place of sceGxmSetVertexStream + sceGxmDraw and skips vitaGL's own draw set-up.
+@@ -446,6 +461,8 @@ public:
+     // gl_prep_offload: fills call.gl_prep (see GlPrep). Safe to call from any thread but the GL thread's own state is not touched.
+     [[nodiscard]] bool state_prep_enabled() const noexcept override;
+     void prepare_state(DrawCall &call, bool vertex_facts_ready, const PrepClock &clock) const noexcept override;
++    void submit_unprepared(const DrawCall &call, const GuestMemory &memory) override;
++    void prefetch_draw(const DrawCall &call, unsigned distance) const noexcept override;
+     void write_back_frame(GuestMemory &memory) override;
+     void read_back_framebuffer(std::uint32_t source, GuestMemory &memory) override;
+     void upload_frame(std::uint32_t display_address, const std::uint8_t *pixels, std::uint32_t width,
+diff --git a/host/gpu/renderer.hpp b/host/gpu/renderer.hpp
+index 301d26d..13cfe3f 100644
+--- a/host/gpu/renderer.hpp
++++ b/host/gpu/renderer.hpp
+@@ -114,6 +114,11 @@ public:
+     // decode stage); `vertex_facts_ready` is false when the call's vertex-derived fields (vertex_alpha_*, prepared_vertex_alpha) will
+     // still be written by prepare_draw() on the GL thread, so nothing may be taken from them. Thread-safe against the GL thread.
+     [[nodiscard]] virtual bool state_prep_enabled() const noexcept { return false; }
++    // submit() of a draw whose gl_prep must not be looked at (another thread may still be writing it: the prep stage).
++    virtual void submit_unprepared(const DrawCall &call, const GuestMemory &memory) { submit(call, memory); }
++    // Hints on the drawing thread that submit() of this draw is `distance` draws away: the renderer may ask the cache for what it will read. At a
++    // distance of 1 the call is prepared and may be read; further away only its address may be used.
++    virtual void prefetch_draw(const DrawCall &call, unsigned distance) const noexcept { (void)call; (void)distance; }
+     // `clock` (gl_prep_offload=2): the frame counters the poster's stream writes are fenced by (see PrepClock).
+     virtual void prepare_state(DrawCall &call, bool vertex_facts_ready, const PrepClock &clock) const noexcept { (void)call; (void)vertex_facts_ready; (void)clock; }
+     // Writes the framebuffer shown a frame or two ago back to guest VRAM, in
+diff --git a/host/gpu/split_renderer.cpp b/host/gpu/split_renderer.cpp
+index 5a73b28..4a6a5da 100644
+--- a/host/gpu/split_renderer.cpp
++++ b/host/gpu/split_renderer.cpp
+@@ -249,6 +249,13 @@ SplitRenderer::SplitRenderer(std::unique_ptr<Renderer> inner, std::uint32_t draw
+     skin_max_verts_ = env_count("WALK_SKIN_MAX_VERTS", 255u, 1u, 255u);
+     if (skin_merge_on_) merge_on_ = true;   // the skinned pieces are only worth it where they merge
+     prefetch_slots_ = env_count("WALK_PREFETCH", 0u, 0u, 1u) != 0u;
++#ifdef __vita__
++    constexpr std::uint32_t kDrawRunsDefault = 8u;
++#else
++    constexpr std::uint32_t kDrawRunsDefault = 1u;
++#endif
++    // Not with early sync: a job then counts as completed at the walker with no call that would post the last run.
++    draw_runs_ = early_sync_ ? 1u : env_count("GE_DRAW_RUNS", kDrawRunsDefault, 1u, 16u);
+     if (walk_pad_enabled()) {
+         if (auto *cell = walk_pad_cell()) done_ = cell;
+         if (void *line = walk_pad_block()) {
+@@ -267,6 +274,7 @@ SplitRenderer::SplitRenderer(std::unique_ptr<Renderer> inner, std::uint32_t draw
+ }
+ 
+ SplitRenderer::~SplitRenderer() {
++    stop_prep_stage();
+     stop_decode_worker();
+     if (g_instance == this) g_instance = nullptr;
+ }
+@@ -325,6 +333,139 @@ bool SplitRenderer::start_decode_worker() {
+ #endif
+ }
+ 
++// ---- the prep stage ------------------------------------------------------------------------------------------------
++
++void SplitRenderer::start_prep_stage() {
++    const GeWorkerPlatform &platform = ge_worker_platform();
++    const std::uint32_t wanted = env_count("GE_PREP_STAGE", 0u, 0u, 1u);   // off until it is measured on the console: it changes what runs where
++    if (wanted == 0u || !prep_state_ || prepare_on_gl_ || decode_pipe_active() || prep_stage_ || platform.thread_start == nullptr ||
++        platform.event_create == nullptr || platform.event_wait == nullptr)
++        return;
++    if (prep_event_ == nullptr) prep_event_ = platform.event_create();
++    if (prep_event_ == nullptr) return;
++    const auto from = static_cast<std::uint32_t>(draws_posted_);
++    prep_shared_.posted.store(from, std::memory_order_relaxed);
++    prep_shared_.cursor.store(from, std::memory_order_relaxed);
++    prep_shared_.stop.store(false, std::memory_order_relaxed);
++    prep_stage_ = true;
++    prep_thread_ = platform.thread_start(&SplitRenderer::prep_stage_entry, this, "ge-prep", platform.helper_core, 64u * 1024u);
++    if (prep_thread_ == nullptr) prep_stage_ = false;
++}
++
++void SplitRenderer::stop_prep_stage() noexcept {
++    const GeWorkerPlatform &platform = ge_worker_platform();
++    if (prep_thread_ != nullptr) {
++        prep_shared_.stop.store(true, std::memory_order_release);
++        platform.event_signal(prep_event_);
++        platform.thread_join(prep_thread_);
++        prep_thread_ = nullptr;
++    }
++    prep_stage_ = false;
++    if (prep_event_ != nullptr && platform.event_destroy != nullptr) platform.event_destroy(prep_event_);
++    prep_event_ = nullptr;
++}
++
++void SplitRenderer::prep_stage_entry(void *pointer) { static_cast<SplitRenderer *>(pointer)->prep_stage_main(); }
++
++void SplitRenderer::prep_stage_main() {
++#if defined(__vita__) && defined(__arm__)
++    unsigned int fpscr = 0u;   // as the walker: flush to zero, default NaN
++    __asm__ volatile("vmrs %0, fpscr" : "=r"(fpscr));
++    fpscr |= (1u << 24u) | (1u << 25u);
++    __asm__ volatile("vmsr fpscr, %0" : : "r"(fpscr));
++#endif
++    // Between bursts the thread sleeps for a moment instead of spinning: the core is shared with the sound decoder, the disc and the texture loader. The GL
++    // thread is a run of draws (ge_draw_runs) behind the walker in any case, which is about as long as such a sleep.
++    constexpr std::uint64_t kNapUs = 80u, kSleepUs = 4000u;
++    constexpr unsigned kNapsBeforeSleep = 40u;
++    const GeWorkerPlatform &platform = ge_worker_platform();
++    const auto count = static_cast<std::uint32_t>(slots_.size());
++    RingIndex ring;
++    std::uint32_t cursor = prep_shared_.cursor.load(std::memory_order_relaxed);
++    unsigned naps = 0u;
++    while (!prep_shared_.stop.load(std::memory_order_acquire)) {
++        const std::uint32_t posted = prep_shared_.posted.load(std::memory_order_acquire);
++        if (cursor == posted) {
++            if (++naps <= kNapsBeforeSleep) {
++                platform.event_wait(prep_event_, kNapUs);
++            } else {
++                // Nothing for a while (a menu, a loading screen, the end of the frame's walk). The walker signals when it sees the flag; it takes no fence for
++                // it, so a signal can be missed, and the sleep ends by itself: until then the GL thread prepares what it finds unprepared.
++                prep_shared_.sleeping.store(true, std::memory_order_seq_cst);
++                if (cursor == prep_shared_.posted.load(std::memory_order_seq_cst)) platform.event_wait(prep_event_, kSleepUs);
++                prep_shared_.sleeping.store(false, std::memory_order_relaxed);
++            }
++            continue;
++        }
++        naps = 0u;
++        const std::uint64_t t0 = clock_us();
++        std::uint32_t done = 0u;
++        while (cursor != posted) {
++            // What the GL thread has drawn needs nothing any more.
++            const std::uint32_t drawn = done_->load(std::memory_order_relaxed);
++            if (static_cast<std::int32_t>(drawn - cursor) > 0 && static_cast<std::int32_t>(posted - drawn) >= 0) {
++                cursor = drawn;
++                if (cursor == posted) break;
++            }
++            DrawSlot &slot = slots_[ring.of(cursor, count)];
++            std::uint32_t expected = (cursor << 2u) | kPrepRaw;
++            if (slot.prep.compare_exchange_strong(expected, (cursor << 2u) | kPrepBusy, std::memory_order_acquire, std::memory_order_relaxed)) {
++                inner_->prepare_state(slot.call, true, PrepClock{presents_posted_pub_.load(std::memory_order_relaxed), presents_done_.load(std::memory_order_acquire), true});
++                slot.prep.store((cursor << 2u) | kPrepReady, std::memory_order_release);
++                ++done;
++            }
++            ++cursor;
++            prep_shared_.cursor.store(cursor, std::memory_order_release);
++        }
++        prep_shared_.cursor.store(cursor, std::memory_order_release);
++        prep_shared_.made.store(prep_shared_.made.load(std::memory_order_relaxed) + done, std::memory_order_relaxed);
++        prep_shared_.busy_us.store(prep_shared_.busy_us.load(std::memory_order_relaxed) + static_cast<std::uint32_t>(clock_us() - t0), std::memory_order_relaxed);
++    }
++}
++
++bool SplitRenderer::take_prep(DrawSlot &slot, std::uint32_t seq) {
++    const std::uint32_t tag = seq << 2u;
++    std::uint32_t seen = slot.prep.load(std::memory_order_acquire);
++    if (seen == (tag | kPrepReady)) [[likely]] return true;
++    if (seen == (tag | kPrepRaw) && slot.prep.compare_exchange_strong(seen, tag | kPrepTaken, std::memory_order_acquire, std::memory_order_acquire)) {
++        ++prep_by_gl_;
++        PrepClock clock{presents_posted_pub_.load(std::memory_order_relaxed), presents_done_.load(std::memory_order_acquire)};
++        clock.brief = true;
++        inner_->prepare_state(slot.call, true, clock);
++        return true;
++    }
++    // The stage is at it: a few microseconds. Longer than that and its core has been taken away in the middle; then this draw goes without (submit() reads
++    // only the call, which the stage reads too), and the walker waits for the stage before it uses the slot again (claim_slot).
++    ++prep_waits_;
++    const std::uint64_t t0 = clock_us();
++    for (unsigned spins = 0u;; ++spins) {
++        seen = slot.prep.load(std::memory_order_acquire);
++        if (seen == (tag | kPrepReady)) return true;
++#if defined(__arm__)
++        __asm__ __volatile__("yield");
++#endif
++        if ((spins & 63u) == 63u && clock_us() - t0 > 60u) break;
++    }
++    ++prep_given_up_;
++    return false;
++}
++
++void SplitRenderer::report_prep_stage() {
++    if (!prep_stage_) return;
++    const std::uint64_t now = clock_us();
++    if (prep_report_us_ == 0u) prep_report_us_ = now;
++    if (now - prep_report_us_ < 1000000u) return;
++    const double secs = static_cast<double>(now - prep_report_us_) * 1e-6;
++    prep_report_us_ = now;
++    const std::uint32_t made = prep_shared_.made.exchange(0u, std::memory_order_relaxed);
++    const std::uint32_t busy = prep_shared_.busy_us.exchange(0u, std::memory_order_relaxed);
++    char line[320];
++    std::snprintf(line, sizeof(line), "[prepstage] %.1fs: stage %u draws (%.2f us each, busy %.1f %%), GL thread itself %u, walker itself %u, GL waited for the stage %u times, gave up %u", secs, made,
++                  made != 0u ? static_cast<double>(busy) / made : 0.0, static_cast<double>(busy) / secs / 1e4, prep_by_gl_, prep_by_walker_.exchange(0u, std::memory_order_relaxed), prep_waits_, prep_given_up_);
++    std::cout << line << std::endl;
++    prep_by_gl_ = prep_waits_ = prep_given_up_ = 0u;
++}
++
+ void SplitRenderer::stop_decode_worker() noexcept {
+ #if defined(__vita__)
+     if (decode_thread_id_ >= 0) {
+@@ -358,7 +499,7 @@ void SplitRenderer::post(GeWorker::Job job) {
+         warn_foreign_thread("post");
+         return;
+     }
+-    flush_pending_draw();   // the draws before this job keep their place in the stream
++    flush_walker();   // the draws before this job keep their place in the stream
+     if (decode_pipe_active()) {
+         decode_queue_.post([this, job = std::move(job)]() mutable { queue_.post(std::move(job)); });
+         return;
+@@ -368,7 +509,7 @@ void SplitRenderer::post(GeWorker::Job job) {
+ 
+ void SplitRenderer::drain() {
+     if (!forwarding() || is_gl_thread()) return;
+-    if (is_walker_thread()) flush_pending_draw();
++    if (is_walker_thread()) flush_walker();
+     if (decode_pipe_active()) {
+         decode_queue_.flush_wake();
+         decode_queue_.wait_completed(decode_queue_.posted());
+@@ -386,7 +527,7 @@ template <typename Fn> void SplitRenderer::call(Fn &&fn) {
+         warn_foreign_thread("a renderer call with a result");
+         return;
+     }
+-    flush_pending_draw();
++    flush_walker();
+     if (decode_pipe_active()) {
+         // `fn` refers to the caller's locals: fine, the caller waits until both queues have run it.
+         decode_queue_.post([this, &fn] { queue_.post(GeWorker::Job([&fn] { fn(); })); });
+@@ -465,6 +606,7 @@ bool SplitRenderer::run(GeWorker &walker, void (*guest)(void *), void *arg, int
+     gl_tp_.store(read_tpidruro(), std::memory_order_release);
+ #endif
+     const bool use_decode_pipe = start_decode_worker();
++    start_prep_stage();
+     // Without the forwarder the walker publishes a job as completed itself, once it has walked it (early sync).
+     if (!early_sync_) walker.set_completion_forwarder(&forward_completion, &args);
+     walker.set_idle_phase(phase::WalkIdle);
+@@ -474,7 +616,7 @@ bool SplitRenderer::run(GeWorker &walker, void (*guest)(void *), void *arg, int
+               << " draw slots, " << presents_ahead_ << " present(s) ahead; a GE job completes when "
+               << (early_sync_ ? "the walker is through it (early sync)" : "the GL thread has drawn it")
+               << "; ge_merge=" << (merge_on_ ? "on" : "off") << " walk_merge=" << (xform_on_ ? "on" : "off") << " walk_skin_merge=" << (skin_merge_on_ ? "on" : "off") << "; walk_pad=" << (gl_hot_ != nullptr ? "on" : "off")
+-              << " walk_prefetch=" << (prefetch_slots_ ? "on" : "off") << " walk_prof=" << (walkprof::enabled() ? "on" : "off")
++              << " ge_prep_stage=" << (prep_stage_ ? "on" : "off") << " ge_draw_runs=" << draw_runs_ << " walk_prefetch=" << (prefetch_slots_ ? "on" : "off") << " walk_prof=" << (walkprof::enabled() ? "on" : "off")
+               << "; DrawSlot=" << sizeof(DrawSlot) << " B (DrawCall " << sizeof(DrawCall) << " B), ring " << (sizeof(DrawSlot) * slots_.size()) / 1024u
+               << " KiB" << std::endl;
+     forwarding_.store(true, std::memory_order_release);
+@@ -490,6 +632,7 @@ bool SplitRenderer::run(GeWorker &walker, void (*guest)(void *), void *arg, int
+             queue_.run_loop();   // the walker (or Core 3 decode worker) stops the GL queue when it leaves
+             platform.thread_join(walker_thread);
+         }
++        stop_prep_stage();
+         stop_decode_worker();
+         walker.set_active(false);
+         walker.set_completion_forwarder(nullptr, nullptr);
+@@ -509,6 +652,7 @@ bool SplitRenderer::run(GeWorker &walker, void (*guest)(void *), void *arg, int
+     queue_.set_idle_work(nullptr, nullptr);
+     platform.thread_join(guest_thread);
+     platform.thread_join(walker_thread);
++    stop_prep_stage();
+     stop_decode_worker();
+     {
+         const FrameSkipStats stats = frame_skip_stats();
+@@ -550,7 +694,7 @@ void SplitRenderer::run_pending_job(std::uint64_t sequence) {
+ }
+ 
+ void SplitRenderer::forward_job_done(GeWorker &walker, std::uint64_t completed) {
+-    flush_pending_draw();   // the job is not done until its last draw is queued
++    flush_walker();   // the job is not done until its last draw is queued
+     const std::uint64_t stamp = clock_us();
+     const bool early = catchup_ || fast_forward_.load(std::memory_order_relaxed);
+     if (early) {
+@@ -1268,6 +1412,7 @@ SplitRenderer::DrawSlot &SplitRenderer::claim_slot(const GuestMemory &memory) {
+         if (walkprof::enabled()) walkprof::count_ring_wait();
+         const bool pipe = decode_pipe_active();
+         if (pipe) decode_queue_.flush_wake();
++        flush_run();
+         queue_.flush_wake();
+         const phase::Scope wait(phase::SplitWait);
+         while (seq32 - done_->load(std::memory_order_acquire) >= count) {
+@@ -1287,6 +1432,8 @@ SplitRenderer::DrawSlot &SplitRenderer::claim_slot(const GuestMemory &memory) {
+         }
+     }
+     DrawSlot &slot = slots_[walker_ring_.of(sequence, static_cast<std::uint32_t>(count))];
++    // The GL thread went on without a preparation that the stage had begun and not ended: it is still writing to this slot.
++    while ((slot.prep.load(std::memory_order_acquire) & 3u) == kPrepBusy) [[unlikely]] std::this_thread::yield();
+     slot.memory = &memory;
+     // A capture replay (gpu/ge_capture.hpp): the walker reads through an overlay, and the GL thread must read this draw's
+     // textures and palettes through the companion view of it.
+@@ -1334,7 +1481,18 @@ void SplitRenderer::post_draw() {
+     walkprof::mark(walkprof::Copy);
+     const std::uint64_t sequence = draws_posted_++;
+     DrawSlot &slot = slots_[walker_ring_.of(sequence, static_cast<std::uint32_t>(slots_.size()))];
+-    if (prep_state_ && !decode_pipe_active()) {
++    const auto seq32 = static_cast<std::uint32_t>(sequence);
++    bool staged = false;
++    if (prep_stage_) {
++        // The slot is final here (merged draws included). The stage reads it once `posted` says so, the GL thread once it is in the queue.
++        staged = seq32 - prep_shared_.cursor.load(std::memory_order_acquire) < kPrepBacklog;
++        slot.prep.store((seq32 << 2u) | (staged ? kPrepRaw : kPrepTaken), std::memory_order_relaxed);
++        if (!staged) {
++            prep_by_walker_.store(prep_by_walker_.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
++            inner_->prepare_state(slot.call, true, PrepClock{presents_posted_, presents_done_.load(std::memory_order_acquire)});
++            slot.prep.store((seq32 << 2u) | kPrepReady, std::memory_order_relaxed);   // the queue's post is the release
++        }
++    } else if (prep_state_ && !decode_pipe_active()) {
+         // The slot is final here (merged draws included); the release store of the queue's post hands the block to the GL thread.
+         inner_->prepare_state(slot.call, !slot.prepare_on_gl, PrepClock{presents_posted_, presents_done_.load(std::memory_order_acquire)});
+     }
+@@ -1349,12 +1507,59 @@ void SplitRenderer::post_draw() {
+         walkprof::mark(walkprof::Post);
+         return;
+     }
+-    queue_.post_fast_deferred_wake(&SplitRenderer::run_draw_thunk, this, sequence);
+-    if ((sequence & 15u) == 0u) queue_.flush_wake();
++    if (prep_stage_) {
++        prep_shared_.posted.store(seq32 + 1u, std::memory_order_release);
++        if (staged && prep_shared_.sleeping.load(std::memory_order_relaxed)) [[unlikely]] {
++            prep_shared_.sleeping.store(false, std::memory_order_relaxed);   // one signal is enough
++            ge_worker_platform().event_signal(prep_event_);
++        }
++    }
++    if (draw_runs_ > 1u) {
++        if (run_count_ == 0u) run_first_ = sequence;
++        ++run_count_;
++        if (run_count_ >= draw_runs_ || queue_.consumer_sleeping()) flush_run();   // a sleeping GL thread is not kept waiting
++    } else {
++        queue_.post_fast_deferred_wake(&SplitRenderer::run_draw_thunk, this, sequence);
++        if ((sequence & 15u) == 0u) queue_.flush_wake();
++    }
+     if (prefetch_slots_) prefetch_chunk(12u);
+     walkprof::mark(walkprof::Post);
+ }
+ 
++void SplitRenderer::flush_run() noexcept {
++    if (run_count_ == 0u) return;
++    queue_.post_fast_deferred_wake(&SplitRenderer::run_draws_thunk, this, run_first_ << 4u | (run_count_ - 1u));
++    run_count_ = 0u;
++    queue_.flush_wake();   // a fence, and a signal only for a sleeping GL thread
++}
++
++void SplitRenderer::run_draws_thunk(void *ctx, std::uint64_t packed) { static_cast<SplitRenderer *>(ctx)->run_draws(packed); }
++
++// GL thread: a run of posted draws. What run_draw() publishes for each draw (begun, done) is published for the run: whoever reads them (the walker for a free
++// slot, the GE capture for what is still to be drawn) only sees the counts move in steps, and "begun" still comes before the first look at an overlay.
++void SplitRenderer::run_draws(std::uint64_t packed) {
++    const auto count = static_cast<std::uint32_t>(packed & 15u) + 1u;
++    const std::uint64_t first = packed >> 4u;
++    const auto end32 = static_cast<std::uint32_t>(first) + count;
++    draws_started_.store(end32, std::memory_order_release);
++    std::atomic_thread_fence(std::memory_order_acquire);   // the overlays of the run are read after this (adopt_pending)
++    const auto slots = static_cast<std::uint32_t>(slots_.size());
++    DrawSlot *slot = &slots_[g_gl_overlay.ring.of(first, slots)];
++    DrawSlot *const wrap = slots_.data() + slots;
++    Renderer *const inner = inner_.get();
++    for (std::uint32_t i = 0u; i < count; ++i) {
++        // Ahead of the draw at hand, in the run only: the walker has written those slots and will not touch them until they are drawn.
++        DrawSlot *const next = slot + 1 == wrap ? slots_.data() : slot + 1;
++        if (i + 2u < count) inner->prefetch_draw((next + 1 == wrap ? slots_.data() : next + 1)->call, 2u);
++        if (i + 1u < count && (!prep_stage_ || next->prep.load(std::memory_order_acquire) == ((static_cast<std::uint32_t>(first) + i + 1u) << 2u | kPrepReady)))
++            inner->prefetch_draw(next->call, 1u);
++        draw_slot(*slot, first + i);
++        slot = next;
++    }
++    (void)g_gl_overlay.ring.of(first + count - 1u, slots);
++    done_->store(end32, std::memory_order_release);
++}
++
+ // The lines of the slot after this one that copy_draw_state writes: DrawCall up to its LightingState, and from its FogState to the end
+ // (the lighting block and, on repeated versions, the matrices are mostly left alone). A line is 32 bytes on the Cortex-A9.
+ void SplitRenderer::prefetch_next_slot() noexcept {
+@@ -1414,20 +1619,20 @@ void SplitRenderer::run_decode(std::uint64_t sequence) {
+     if ((sequence & 15u) == 0u) queue_.flush_wake();
+ }
+ 
+-void SplitRenderer::run_draw(std::uint64_t sequence) {
+-    // Not timed draw by draw: a clock read is a system call on the Vita (0.7 us, two a draw were a millisecond a frame).
+-    // The GL thread's busy time is the frame less its sleeps (GlIdle, see run()).
+-    const GlHot *hot = gl_hot_;   // walk_pad: the GL thread's own line, not this object's (which the walker writes every draw)
+-    DrawSlot &slot = hot != nullptr ? hot->base[g_gl_overlay.ring.of(sequence, hot->count)]
+-                                    : slots_[g_gl_overlay.ring.of(sequence, static_cast<std::uint32_t>(slots_.size()))];
+-    Renderer *const inner = hot != nullptr ? hot->inner : inner_.get();
++// GL thread: one posted draw, its preparation taken over and the memory overlay it was made with in force.
++void SplitRenderer::draw_slot(DrawSlot &slot, std::uint64_t sequence) {
++    Renderer *const inner = gl_hot_ != nullptr ? gl_hot_->inner : inner_.get();
+     if (slot.prepare_on_gl) {
+         const std::uint32_t before = phase::g_ge.prep_conv.load(std::memory_order_relaxed);
+         inner->prepare_draw(slot.call);
+         if (phase::g_ge.prep_conv.load(std::memory_order_relaxed) != before) phase::ge_count(phase::g_ge.prep_gl);
+         slot.prepare_on_gl = false;
+     }
+-    draws_started_.store(static_cast<std::uint32_t>(sequence) + 1u, std::memory_order_release);
++    const bool prepared = !prep_stage_ || take_prep(slot, static_cast<std::uint32_t>(sequence));
++    const auto submit_slot = [&] {
++        if (prepared) [[likely]] inner->submit(slot.call, *slot.memory);
++        else inner->submit_unprepared(slot.call, *slot.memory);
++    };
+     if (slot.tex_stamped) [[unlikely]] {
+         if (texture_sample(slot.call, *slot.memory) != slot.tex_stamp) {
+             if (GeCapture *gc = GeCapture::instance()) gc->note_tex_drift();
+@@ -1443,11 +1648,11 @@ void SplitRenderer::run_draw(std::uint64_t sequence) {
+                 mine.held = true;
+             }
+             *mine.cell = overlay;
+-            inner->submit(slot.call, *slot.memory);
++            submit_slot();
+             *mine.cell = nullptr;
+         } else {
+             psprecomp::set_thread_memory_overlay(overlay);
+-            inner->submit(slot.call, *slot.memory);
++            submit_slot();
+             psprecomp::set_thread_memory_overlay(nullptr);
+         }
+     } else {
+@@ -1455,8 +1660,18 @@ void SplitRenderer::run_draw(std::uint64_t sequence) {
+             psprecomp::memory_overlay_hold(false);
+             mine.held = false;
+         }
+-        inner->submit(slot.call, *slot.memory);
++        submit_slot();
+     }
++}
++
++void SplitRenderer::run_draw(std::uint64_t sequence) {
++    // Not timed draw by draw: a clock read is a system call on the Vita (0.7 us, two a draw were a millisecond a frame).
++    // The GL thread's busy time is the frame less its sleeps (GlIdle, see run()).
++    const GlHot *hot = gl_hot_;   // walk_pad: the GL thread's own line, not this object's (which the walker writes every draw)
++    DrawSlot &slot = hot != nullptr ? hot->base[g_gl_overlay.ring.of(sequence, hot->count)]
++                                    : slots_[g_gl_overlay.ring.of(sequence, static_cast<std::uint32_t>(slots_.size()))];
++    draws_started_.store(static_cast<std::uint32_t>(sequence) + 1u, std::memory_order_release);
++    draw_slot(slot, sequence);
+     (hot != nullptr ? hot->done : done_)->store(static_cast<std::uint32_t>(sequence) + 1u, std::memory_order_release);
+ }
+ 
+@@ -1586,6 +1801,7 @@ bool SplitRenderer::present(std::uint32_t display_address, std::optional<std::ch
+         // A test aid: a GL thread that is slower than the game, to see what the guest does about it.
+         if (slow_gl_us_ != 0u) std::this_thread::sleep_for(std::chrono::microseconds(slow_gl_us_));
+         presents_done_.fetch_add(1u, std::memory_order_release);
++        report_prep_stage();
+     });
+     end_frame(false);
+     return true;
+diff --git a/host/gpu/split_renderer.hpp b/host/gpu/split_renderer.hpp
+index cac824c..23eff1d 100644
+--- a/host/gpu/split_renderer.hpp
++++ b/host/gpu/split_renderer.hpp
+@@ -144,6 +144,11 @@ private:
+         DrawCall call;
+         const GuestMemory *memory{};
+         const psprecomp::MemoryOverlay *overlay{};   // GE capture: the view the GL thread reads this draw's textures through
++        // Here, next to the end of the call (its GlPrep) and not at the end of the slot 700 bytes on: the GL thread reads these for every draw.
++        std::atomic<std::uint32_t> prep{0u};   // the prep stage: the draw's number and who has its GlPrep (PrepState)
++        bool prepare_on_gl{};   // the GL thread runs prepare_draw() on this slot (<PREFIX>_GE_PREPARE_ON_GL=1)
++        bool tex_stamped{};     // trusted release with texcheck: tex_stamp is what the walker saw of the draw's texture and palette when it posted it
++        std::uint32_t tex_stamp{};
+         std::vector<std::uint8_t, UninitializedAllocator<std::uint8_t>> raw_buf;
+         std::vector<std::uint16_t> raw_indices;
+         alignas(16) float bone_columns[128]{};
+@@ -153,13 +158,52 @@ private:
+         bool has_deferred_raw{};
+         bool has_bone_columns{};
+         bool has_bone_matrices{};
+-        bool prepare_on_gl{};   // the GL thread runs prepare_draw() on this slot (<PREFIX>_GE_PREPARE_ON_GL=1)
+-        bool tex_stamped{};     // trusted release with texcheck: tex_stamp is what the walker saw of the draw's texture and palette when it posted it
+-        std::uint32_t tex_stamp{};
+     };
++    // <PREFIX>_GE_PREP_STAGE (config ge_prep_stage; off by default; its thread runs on GeWorkerPlatform::helper_core): Renderer::prepare_state()
++    // of a posted draw (the GL thread's preparation: state words, memo key, the vertices and indices copied to GPU memory; 4 to 5 us a draw on the Vita's
++    // walker) runs on a thread of its own instead of on the walker. The stage is nobody's bottleneck: a draw is posted to the GL thread as before,
++    // and whoever comes first takes its preparation with a compare-and-swap on DrawSlot::prep. A GL thread that is ahead of the stage does the draw's
++    // short preparation itself, a walker that sees the stage fall behind (kPrepBacklog) prepares the draw as it did without it. So a helper core that
++    // is taken away for a while costs time, never a picture and never a wait without end.
++    enum PrepState : std::uint32_t { kPrepRaw = 0u, kPrepBusy = 1u, kPrepReady = 2u, kPrepTaken = 3u };   // DrawSlot::prep: (sequence << 2) | state
++    static constexpr std::uint32_t kPrepBacklog = 96u;
++    struct alignas(64) PrepShared {   // what the walker writes, and what the stage writes, on lines of their own
++        std::atomic<std::uint32_t> posted{0u};
++        char pad0[60];
++        std::atomic<std::uint32_t> cursor{0u};    // the next draw the stage looks at
++        std::atomic<bool> sleeping{false};
++        std::atomic<std::uint32_t> made{0u}, busy_us{0u};
++        char pad1[48];
++        std::atomic<bool> stop{false};
++    };
++    PrepShared prep_shared_;
++    bool prep_stage_{false};          // set in run() before the threads start, cleared after they have ended
++    void *prep_event_{nullptr};
++    void *prep_thread_{nullptr};
++    std::atomic<std::uint32_t> prep_by_walker_{0u};                        // the walker counts, the GL thread's report reads
++    std::uint32_t prep_by_gl_{0u}, prep_waits_{0u}, prep_given_up_{0u};    // GL thread only
++    std::uint64_t prep_report_us_{0u};
++    static void prep_stage_entry(void *pointer);
++    void prep_stage_main();
++    void start_prep_stage();
++    void stop_prep_stage() noexcept;
++    [[nodiscard]] bool take_prep(DrawSlot &slot, std::uint32_t seq);       // GL thread: the slot's GlPrep is ready (true), or must not be read (false)
++    void report_prep_stage();
++
++    // <PREFIX>_GE_DRAW_RUNS=N (config ge_draw_runs; 1 = one job a draw, as before): up to N draws that follow each other are one job of the GL queue.
++    // Each job costs both threads some three memory barriers and a cache line that has to come from the other core; the draws themselves were already
++    // written. The run is posted when it is full, before every other job, when the walker waits or ends a job, and at once while the GL thread sleeps.
++    std::uint32_t draw_runs_{1u};
++    std::uint64_t run_first_{0u};
++    std::uint32_t run_count_{0u};
++    void flush_run() noexcept;
++    void run_draws(std::uint64_t packed);
++    static void run_draws_thunk(void *ctx, std::uint64_t packed);
++    void flush_walker(unsigned why = 4u) { flush_pending_draw(why); flush_run(); }   // everything the walker holds back goes to the queue
+     // Runs `fn` on the GL thread and waits for it (on the calling thread before start()).
+     template <typename Fn> void call(Fn &&fn);
+     void run_draw(std::uint64_t sequence);
++    void draw_slot(DrawSlot &slot, std::uint64_t sequence);
+     static void run_draw_thunk(void *ctx, std::uint64_t sequence);
+     void run_decode(std::uint64_t sequence);
+     static void run_decode_thunk(void *ctx, std::uint64_t sequence);
+diff --git a/host/perf/frame_stats.cpp b/host/perf/frame_stats.cpp
+index 39f668f..773414d 100644
+--- a/host/perf/frame_stats.cpp
++++ b/host/perf/frame_stats.cpp
+@@ -385,8 +385,8 @@ void count_recorded_draws(std::uint32_t count) { state().recorded_draws += count
+ void count_render_pass() { ++state().pass_sum; }
+ void count_target_copy() { ++state().copy_sum; }
+ void count_cleared_pass() { ++state().cleared_pass_sum; }
+-void count_alpha_test_draw() { state().alpha_test_sum.fetch_add(1u, std::memory_order_relaxed); }
+-void count_alpha_test_dropped() { state().alpha_dropped_sum.fetch_add(1u, std::memory_order_relaxed); }
++void count_alpha_test_draw(std::uint64_t amount) { state().alpha_test_sum.fetch_add(amount, std::memory_order_relaxed); }
++void count_alpha_test_dropped(std::uint64_t amount) { state().alpha_dropped_sum.fetch_add(amount, std::memory_order_relaxed); }
+ void count_gl_event(GlEvent event, std::uint64_t amount) {
+     const auto i = static_cast<std::size_t>(event);
+     state().gl_event_sum[i].fetch_add(amount, std::memory_order_relaxed);
+diff --git a/host/perf/frame_stats.hpp b/host/perf/frame_stats.hpp
+index d0fefc9..6ea1677 100644
+--- a/host/perf/frame_stats.hpp
++++ b/host/perf/frame_stats.hpp
+@@ -85,8 +85,8 @@ void count_target_copy();
+ void count_cleared_pass();
+ // A draw with an alpha test that could reject fragments, and one of those the renderer drew without the test (and so without
+ // `discard`, which on a tile-based GPU keeps the hardware from hiding what is behind); shown per frame on the perf line.
+-void count_alpha_test_draw();
+-void count_alpha_test_dropped();
++void count_alpha_test_draw(std::uint64_t amount = 1u);
++void count_alpha_test_dropped(std::uint64_t amount = 1u);
+ // Renderer events counted per frame on the perf line (the GL thread counts, the reporting thread reads). Late* are not per
+ // frame: totals since the start, because they should be 0 once play has begun.
+ enum class GlEvent : std::uint32_t {
+diff --git a/tests/split_renderer_tests.cpp b/tests/split_renderer_tests.cpp
+index e9816b2..286a6f2 100644
+--- a/tests/split_renderer_tests.cpp
++++ b/tests/split_renderer_tests.cpp
+@@ -142,9 +142,115 @@ Outcome run_scenario(const Scenario &scenario) {
+     return outcome;
+ }
+ 
++// ---- the prep stage and the draw runs (ge_prep_stage, ge_draw_runs) ----------------------------------------------
++// A renderer whose preparation is a function of the call, checked at submit(): every draw arrives once, in order, with the preparation of this very
++// draw (not of an older one of the slot, not half written) or through submit_unprepared(). `stall` makes a preparation now and then take longer than
++// the GL thread is willing to wait, as a helper core that is taken away in the middle does.
++class PrepRenderer final : public gpu::Renderer {
++public:
++    explicit PrepRenderer(bool stall) : stall_(stall) {}
++    bool initialize(const gpu::RendererConfig &, std::string &) override { return true; }
++    void shutdown() override {}
++    bool available() const noexcept override { return true; }
++    bool state_prep_enabled() const noexcept override { return true; }
++    void prepare_state(gpu::DrawCall &call, bool, const gpu::PrepClock &) const noexcept override {
++        gpu::GlPrep &p = call.gl_prep;
++        p.valid = 0u;
++        const std::uint32_t n = prepared_.fetch_add(1u, std::memory_order_relaxed);
++        p.m_lo = call.vertex_address * 0x9E3779B1u;
++        if (stall_ && n % 97u == 0u) std::this_thread::sleep_for(std::chrono::microseconds(300));
++        p.m_hi = call.index_address ^ 0x5A5A5A5Au;
++        p.valid = gpu::kGlPrepVersion;
++    }
++    void begin_display_list() override {}
++    void submit(const gpu::DrawCall &call, const psprecomp::GuestMemory &) override {
++        const gpu::GlPrep &p = call.gl_prep;
++        if (p.valid != gpu::kGlPrepVersion || p.m_lo != call.vertex_address * 0x9E3779B1u || p.m_hi != (call.index_address ^ 0x5A5A5A5Au)) ++bad_prep;
++        take(call);
++    }
++    void submit_unprepared(const gpu::DrawCall &call, const psprecomp::GuestMemory &) override {
++        ++unprepared;
++        take(call);
++    }
++    void write_back_frame(psprecomp::GuestMemory &) override {}
++    void read_back_framebuffer(std::uint32_t, psprecomp::GuestMemory &) override {}
++    void upload_frame(std::uint32_t, const std::uint8_t *, std::uint32_t, std::uint32_t, std::uint32_t) override {}
++    bool present(std::uint32_t, std::optional<std::chrono::steady_clock::time_point>) override { return true; }
++    bool capture_frame(const std::string &) override { return true; }
++    std::uint64_t frames_presented() const noexcept override { return 0u; }
++    std::uint64_t draws_submitted() const noexcept override { return next; }
++    std::uint32_t next = 0u, bad_order = 0u, bad_prep = 0u, unprepared = 0u;
++
++private:
++    void take(const gpu::DrawCall &call) {
++        if (call.vertex_address != next || call.index_address != next * 7u) ++bad_order;
++        ++next;
++        if (stall_ && next % 1000u == 0u) std::this_thread::sleep_for(std::chrono::microseconds(500));
++    }
++    bool stall_;
++    mutable std::atomic<std::uint32_t> prepared_{0u};
++};
++
++struct StageArgs {
++    gpu::GeWorker *walker = nullptr;
++    gpu::SplitRenderer *split = nullptr;
++    psprecomp::GuestMemory *memory = nullptr;
++    std::uint32_t draws = 0u;
++    bool slow_walk = false;
++};
++
++void stage_guest(void *pointer) {
++    auto *args = static_cast<StageArgs *>(pointer);
++    for (unsigned frame = 0; frame < 60u; ++frame) {
++        args->walker->post([args, frame] {
++            args->split->begin_display_list();
++            const unsigned count = 1u + frame * 37u % 400u;   // runs that end short, slots of the ring used many times
++            for (unsigned i = 0; i < count; ++i) {
++                gpu::DrawCall call;
++                call.vertex_address = args->draws;
++                call.index_address = args->draws * 7u;
++                call.vertex_count = 3u;
++                ++args->draws;
++                if (args->slow_walk && i % 16u == 0u) std::this_thread::sleep_for(std::chrono::microseconds(50));
++                if (i % 5u == 0u) args->split->submit(call, *args->memory);
++                else args->split->submit_taking(call, *args->memory);
++            }
++        });
++        const std::uint64_t list = args->walker->posted();
++        args->walker->post([args] { (void)args->split->present(0x04000000u); });
++        if (frame % 3u == 0u) args->walker->wait_completed(list);   // a job counts as completed when its last draw has been drawn: no run may be left behind
++    }
++}
++
++void run_stage(const char *stage, const char *runs, bool stall, bool slow_walk) {
++    ::setenv(portablekit::env_name("FRAME_SKIP").c_str(), "off", 1);
++    ::setenv(portablekit::env_name("GE_PREP_STAGE").c_str(), stage, 1);
++    ::setenv(portablekit::env_name("GE_DRAW_RUNS").c_str(), runs, 1);
++    psprecomp::GuestMemory memory(32u * 1024u * 1024u);
++    gpu::GeWorker walker(256u);
++    auto made = std::make_unique<PrepRenderer>(stall);
++    PrepRenderer &renderer = *made;
++    gpu::SplitRenderer split(std::move(made), 64u);
++    StageArgs args{&walker, &split, &memory, 0u, slow_walk};
++    const std::string name = std::string("stage ") + stage + " runs " + runs + (stall ? " stalls" : "") + (slow_walk ? " slow walker" : "");
++    check(split.run(walker, &stage_guest, &args, -1, 256 * 1024, -1, 256 * 1024, -1), name + ": the threads start");
++    check(renderer.next == args.draws, name + ": every draw arrives (" + std::to_string(renderer.next) + " of " + std::to_string(args.draws) + ")");
++    check(renderer.bad_order == 0u, name + ": in order, once");
++    check(renderer.bad_prep == 0u, name + ": each with its own preparation (" + std::to_string(renderer.bad_prep) + " not)");
++    std::cout << "  " << name << ": " << renderer.next << " draws, " << renderer.unprepared << " without a preparation\n";
++    ::unsetenv(portablekit::env_name("GE_PREP_STAGE").c_str());
++    ::unsetenv(portablekit::env_name("GE_DRAW_RUNS").c_str());
++}
++
+ } // namespace
+ 
+ int main() {
++    // 0. The prep stage and the draw runs, each alone and together, with a stage that stalls and a walker that is slower than the rest.
++    for (const char *stage : {"0", "1"})
++        for (const char *runs : {"1", "8", "16"})
++            for (const bool stall : {false, true})
++                for (const bool slow_walk : {false, true}) run_stage(stage, runs, stall, slow_walk);
++
+     // 1. A GL thread that keeps up: nothing is skipped, every frame is drawn, the guest is never let run ahead.
+     {
+         const Outcome o = run_scenario({"auto", 2000u});
+diff --git a/tools/ge_replay/ge_replay.cpp b/tools/ge_replay/ge_replay.cpp
+index 0465cde..f89842a 100644
+--- a/tools/ge_replay/ge_replay.cpp
++++ b/tools/ge_replay/ge_replay.cpp
+@@ -26,8 +26,9 @@
+ //     --threaded          run the lists, uploads and presents on the GE thread (gpu::GeWorker), fed from a driver thread
+ //                         as the guest would; the picture has to be identical (the driver drains the queue before it
+ //                         changes memory, as a game does through sceGeDrawSync)
+-//     --split             the port's own arrangement: a guest (driver) thread, the list walker, and the GL thread (gpu::SplitRenderer),
+-//                         so that gl_prep_offload, its stream and walk_merge (<PREFIX>_WALK_MERGE=1) take part
++//     --split             the whole pipeline of the Vita: driver thread -> walker -> (prep stage) -> GL thread, through gpu::SplitRenderer, with
++//                         the walker set up as the app does it (compact vertices, GPU skinning and static meshes as the renderer's settings say).
++//                         The picture has to be the one of the same settings with the pipeline's options off.
+ //     --port KEY=VALUE    a port option (gfx.texture_filter=original, perf.show_fps=on, ...; host/settings/port_settings.hpp),
+ //                         as an environment override would set it. Options not named keep their defaults (the Vita's).
+ //     --port baseline     every graphics option off: the renderer draws what the game asks for and nothing else
+@@ -626,7 +627,7 @@ int main(int argc, char **argv) {
+         else if (arg == "--null-draw") options.null_draw = true;
+         else if (arg == "--no-submit") options.no_submit = true;
+         else if (arg == "--threaded") options.threaded = true;
+-        else if (arg == "--split") options.threaded = options.split = true;
++        else if (arg == "--split") options.split = options.threaded = true;
+         else if (arg == "--repeat") options.repeat = static_cast<std::uint32_t>(std::max(1, std::atoi(value().c_str())));
+         else if (arg == "--port") {
+             const std::string pair = value();
+@@ -791,7 +792,6 @@ int main(int argc, char **argv) {
+         }
+         gl = made.get();
+         renderer = std::move(made);
+-        if (options.split) renderer = std::make_unique<gpu::SplitRenderer>(std::move(renderer), 640u);
+ #else
+         std::cerr << "this build has no GL renderer; use --analyze\n";
+         return 1;
+@@ -823,6 +823,13 @@ int main(int argc, char **argv) {
+     }
+ #endif
+ 
++    gpu::SplitRenderer *split = nullptr;
++    if (options.split) {
++        auto made = std::make_unique<gpu::SplitRenderer>(std::move(renderer), 640u);
++        split = made.get();
++        renderer = std::move(made);
++    }
++
+     gpu::gedump::Pack pack;
+     if (!pack.open(std::filesystem::path(options.dump) / "pages.pack", error)) {
+         std::cerr << error << "\n";
+@@ -831,12 +838,12 @@ int main(int argc, char **argv) {
+ 
+     std::unique_ptr<gpu::GuestMemory> memory;
+     gpu::GeState ge;
+-    gpu::SplitRenderer *const split = options.split ? static_cast<gpu::SplitRenderer *>(renderer.get()) : nullptr;
+-    if (split != nullptr) {   // as host/hle/hle_media.cpp sets the walker up
++    if (options.split || options.prepare) {   // as hle_media.cpp sets the walker up (everything off unless the renderer's settings ask for it)
+         ge.set_compact_decode(renderer->compact_decode());
+         ge.set_gpu_skinning(renderer->gpu_skinning());
+         ge.set_static_vbo_directory(renderer->static_vbo_directory());
+     }
++    std::uint64_t presents = 0;
+     std::map<std::uint64_t, std::uint64_t> register_values;
+     std::map<std::uint32_t, std::uint64_t> mask_draws;
+     double total_walk_ms = 0, total_flip_ms = 0, total_submit_ms = 0, total_present_ms = 0;
+@@ -903,7 +910,11 @@ int main(int argc, char **argv) {
+                         ge.set_draw_sink([&](gpu::DrawCall &call) {
+                             // --prepare: the draw goes through Renderer::prepare_draw first, as the split renderer
+                             // does on the walker's thread (the replay must draw the same pictures).
+-                            if (options.prepare) renderer->prepare_draw(call);
++                            if (options.prepare && split == nullptr) {
++                                renderer->prepare_draw(call);
++                                call.gl_prep.valid = 0u;
++                                if (renderer->state_prep_enabled()) renderer->prepare_state(call, true, gpu::PrepClock{presents, presents});
++                            }
+                             if (options.regs) {
+                                 static const std::uint32_t watched[] = {0x1Cu, 0x20u, 0x24u, 0x25u, 0x26u, 0x27u, 0x28u,
+                                                                        0xD8u, 0xD9u, 0xDAu, 0xDBu, 0xDCu, 0xDDu, 0xE2u,
+@@ -988,6 +999,7 @@ int main(int argc, char **argv) {
+                         ge_replay_profile_on();
+                         renderer->write_back_frame(*memory);
+                         renderer->present(address);
++                        ++presents;
+                         ge_replay_profile_off();
+                         present_ms += (now_ms() - present_start);
+                     });
+@@ -1003,11 +1015,14 @@ int main(int argc, char **argv) {
+             total_flip_ms += flip_ms;
+             ++replayed;
+ #if defined(GE_REPLAY_HAS_GL)
+-            const auto gl_job = [&](std::function<void()> job) {   // on the thread that owns the GL context
+-                if (split != nullptr) run_job([split, job = std::move(job)] { split->post(job); });
+-                else run_job(std::move(job));
++            const auto on_gl = [&](std::function<void()> job) {   // the thread that owns the GL context
++                run_job([split, job = std::move(job)]() mutable {
++                    if (split == nullptr) return job();
++                    split->post(std::move(job));
++                    split->drain();
++                });
+             };
+-            if (gl != nullptr) gl_job([&, pass, flip, walk_ms, submit_ms, present_ms, flip_ms] {
++            if (gl != nullptr) on_gl([&, pass, flip, walk_ms, submit_ms, present_ms, flip_ms] {
+                 gl->flush();
+                 if (!options.png.empty() && pass + 1 == options.repeat) {
+                     std::vector<std::uint8_t> rgba;
+@@ -1067,12 +1082,12 @@ int main(int argc, char **argv) {
+             const std::function<int()> *replay;
+             int result;
+         } driver{&replay_fn, 0};
+-        const auto guest = [](void *pointer) {
++        const auto drive = [](void *pointer) {
+             auto *d = static_cast<Driver *>(pointer);
+             d->result = (*d->replay)();
+         };
+-        const bool started = split != nullptr ? split->run(gpu::ge_worker(), guest, &driver, -1, 8u << 20, -1, 8u << 20, -1)
+-                                              : gpu::ge_worker().run_with_guest_thread(guest, &driver, -1, 8u << 20, -1);
++        const bool started = split != nullptr ? split->run(gpu::ge_worker(), drive, &driver, -1, 8u << 20, -1, 8u << 20, -1)
++                                              : gpu::ge_worker().run_with_guest_thread(drive, &driver, -1, 8u << 20, -1);
+         if (!started) {
+             std::cerr << "cannot start the guest thread\n";
+             return 1;

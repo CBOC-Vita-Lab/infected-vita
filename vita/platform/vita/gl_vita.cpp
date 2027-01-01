@@ -29,6 +29,9 @@ GlOverlayVersionFn g_comp_version = nullptr;
 GLuint g_comp_tex = 0;
 uint32_t* g_comp_buf = nullptr;
 unsigned g_comp_last = 0;
+const char* g_comp_src[2] = {nullptr, nullptr};   // vertex and fragment shader, GLSL ES 1.00
+void (*g_comp_lost)() = nullptr;
+GLuint g_comp_program = 0, g_comp_vao = 0;
 int g_w = 960, g_h = 544;
 
 // Paths vitaGL/vitaShaRK try, in this order (gxm.c start_shader_compiler / vitashark.c DEFAULT_SHACCCG_PATH).
@@ -44,9 +47,65 @@ void display_cb(void* fb) {
     if (g_overlay) g_overlay(fb, g_w, g_h, ((g_w + 63) / 64) * 64);
 }
 
-// The GPU-composed overlay (see platform.h): texture upload when the content changed, then one blended quad with the fixed-function
-// pipeline (no program, no libshacccg needed). Everything it touches is set explicitly; the caller forgets its cached state afterwards.
+GLuint overlay_shader(GLenum type, const char* text) {
+    const GLuint shader = text ? glCreateShader(type) : 0;
+    if (!shader) return 0;
+    glShaderSource(shader, 1, &text, nullptr);
+    glCompileShader(shader);   // from the shader pack; else from the cache folder; else libshacccg
+    GLint ok = 0;
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+    if (ok) return shader;
+    glDeleteShader(shader);
+    return 0;
+}
+
+// The overlay's own program and vertex array. The fixed-function pipeline would do, but vitaGL makes its shaders with libshacccg at the
+// first draw: a console without it has none. False when the program cannot be made either.
+bool overlay_program() {
+    if (g_comp_program) return true;
+    const GLuint vs = overlay_shader(GL_VERTEX_SHADER, g_comp_src[0]);
+    const GLuint fs = vs ? overlay_shader(GL_FRAGMENT_SHADER, g_comp_src[1]) : 0;
+    GLint ok = 0;
+    GLuint program = 0;
+    if (fs) {
+        program = glCreateProgram();
+        glAttachShader(program, vs);
+        glAttachShader(program, fs);
+        glBindAttribLocation(program, 0, "a_position");
+        glBindAttribLocation(program, 2, "a_texcoord");
+        glLinkProgram(program);
+        glGetProgramiv(program, GL_LINK_STATUS, &ok);
+    }
+    if (vs) glDeleteShader(vs);
+    if (fs) glDeleteShader(fs);
+    if (!ok) {
+        if (program) glDeleteProgram(program);
+        return false;
+    }
+    glUseProgram(program);
+    const GLint sampler = glGetUniformLocation(program, "u_texture");
+    if (sampler != -1) glUniform1i(sampler, 0);
+    // A vertex array of its own: the renderer's (0) keeps its pointers and enabled arrays.
+    glGenVertexArrays(1, &g_comp_vao);
+    glBindVertexArray(g_comp_vao);
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(2);
+    glBindVertexArray(0);
+    g_comp_program = program;
+    return true;
+}
+
+// The GPU-composed overlay (see platform.h): texture upload when the content changed, then one blended quad. Everything it touches is
+// set explicitly; the caller forgets its cached state afterwards.
 void composite_overlay() {
+    if (!overlay_program()) {   // before version(): the display callback of this very swap counts it as well
+        logf("GL: the overlay's program is neither in the shader pack nor can it be compiled: the overlay is drawn by the CPU");
+        const GlOverlayFn draw = g_comp_draw;
+        g_comp_draw = nullptr;
+        if (g_comp_lost) g_comp_lost();
+        gl_set_overlay(draw);
+        return;
+    }
     const unsigned v = g_comp_version ? g_comp_version() : 0;
     if (!v || !g_comp_draw) return;
     if (!g_comp_tex) {
@@ -71,7 +130,7 @@ void composite_overlay() {
     }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glBindVertexArray(0);
-    glUseProgram(0);
+    glUseProgram(g_comp_program);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
     glViewport(0, 0, g_w, g_h);
@@ -83,23 +142,14 @@ void composite_overlay() {
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    glEnable(GL_TEXTURE_2D);
-    glMatrixMode(GL_PROJECTION);
-    glLoadIdentity();
-    glMatrixMode(GL_MODELVIEW);
-    glLoadIdentity();
-    glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
-    static const float pos[8] = {-1.f, -1.f, 1.f, -1.f, -1.f, 1.f, 1.f, 1.f};
-    static const float uv[8] = {0.f, 1.f, 1.f, 1.f, 0.f, 0.f, 1.f, 0.f};   // buffer row 0 is the top of the screen
-    glEnableClientState(GL_VERTEX_ARRAY);
-    glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-    glDisableClientState(GL_COLOR_ARRAY);
-    glVertexPointer(2, GL_FLOAT, 0, pos);
-    glTexCoordPointer(2, GL_FLOAT, 0, uv);
+    // x, y in clip space, u, v; buffer row 0 is the top of the screen
+    static const float quad[16] = {-1.f, -1.f, 0.f, 1.f, 1.f, -1.f, 1.f, 1.f, -1.f, 1.f, 0.f, 0.f, 1.f, 1.f, 1.f, 0.f};
+    glBindVertexArray(g_comp_vao);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), quad);
+    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), quad + 2);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    glDisableClientState(GL_TEXTURE_COORD_ARRAY);
-    glDisableClientState(GL_VERTEX_ARRAY);
-    glDisable(GL_TEXTURE_2D);
+    glBindVertexArray(0);
+    glUseProgram(0);
     glDepthMask(GL_TRUE);
 }
 }  // namespace
@@ -404,9 +454,13 @@ void gl_shutdown() {
     g_gl_thread_id.store(-1, std::memory_order_release);
 }
 void* gl_get_proc(const char* name) { return vglGetProcAddress(name); }
-void gl_set_overlay_composite(GlOverlayFn draw, GlOverlayVersionFn version) {
-    g_comp_draw = draw;
+void gl_set_overlay_composite(GlOverlayFn draw, GlOverlayVersionFn version, const char* vertex_shader, const char* fragment_shader,
+                              void (*lost)()) {
+    g_comp_src[0] = vertex_shader;
+    g_comp_src[1] = fragment_shader;
+    g_comp_lost = lost;
     g_comp_version = version;
+    g_comp_draw = draw;
 }
 void gl_set_overlay(GlOverlayFn fn) {
     g_overlay = fn;

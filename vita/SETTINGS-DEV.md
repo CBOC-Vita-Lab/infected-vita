@@ -169,3 +169,13 @@ Not checked:
 * The first lines of `log.txt` list the settings before the renderer has looked for the packs, so the HD row can read
   `[greyed: No texture pack installed.]` there even with a pack in place. The line `[hdtex] mode ... pack of 2625 textures` a moment later
   is the one that counts, and so is the menu.
+
+## Developer keys: where the guest's core goes
+
+All off by default, in `ux0:data/infected/config.txt`; details in `vita/app/src/app_prof.h`, reader `vita/tools/gprof_report.py`.
+
+* `aot_prof=1`: guest profiler (sampled from core 3). The first start compiles again, into `aot_cache_prof_v1.bin`; the normal
+  cache stays. `aot_prof_from_s`, `aot_prof_dump_s` (seconds after the game starts) choose the window of `gprof.txt`;
+  `aot_prof_spike_ms` (18) the spike threshold.
+* `core0_stats=1`: a `[core0]` line a second.
+* `hle_prof=8`: a `[hleprof]` line a second, system calls ranked by time.

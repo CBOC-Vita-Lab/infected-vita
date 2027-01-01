@@ -1,0 +1,64 @@
+diff --git a/source/textures.c b/source/textures.c
+index 1beb489..fb288be 100644
+--- a/source/textures.c
++++ b/source/textures.c
+@@ -24,7 +24,12 @@
+ #include "shared.h"
+ 
+ static inline __attribute__((always_inline)) SceGxmTextureAddrMode vgl_clamp_linear_addr(const SceGxmTexture *gxm_tex, SceGxmTextureAddrMode mode) {
+-	return (sceGxmTextureGetType(gxm_tex) == SCE_GXM_TEXTURE_LINEAR) ? SCE_GXM_TEXTURE_ADDR_CLAMP : mode;
++	// Infected port: the GPU repeats and mirrors a linear texture whose sides are powers of two; only the others must be clamped.
++	if (sceGxmTextureGetType(gxm_tex) != SCE_GXM_TEXTURE_LINEAR)
++		return mode;
++	uint32_t w, h;
++	vglGetTexSizes((SceGxmTexture *)gxm_tex, &w, &h);
++	return ((w & (w - 1)) || (h & (h - 1))) ? SCE_GXM_TEXTURE_ADDR_CLAMP : mode;
+ }
+ 
+ #ifdef HAVE_UNPURE_TEXFORMATS
+diff --git a/source/utils/gpu_utils.c b/source/utils/gpu_utils.c
+index 445c058..370ce3d 100644
+--- a/source/utils/gpu_utils.c
++++ b/source/utils/gpu_utils.c
+@@ -504,6 +504,10 @@ void gpu_alloc_texture(uint32_t w, uint32_t h, SceGxmTextureFormat format, const
+ #ifdef HAVE_TEX_CACHE
+ 		mark_as_cacheable(tex)
+ #endif
++	} else {
++		// Infected port: no memory, and the old texels are gone already. Said in every build: the caller must not draw with it.
++		tex->status = TEX_UNINITIALIZED;
++		vgl_error = GL_OUT_OF_MEMORY;
+ 	}
+ }
+ 
+@@ -845,13 +849,11 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
+ 		}
+ 		texture_data = gpu_alloc_mapped_for_gpu(alloc_size);
+ 		if (!texture_data) {
++			// Infected port: UNUSED would hand the caller's texture name to the next glGenTextures. The error is set in every build.
+ 			if (!tex->data)
+-				tex->status = TEX_UNUSED;
+-#ifndef SKIP_ERROR_HANDLING
+-			SET_GL_ERROR(GL_OUT_OF_MEMORY)
+-#else
++				tex->status = TEX_UNINITIALIZED;
++			vgl_error = GL_OUT_OF_MEMORY;
+ 			return;
+-#endif
+ 		}
+ 	}
+ 
+diff --git a/source/vgl.c b/source/vgl.c
+index fcbd919..c924ac7 100644
+--- a/source/vgl.c
++++ b/source/vgl.c
+@@ -180,7 +180,8 @@ uint8_t *vgl_reserve_data_pool(uint32_t size) {
+ 			vgl_log("%s:%d gpu_alloc_mapped_for_cpu failed with a requested size of %u bytes.\n", __FILE__, __LINE__, size);
+ 		}
+ #endif
+-		mark_as_dirty(res);
++		if (res) // Infected port: a NULL in the list would end the collector's walk there and leak what follows
++			mark_as_dirty(res);
+ 	}
+ #else
+ #ifdef LOG_ERRORS

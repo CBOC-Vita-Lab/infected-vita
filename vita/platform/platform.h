@@ -118,7 +118,7 @@ ClockReport clocks_set_max();
 int clock_set_arm(int mhz, int* applied_mhz);
 // 500 MHz comes from a PSVshellPlus profile for this title (ur0:data/PSVshell/profiles/INFC00001, 28 bytes), which PSVshellPlus applies when the
 // application becomes active: a profile written now acts from the next start.
-// psvshell_installed(): ur0:tai/PSVshellPlus_Kernel.skprx exists or the folder ur0:data/PSVshell/profiles/ does (always false on the desktop).
+// psvshell_installed(): PSVshellPlus_Kernel.skprx is in ur0:, ux0:, uma0: or imc0:tai/, or the clock measures 500 MHz (always false on the desktop).
 bool psvshell_installed();
 // Makes the profile say `mhz` (500 or 444): 500 writes ours when there is none or ours at 444; 444 changes ours at 500 and never creates one. The write
 // goes to a temporary file that is then renamed. Returns 1 written (acts from the next start), 0 already as wanted (or 444 and no profile of ours),
@@ -131,14 +131,14 @@ ClockReport clocks_read();                     // read only
 int clock_measure_mhz();
 
 // ============================================================================================ power
-// Vita: sceKernelPowerTick keeps the screen from dimming and switching off and the console from suspending by itself while the
-// game runs (a movie or an attract loop takes no input for minutes). power_tick() makes the three calls (auto suspend, OLED off,
-// OLED dimming) at most once per `min_interval_ms`. config.txt power_tick=0 turns it off. Desktop: nothing.
+// Vita: sceKernelPowerTick. power_tick() always holds off auto suspend; in the Active keep-awake mode (below) it also keeps the
+// screen from dimming and switching off (a mission, a movie, loading). At most once per `min_interval_ms`. config.txt
+// power_tick=0 turns it off. Desktop: nothing.
 void power_tick_set(bool on);
 void power_tick(uint32_t min_interval_ms);
 uint64_t power_tick_count();
 // OLED-safe state-aware keep-awake mode. Active: keeps console awake (including 4 s background heartbeat during cold boot /
-// shader compilation). Idle (Settings menu, pause, fatal screen): stops ticking so Vita OLED can dim and sleep normally.
+// shader compilation). Idle (menus, pause, fatal screen): only auto suspend is held off, so the OLED can dim and switch off.
 enum class KeepAwakeMode { Active, Idle };
 void power_set_keep_awake_mode(KeepAwakeMode mode);
 // Processes any pending suspend/resume events signalled by the lock-free power callback. Also pumped by the plat-power thread.
@@ -205,7 +205,8 @@ struct ThreadDesc {
 };
 struct Thread;                                 // opaque
 Thread* thread_start(const ThreadDesc& d);     // nullptr on failure (logged)
-void thread_join(Thread* t);                   // waits for the entry function to return, then destroys the thread object
+bool thread_join(Thread* t);                   // waits for the entry function to return, then destroys the thread object;
+                                               // false: it did not end (Vita: after 2 s) and may still use what it was given
 int thread_current_id();                      // a number that is different for every live thread (Vita: sceKernelGetThreadId())
 int thread_current_core();                     // Vita: sceKernelGetCpuId() (UNVERIFIED which index it reports for core 0..2: 0..2 expected)
 bool thread_set_core(Thread* t_or_null_for_self, int core);    // Vita: sceKernelChangeThreadCpuAffinityMask(thid, 0x10000 << core)
@@ -329,6 +330,8 @@ struct PadState {
 // passed raw (0..255) so pad_layout applies the player's configurable radial deadzone. SCE_CTRL_PSBUTTON maps to PAD_HOME.
 // Returns false if the pad could not be read (state is then neutral).
 bool pad_poll(PadState* out);
+// When true (config.txt pad_fresh=1), bypasses the 2 ms hardware pad poll cache in pad_poll().
+void pad_set_fresh(bool on);
 // The front touch screen as a button for the settings menu: true once per finger-down inside the top-right corner (about the
 // right 16 % of the width and the top 20 % of the height of the 1920 x 1088 panel). Edge triggered: a finger that stays down
 // does not repeat. Call from the thread that polls the pad. Desktop: always false.
@@ -436,7 +439,7 @@ struct GlParams {
     // persistent GL_DYNAMIC_DRAW ring buffer must NOT use scratch. vitaGL's own default is true/true; ours is false/true.
     bool scratch_for_dynamic = false;
     bool scratch_for_stream = true;
-    bool unihist{true};                        // VGL_DRAWCACHE_UNIHIST: per-program recent uniform history cache
+    bool unihist{false};                       // VGL_DRAWCACHE_UNIHIST: per-program recent uniform history cache
     uint32_t cached_stream_kib{3072};          // cached stream arena size per slice in KiB (3 MiB/slice = 9 MiB for 3 slices)
     // Scenes per frame the render targets are created for (vglSetupRenderTargetScenesNum, before vglInit*; GXM's
     // SceGxmRenderTargetParams::scenesPerFrame, "the expected number of scenes per frame"). One for the display target,
@@ -480,8 +483,12 @@ void gl_set_overlay(GlOverlayFn fn);
 // The same overlay composed by the GPU instead: `draw` is called (when `version()` changed) to fill a 960x544 ABGR8888 buffer that starts
 // transparent (all zero); gl_swap() uploads it to a texture and draws it as a blended screen quad just before the swap. version() == 0
 // means "nothing to show". Works where the CPU-written display buffer is not what ends up on screen (Vita3K shows the GPU's image of
-// the render target). The draw leaves vitaGL in a fixed-function state: callers that cache GL state must forget it after gl_swap().
+// the render target). The quad is drawn with the given GLSL ES 1.00 program: attributes a_position (clip space) and a_texcoord, sampler
+// u_texture. Give a program that the shader pack holds (the engine's blit): then no shader compiler is needed. The texts must stay valid.
+// When the program cannot be made, `lost` is called once and `draw` becomes the CPU overlay of gl_set_overlay().
+// The draw leaves no program and vertex array 0 bound: callers that cache GL state must forget it after gl_swap().
 using GlOverlayVersionFn = unsigned (*)();
-void gl_set_overlay_composite(GlOverlayFn draw, GlOverlayVersionFn version);
+void gl_set_overlay_composite(GlOverlayFn draw, GlOverlayVersionFn version, const char* vertex_shader, const char* fragment_shader,
+                              void (*lost)());
 
 }  // namespace plat

@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 14:46:17 -0500
+Subject: [PATCH 123/134] AOT: affine_mul44 sees an overlap between the cached
+ and the uncached view
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/arm_aot_hooks.cpp              | 1 +
+ tests/arm_aot_block_hook_tests.cpp | 3 ++-
+ 2 files changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/src/arm_aot_hooks.cpp b/src/arm_aot_hooks.cpp
+index a9aace1..2674004 100644
+--- a/src/arm_aot_hooks.cpp
++++ b/src/arm_aot_hooks.cpp
+@@ -2309,6 +2309,7 @@ static void emit_affine_mul44(ArmEmitter &e) {
+     constexpr std::int32_t kM000 = kOffVfpu;
+     Label original;
+     e.sub(Reg::R12, Reg::R0, Reg::R1);
++    e.bic(Reg::R12, Reg::R12, kHostAddrClearMask);  // 0x0..., 0x4... and 0x8... are the same memory
+     e.sub(Reg::R12, Reg::R12, 1u);
+     e.cmp(Reg::R12, 63u);
+     e.b(original, Cond::CC);                       // a < dst < a + 64: rows of a would be overwritten before they are read
+diff --git a/tests/arm_aot_block_hook_tests.cpp b/tests/arm_aot_block_hook_tests.cpp
+index 7c1f801..247cf3f 100644
+--- a/tests/arm_aot_block_hook_tests.cpp
++++ b/tests/arm_aot_block_hook_tests.cpp
+@@ -189,7 +189,8 @@ void affine(Runtime &rt) {
+         data[3] = rng(); data[16 + 3] = rng();
+         // apart, in place over a, in place over b, and every overlap with a that the stub has to refuse
+         const u32 a = kData + 64u, b = kData + 256u;
+-        const u32 dst = i % 5 == 0 ? a : i % 5 == 1 ? b : i % 5 == 2 ? a + 4u * (1u + rng() % 15u) : i % 5 == 3 ? a - 4u * (1u + rng() % 15u) : kData + 512u;
++        const u32 cached = i % 5 == 0 ? a : i % 5 == 1 ? b : i % 5 == 2 ? a + 4u * (1u + rng() % 15u) : i % 5 == 3 ? a - 4u * (1u + rng() % 15u) : kData + 512u;
++        const u32 dst = i / 5 % 2 == 0 ? cached : cached | 0x40000000u;   // the uncached view of the same memory
+         const Result reference = plain.run(false, data, dst, a, b);
+         CHECK(equal(plain.run(true, data, dst, a, b), reference, true));
+         CHECK(equal(hooked.run(true, data, dst, a, b), reference, true));

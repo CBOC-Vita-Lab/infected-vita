@@ -208,7 +208,7 @@ __attribute__((noinline)) bool is_uncached_range_slow(uintptr_t a, uintptr_t las
 inline __attribute__((always_inline)) bool is_uncached_vita_range(const void* p, size_t n) noexcept {
     const uintptr_t a = reinterpret_cast<uintptr_t>(p);
     const uintptr_t last = a + (n ? (n - 1u) : 0u);
-    if (__builtin_expect(!maybe_uncached_mb(a) && ((a ^ last) < static_cast<uintptr_t>(1u << 20)), 1)) {
+    if (__builtin_expect(last >= a && !maybe_uncached_mb(a) && ((a ^ last) < static_cast<uintptr_t>(1u << 20)), 1)) {
         return false;
     }
     return is_uncached_range_slow(a, last);

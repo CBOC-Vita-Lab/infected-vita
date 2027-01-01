@@ -4,7 +4,9 @@
 #include <exception>
 #include <stdio.h>
 
+#include "app_boot_guard.h"
 #include "app_config.h"
+#include "app_stdio_lock.h"
 #include "app_ui.h"
 #include "platform.h"
 #include "vita_diag_tstat.h"
@@ -15,6 +17,7 @@ std::atomic<bool> g_in_fatal{false};
 }
 
 void fatal(const char* title, const std::string& message, bool has_guest_pc, uint32_t guest_pc) {
+    stdio_lock_set_fatal_bypass(true);
     if (g_in_fatal.exchange(true, std::memory_order_acq_rel)) plat::exit_process(3);   // a fault while reporting a fault: leave
     plat::power_set_keep_awake_mode(plat::KeepAwakeMode::Idle);   // allow OLED dimming on fatal screen
     infected_dump_crash_backtrace(title ? title : "fatal");
@@ -49,6 +52,9 @@ void fatal(const char* title, const std::string& message, bool has_guest_pc, uin
     } else {
         plat::logf("FATAL: no screen available; exiting");
     }
+    // The boot marker stays: an error during start-up may come from the settings, and Safe Mode is the way out of it. (Errors
+    // the settings cannot cause clear it before they call this.) A failure during the first compile counts as one too.
+    boot_guard_slow_end();
     plat::shutdown();
     plat::exit_process(2);
 }

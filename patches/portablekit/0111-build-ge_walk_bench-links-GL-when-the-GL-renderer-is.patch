@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 12:11:34 -0500
+Subject: [PATCH 111/134] build: ge_walk_bench links GL when the GL renderer is
+ built
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 8e667e9..b72171c 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -968,6 +968,9 @@ if(PORTABLEKIT_GE_REPLAY)
+     target_include_directories(ge_walk_bench PRIVATE "${PORTABLEKIT_ROOT}/host" "${PORTABLEKIT_ROOT}/third_party" "${PORTABLEKIT_ROOT}/include")
+     target_link_libraries(ge_walk_bench PRIVATE psprecomp_core ${CMAKE_DL_LIBS} Threads::Threads)
+     _portablekit_use_zlib(ge_walk_bench)
++    if(PORTABLEKIT_GL_RENDERER)   # its sources then hold the GL renderer
++        _portablekit_use_gl(ge_walk_bench)
++    endif()
+     set_target_properties(ge_walk_bench PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+ endif()
+ 

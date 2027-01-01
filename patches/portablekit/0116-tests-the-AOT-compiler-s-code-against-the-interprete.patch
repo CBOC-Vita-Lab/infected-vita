@@ -1,0 +1,1008 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 13:12:01 -0500
+Subject: [PATCH 116/134] tests: the AOT compiler's code against the
+ interpreter, under qemu-arm
+
+aot_diff_tests builds a program of MIPS functions, compiles it with the real compiler and runs every function in both from the same
+registers and memory. It has a fixed case for each fault it found so far, the edges of the libm hooks, and random programs (integer,
+FPU, VFPU with prefixes, likely branches, loops whose head is the function's first instruction, jump tables, direct and indirect calls)
+with fixed seeds. No game data. A mode for the functions of an executable the user supplies is there for looking, not as a test.
+
+CMake builds it when arm-linux-gnueabihf-g++ and qemu-arm are there and leaves it out otherwise.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt           |  41 ++
+ docs/BUILDING.md         |   2 +
+ tests/aot_diff_tests.cpp | 916 +++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 959 insertions(+)
+ create mode 100644 tests/aot_diff_tests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index b72171c..bf80261 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -269,6 +269,47 @@ if(PSPRECOMP_BUILD_TESTS AND UNIX)
+         "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/aot_source_salt_test" -P "${PORTABLEKIT_ROOT}/tests/aot_source_salt_test.cmake")
+ endif()
+ 
++# The AOT compiler's code against the interpreter (tests/aot_diff_tests.cpp). It runs what the compiler makes, so it is a 32-bit ARM
++# program: on a PC a cross compiler builds it and qemu-arm runs it. Without both the test is left out. The sources are compiled for
++# this test alone (about a minute); PORTABLEKIT_AOT_DIFF_TESTS=OFF skips it.
++if(PSPRECOMP_BUILD_TESTS AND CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND NOT VITA)
++    find_program(PORTABLEKIT_ARM_CXX NAMES arm-linux-gnueabihf-g++ DOC "C++ compiler for 32-bit ARM Linux")
++    find_program(PORTABLEKIT_QEMU_ARM NAMES qemu-arm qemu-arm-static DOC "User-mode emulator for 32-bit ARM Linux")
++    if(PORTABLEKIT_ARM_CXX AND PORTABLEKIT_QEMU_ARM)
++        option(PORTABLEKIT_AOT_DIFF_TESTS "Build the AOT compiler's differential test for ARM and run it under qemu-arm" ON)
++    else()
++        message(STATUS "aot_diff_tests: left out (needs arm-linux-gnueabihf-g++ and qemu-arm)")
++    endif()
++endif()
++if(PORTABLEKIT_AOT_DIFF_TESTS)
++    set(_diff_dir "${CMAKE_CURRENT_BINARY_DIR}/aot_diff_tests")
++    file(MAKE_DIRECTORY "${_diff_dir}")
++    file(GLOB _diff_headers CONFIGURE_DEPENDS "${PORTABLEKIT_ROOT}/src/*.hpp" "${PORTABLEKIT_ROOT}/include/psprecomp/*.hpp")
++    set(_diff_objects "")
++    add_custom_command(OUTPUT "${_diff_dir}/psprecomp_aot_source_salt.hpp"
++        COMMAND "${CMAKE_COMMAND}" "-DROOT=${PORTABLEKIT_ROOT}" "-DOUTPUT=${_diff_dir}/psprecomp_aot_source_salt.hpp"
++                -P "${PORTABLEKIT_ROOT}/cmake/aot_source_salt.cmake"
++        DEPENDS "${PORTABLEKIT_ROOT}/cmake/aot_source_salt.cmake" VERBATIM)
++    foreach(_diff_source src/coroutine src/decoder src/exec src/extra_instructions src/deflate src/elf32 src/guest_memory src/guest_prof
++            src/interpreter src/nid_registry src/program_analysis src/runtime src/sha256 src/arm_aot_analysis src/arm_emitter src/arm_aot_mem
++            src/arm_aot_hooks src/arm_aot_vfpu src/arm_aot tests/aot_diff_tests)
++        get_filename_component(_diff_name "${_diff_source}" NAME)
++        add_custom_command(OUTPUT "${_diff_dir}/${_diff_name}.o"
++            COMMAND "${PORTABLEKIT_ARM_CXX}" -std=c++20 -O2 -marm -march=armv7-a -mfpu=neon -mfloat-abi=hard -Wno-psabi -DPORTABLEKIT_ARM_AOT=1
++                    "-I${PORTABLEKIT_ROOT}/include" "-I${PORTABLEKIT_ROOT}/src" "-I${_diff_dir}"
++                    -c "${PORTABLEKIT_ROOT}/${_diff_source}.cpp" -o "${_diff_dir}/${_diff_name}.o"
++            DEPENDS "${PORTABLEKIT_ROOT}/${_diff_source}.cpp" ${_diff_headers} "${_diff_dir}/psprecomp_aot_source_salt.hpp"
++            COMMENT "Building ${_diff_name} for ARM" VERBATIM)
++        list(APPEND _diff_objects "${_diff_dir}/${_diff_name}.o")
++    endforeach()
++    add_custom_command(OUTPUT "${CMAKE_BINARY_DIR}/bin/portablekit_aot_diff_tests"
++        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
++        COMMAND "${PORTABLEKIT_ARM_CXX}" -static ${_diff_objects} -pthread -o "${CMAKE_BINARY_DIR}/bin/portablekit_aot_diff_tests"
++        DEPENDS ${_diff_objects} COMMENT "Linking portablekit_aot_diff_tests for ARM" VERBATIM)
++    add_custom_target(portablekit_aot_diff_tests ALL DEPENDS "${CMAKE_BINARY_DIR}/bin/portablekit_aot_diff_tests")
++    add_test(NAME portablekit_aot_diff_tests COMMAND "${PORTABLEKIT_QEMU_ARM}" "${CMAKE_BINARY_DIR}/bin/portablekit_aot_diff_tests")
++endif()
++
+ # Save-data checks that need no game data: crypto test vectors and round trips,
+ # and the ad hoc server against the client, a raw protocol peer and local
+ # network discovery, all over the loopback address. Both link a stand-in
+diff --git a/docs/BUILDING.md b/docs/BUILDING.md
+index 7874d4a..e080277 100644
+--- a/docs/BUILDING.md
++++ b/docs/BUILDING.md
+@@ -12,6 +12,8 @@ cmake --build out -j2
+ ctest --test-dir out
+ ```
+ 
++On Linux, `portablekit_aot_diff_tests` checks the on-device AOT compiler against the interpreter when `arm-linux-gnueabihf-g++` and `qemu-arm` are installed (Debian/Ubuntu: `g++-arm-linux-gnueabihf`, `qemu-user`); `-DPORTABLEKIT_AOT_DIFF_TESTS=OFF` leaves it out. More seeds, and the functions of an executable you supply: see the top of `tests/aot_diff_tests.cpp`.
++
+ Minutes, and no game data. It builds `psp_analyze`, `psp_recomp`, `dump_function`, the runtime, and the tests that need no game. It does **not** compile `host/main.cpp` or most of `host/`: those are a game's target, so build a port too before calling a system-layer change done.
+ 
+ ## A port
+diff --git a/tests/aot_diff_tests.cpp b/tests/aot_diff_tests.cpp
+new file mode 100644
+index 0000000..0af4156
+--- /dev/null
++++ b/tests/aot_diff_tests.cpp
+@@ -0,0 +1,916 @@
++// The on-device AOT compiler against the interpreter: every program runs in both from the same registers and memory, and all that a
++// caller could see afterwards must be equal. It runs the code the compiler makes, so it needs a 32-bit ARM process; on a PC
++// CMakeLists.txt builds it with a cross compiler and runs it under qemu-arm. No game data is needed or used by the test itself.
++//
++//   aot_diff_tests                                       fixed cases, hook edge cases, random programs with fixed seeds (the ctest)
++//   aot_diff_tests random <seed> [count] [mode] [function]   more seeds; mode: letters of i(nteger) f(pu) v(fpu); a function is listed
++//   aot_diff_tests game <BOOT.BIN> [states] [address]    the functions of an executable you supply, with random registers. Not a pass or
++//                                                        fail: a function that reads stack it never wrote, or returns nothing in $v0,
++//                                                        shows up too and has to be looked at.
++#include "psprecomp/arm_aot.hpp"
++#include "psprecomp/decoder.hpp"
++#include "psprecomp/elf32.hpp"
++#include "psprecomp/exec.hpp"
++#include "psprecomp/runtime.hpp"
++
++#include <algorithm>
++#include <bit>
++#include <cmath>
++#include <csetjmp>
++#include <csignal>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <limits>
++#include <map>
++#include <random>
++#include <stdexcept>
++#include <string>
++#include <sys/mman.h>
++#include <sys/time.h>
++#include <vector>
++
++extern "C" {   // src/arm_aot_hooks.cpp
++float aot_hook_logf(float);
++float aot_hook_powf(float, float);
++float aot_hook_acosf(float);
++float aot_hook_asinf(float);
++std::uint64_t aot_hook_log(std::uint32_t, std::uint32_t);
++}
++
++namespace {
++
++using namespace psprecomp;
++using u32 = std::uint32_t;
++
++constexpr u32 kText = 0x08900000u, kRodata = 0x08980000u, kData = 0x08A00000u, kStack = 0x09F00000u;
++constexpr u32 kDataBytes = 0x10000u, kRodataBytes = 0x1000u;
++constexpr u32 kPointer0 = kData + 0x4000u, kPointer1 = kData + 0xB800u;   // $s6 and $s7 in every program
++
++std::mt19937 rng;
++u32 R(u32 n) { return static_cast<u32>(rng() % n); }
++bool P(u32 percent) { return R(100u) < percent; }
++float small_float() {
++    static constexpr float kEdge[] = {0.0f, 1.0f, -1.0f, 0.5f, 2.0f, 3.25f, -7.5f, 1e-3f};
++    return P(30) ? kEdge[R(8u)] : static_cast<float>(static_cast<int>(R(16001u)) - 8000) / 1000.0f;
++}
++
++// ---- both engines ------------------------------------------------------------------------------------------------------------------
++
++sigjmp_buf g_escape;
++void on_signal(int number, siginfo_t *info, void *) {
++    siglongjmp(g_escape, number == SIGBUS && info->si_code == BUS_ADRALN ? 1000 : number);
++}
++void install_signals() {
++    static std::vector<char> stack(1u << 18);
++    stack_t ss{};
++    ss.ss_sp = stack.data();
++    ss.ss_size = stack.size();
++    sigaltstack(&ss, nullptr);
++    struct sigaction action{};
++    action.sa_sigaction = &on_signal;
++    action.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;
++    for (const int s : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGVTALRM}) sigaction(s, &action, nullptr);
++}
++
++// Runs `entry` from `state`; the registers it leaves are in g_cpu. 0, the signal that ended it, or -1 when the runtime stopped.
++int run(Runtime &runtime, bool interpreter, u32 entry, const AllegrexContext &state) {
++    ExecOptions options;
++    if (interpreter) options.interp_only = "all";
++    runtime.begin_kernel_run();
++    exec_configure(options);
++    exec_note_system_call();
++    g_cpu = state;
++    const int caught = sigsetjmp(g_escape, 1);
++    itimerval timer{};
++    timer.it_value.tv_sec = 5;
++    if (caught == 0) {
++        setitimer(ITIMER_VIRTUAL, &timer, nullptr);
++        pk_guest_call(entry);
++    }
++    timer.it_value.tv_sec = 0;
++    setitimer(ITIMER_VIRTUAL, &timer, nullptr);
++    return caught != 0 ? caught : runtime.stopped() ? -1 : 0;
++}
++
++bool same_float(u32 x, u32 y, float tolerance) {
++    if (x == y) return true;
++    const float a = std::bit_cast<float>(x), b = std::bit_cast<float>(y);
++    if (std::isnan(a) && std::isnan(b)) return true;
++    if (std::fabs(a) < std::numeric_limits<float>::min() && std::fabs(b) < std::numeric_limits<float>::min()) return true;
++    return std::isfinite(a) && std::isfinite(b) && std::fabs(a - b) <= tolerance * std::max({1.0f, std::fabs(a), std::fabs(b)});
++}
++
++template <class... Args>
++void note(std::string &out, const char *format, Args... args) {
++    char text[160];
++    std::snprintf(text, sizeof text, format, args...);
++    if (out.size() < 600u) out += text;
++}
++
++// ---- random programs ---------------------------------------------------------------------------------------------------------------
++
++u32 r_type(u32 rs, u32 rt, u32 rd, u32 sa, u32 function) { return rs << 21 | rt << 16 | rd << 11 | sa << 6 | function; }
++u32 i_type(u32 op, u32 rs, u32 rt, u32 imm) { return op << 26 | rs << 21 | rt << 16 | (imm & 0xFFFFu); }
++
++struct Function {
++    u32 entry{}, end{};
++    bool entry_loop{};
++};
++
++class Program {
++public:
++    bool fpu{}, vfpu{};
++    std::vector<u32> code;
++    std::vector<u32> rodata = std::vector<u32>(kRodataBytes / 4u);
++    std::vector<Function> functions;
++
++    void generate(u32 count) {
++        for (u32 &w : rodata) w = random_word();
++        // Function 0 calls all others, which is how the compiler finds them. It never runs.
++        code.assign(count * 2u, 0u);
++        emit(0x03E00008u);
++        emit(0u);
++        const u32 leaves = std::max(1u, count / 5u);
++        for (u32 i = 0; i < count; ++i) {
++            const bool leaf = i < leaves || P(30);
++            functions.push_back(function(leaf, i >= leaves && P(25)));
++            if (i < leaves) callees_.push_back(functions.back().entry);
++            code[i * 2u] = 3u << 26 | (functions.back().entry >> 2 & 0x03FFFFFFu);
++        }
++        finish();
++    }
++    void set_code(const std::vector<u32> &words, bool entry_loop) {
++        code = {0u, 0u, 0x03E00008u, 0u};
++        const u32 entry = pc();
++        code[0] = 3u << 26 | (entry >> 2 & 0x03FFFFFFu);
++        code.insert(code.end(), words.begin(), words.end());
++        functions = {Function{entry, pc(), entry_loop}};
++    }
++    [[nodiscard]] u32 random_word() const { return fpu || vfpu ? std::bit_cast<u32>(small_float()) : static_cast<u32>(rng()); }
++
++    // A plain ET_EXEC with .text and .rodata at their run-time addresses.
++    [[nodiscard]] std::vector<std::uint8_t> elf() const {
++        constexpr u32 kOffset = 0x1000u, kNames = 0x400u, kSections = 0x200u;
++        const u32 bytes = kRodata - kText + kRodataBytes;
++        std::vector<std::uint8_t> out(kOffset + bytes);
++        const auto put32 = [&](u32 at, std::initializer_list<u32> words) {
++            for (const u32 w : words) { std::memcpy(out.data() + at, &w, 4u); at += 4u; }
++        };
++        put32(0u, {0x464C457Fu, 0x00010101u, 0u, 0u, 8u << 16 | 2u, 1u, kText, 52u, kSections, 0u, 32u << 16 | 52u, 40u << 16 | 1u, 3u << 16 | 4u});
++        put32(52u, {1u, kOffset, kText, kText, bytes, bytes, 5u, 16u});
++        static constexpr char kNameTable[] = "\0.text\0.rodata\0.shstrtab";
++        std::memcpy(out.data() + kNames, kNameTable, sizeof kNameTable);
++        put32(kSections + 40u, {1u, 1u, 6u, kText, kOffset, static_cast<u32>(code.size() * 4u), 0u, 0u, 16u, 0u});
++        put32(kSections + 80u, {7u, 1u, 2u, kRodata, kOffset + kRodata - kText, kRodataBytes, 0u, 0u, 16u, 0u});
++        put32(kSections + 120u, {15u, 3u, 0u, 0u, kNames, sizeof kNameTable, 0u, 0u, 1u, 0u});
++        std::memcpy(out.data() + kOffset, code.data(), code.size() * 4u);
++        std::memcpy(out.data() + kOffset + kRodata - kText, rodata.data(), kRodataBytes);
++        return out;
++    }
++
++private:
++    std::vector<u32> callees_, palette_;
++    std::vector<std::size_t> exits_;          // branches to the current function's end
++    u32 reserved_{};                          // registers no random instruction may write
++    bool leaf_{}, entry_loop_{};
++    u32 tables_{};                            // words used at the end of .rodata by jump and call tables
++    struct TableWord { u32 index; std::size_t target; };
++
++    [[nodiscard]] u32 pc() const { return kText + static_cast<u32>(code.size() * 4u); }
++    void emit(u32 w) { code.push_back(w); }
++    void patch_branch(std::size_t at) { code[at] |= static_cast<u32>(code.size() - at - 1u) & 0xFFFFu; }
++    void finish() {
++        if (pc() > kRodata) throw std::runtime_error("the program is too large");
++    }
++
++    u32 source() {
++        if (P(6)) return 0u;
++        if (P(75)) return palette_[R(static_cast<u32>(palette_.size()))];
++        return R(31u);
++    }
++    u32 target() {
++        for (;;) {
++            const u32 r = P(80) ? palette_[R(static_cast<u32>(palette_.size()))] : 1u + R(30u);
++            if ((reserved_ >> r & 1u) == 0u) return r;
++        }
++    }
++    u32 pointer(int &offset, int align) {
++        offset = P(30) ? static_cast<int>(R(256u)) - 128 : P(5) ? static_cast<int>(R(0x3800u)) : static_cast<int>(R(0x2000u)) - 0x1000;
++        offset &= ~(align - 1);
++        return P(50) ? 22u : 23u;
++    }
++    static u32 fpr() { return R(P(70) ? 8u : 32u); }
++
++    // One VFPU operation. Left out: vsin, vcos and vrot (the compiled code is the more exact one for a large angle), divisions, whose
++    // infinities and NaNs the two sides carry on differently, and vocp after a prefix, which the two sides read differently.
++    static u32 vfpu_op(bool prefixed) {
++        for (;;) {
++            const u32 length = R(4u), size = (length & 1u) << 7 | (length >> 1) << 15;
++            const bool column = P(60);
++            const u32 vd = column ? R(32u) : R(128u), vs = column ? R(32u) : R(128u), vt = column ? R(32u) : R(128u);
++            const u32 operands = vt << 16 | vs << 8 | vd | size, unary = vs << 8 | vd | size;
++            u32 w = 0u;
++            switch (R(23u)) {
++            case 0: w = 0x60000000u | operands; break;                                   // vadd
++            case 1: w = 0x60800000u | operands; break;                                   // vsub
++            case 2: w = 0x64000000u | operands; break;                                   // vmul
++            case 3: w = 0x64800000u | operands; break;                                   // vdot
++            case 4: w = 0x65000000u | operands; break;                                   // vscl
++            case 5: w = 0x66000000u | operands; break;                                   // vhdp
++            case 6: w = 0x6C000000u | (operands & ~0x7Fu) | R(16u); break;               // vcmp
++            case 7: w = 0x6D000000u | operands; break;                                   // vmin
++            case 8: w = 0x6D800000u | operands; break;                                   // vmax
++            case 9: w = (P(50) ? 0x6F000000u : 0x6F800000u) | operands; break;           // vsge, vslt
++            case 10: w = 0xD0000000u | R(3u) << 16 | unary; break;                       // vmov, vabs, vneg
++            case 11: w = 0xD0060000u | R(2u) << 16 | vd | size; break;                   // vzero, vone
++            case 12: w = 0xD0030000u | vd | size; break;                                 // vidt
++            case 13: w = 0xD0040000u | R(2u) << 16 | unary; break;                       // vsat0, vsat1
++            case 14: w = 0xD0460000u | R(2u) << 16 | unary; break;                       // vfad, vavg
++            case 15: w = 0xDF000000u | R(128u) << 16 | static_cast<u32>(static_cast<int>(R(41u)) - 20) % 0x10000u; break;   // viim
++            case 16: w = 0xDF800000u | R(128u) << 16 | (0x3000u + R(0x1400u)); break;    // vfim
++            case 17: w = 0xD0600000u | R(20u) << 16 | vd | size; break;                  // vcst
++            case 18: w = 0xF0000000u | operands; break;                                  // vmmul
++            case 19: w = 0xF0000000u | std::max(length, 1u) << 23 | operands; break;     // vtfm, vhtfm
++            case 20: w = 0xF2000000u | operands; break;                                  // vmscl
++            case 21: w = 0xD2A00000u | R(2u) << 19 | R(8u) << 16 | unary; break;         // vcmov
++            default: if (!prefixed) w = 0xD0440000u | unary; break;                    // vocp
++            }
++            const OpcodeKind kind = decode_allegrex(w).kind;
++            if (w != 0u && kind != OpcodeKind::Vfpu && kind != OpcodeKind::Unsupported && kind != OpcodeKind::Extra) return w;
++        }
++    }
++    void prefixed_vfpu_op() {
++        const auto prefix = [] { return P(50) ? 0xE4u | R(16u) << 16 | R(16u) << 8 : R(1u << 20); };
++        if (P(60)) emit(0xDC000000u | prefix());
++        if (P(40)) emit(0xDD000000u | prefix());
++        if (P(40)) emit(0xDE000000u | R(1u << 12));
++        emit(vfpu_op(true));
++    }
++
++    // Any instruction that is legal in a delay slot.
++    u32 simple() {
++        int offset = 0;
++        if (vfpu && P(45)) {
++            if (!P(25)) return vfpu_op(false);
++            const u32 base = pointer(offset, 16), where = base << 21 | R(32u) << 16 | (static_cast<u32>(offset) & 0xFFFCu);
++            switch (R(5u)) {
++            case 0: return 0xD8000000u | where | R(2u);   // lv.q
++            case 1: return 0xF8000000u | where | R(2u);   // sv.q
++            case 2: return 0xC8000000u | where | R(4u);   // lv.s
++            case 3: return 0xE8000000u | where | R(4u);   // sv.s
++            default: return 0x48E00000u | R(128u);        // mtv zero
++            }
++        }
++        if (fpu && P(35)) {
++            const u32 a = fpr(), b = fpr(), d = fpr(), k = R(16u);
++            if (k < 4u) return 0x46000000u | b << 16 | a << 11 | d << 6 | k;                          // add, sub, mul, div
++            if (k < 8u) return 0x46000000u | a << 11 | d << 6 | k;                                    // sqrt, abs, mov, neg
++            if (k == 8u) return 0x4600000Cu | a << 11 | d << 6 | R(4u);                               // round, trunc, ceil, floor
++            if (k == 9u) return 0x46000024u | a << 11 | d << 6;                                       // cvt.w.s
++            if (k == 10u) return 0x46800020u | a << 11 | d << 6;                                      // cvt.s.w
++            if (k == 11u) return 0x46000030u | R(16u) | b << 16 | a << 11;                            // c.cond.s
++            if (k < 14u) { const u32 base = pointer(offset, 4); return i_type(k == 12u ? 0x31u : 0x39u, base, a, static_cast<u32>(offset)); }
++            return k == 14u ? 0x44000000u | target() << 16 | a << 11 : 0x44800000u | source() << 16 | a << 11;
++        }
++        const u32 rs = source(), rt = source(), k = R(100u);
++        if (k < 18u) {
++            static constexpr u32 kOps[] = {9u, 9u, 9u, 0xAu, 0xBu, 0xCu, 0xDu, 0xEu, 0xFu};
++            const u32 op = kOps[R(9u)];
++            return i_type(op, op == 0xFu ? 0u : rs, target(), P(50) ? R(256u) : static_cast<u32>(rng()));
++        }
++        if (k < 42u) {
++            static constexpr u32 kFunctions[] = {0x21u, 0x21u, 0x23u, 0x24u, 0x25u, 0x25u, 0x26u, 0x27u, 0x2Au,
++                                                 0x2Bu, 0x2Cu, 0x2Du, 0x0Au, 0x0Bu, 0x04u, 0x06u, 0x07u};
++            return r_type(rs, P(15) ? 0u : rt, target(), 0u, kFunctions[R(17u)]);
++        }
++        if (k < 50u) {
++            static constexpr u32 kShifts[] = {0u, 2u, 3u};
++            const u32 shift = kShifts[R(3u)];
++            return r_type(shift == 2u && P(30) ? 1u : 0u, rt, target(), R(32u), shift);
++        }
++        if (k < 53u) return r_type(rs, rt, target(), 1u, 6u);                       // rotrv
++        if (k < 56u) return r_type(rs, 0u, target(), 0u, P(50) ? 0x16u : 0x17u);    // clz, clo
++        if (k < 61u) {
++            const u32 low = R(32u), high = low + R(32u - low);
++            return 0x7C000000u | rs << 21 | target() << 16 | (P(50) ? (high - low) << 11 | low << 6 : high << 11 | low << 6 | 4u);   // ext, ins
++        }
++        if (k < 65u) {
++            static constexpr u32 kKinds[] = {2u, 3u, 0x10u, 0x14u, 0x18u};
++            return 0x7C000020u | rt << 16 | target() << 11 | kKinds[R(5u)] << 6;    // wsbh, wsbw, seb, bitrev, seh
++        }
++        if (k < 69u) {
++            static constexpr u32 kProducts[] = {0x18u, 0x19u, 0x1Cu, 0x1Du, 0x2Eu, 0x2Fu, 0x1Au, 0x1Bu};
++            return r_type(rs, rt, 0u, 0u, kProducts[R(8u)]);
++        }
++        if (k < 72u) return P(50) ? r_type(0u, 0u, target(), 0u, P(50) ? 0x10u : 0x12u) : r_type(rs, 0u, 0u, 0u, P(50) ? 0x11u : 0x13u);
++        const bool stack = !leaf_ && P(12);
++        if (k < 86u) {
++            static constexpr u32 kLoads[] = {0x23u, 0x23u, 0x23u, 0x20u, 0x24u, 0x21u, 0x25u};
++            const u32 op = kLoads[R(7u)];
++            const int align = op == 0x23u ? 4 : (op & 1u) != 0u ? 2 : 1;
++            const u32 base = pointer(offset, align);
++            return stack ? i_type(op, 29u, target(), R(24u) & ~static_cast<u32>(align - 1)) : i_type(op, base, target(), static_cast<u32>(offset));
++        }
++        if (k < 97u) {
++            static constexpr u32 kStores[] = {0x2Bu, 0x2Bu, 0x2Bu, 0x28u, 0x29u};
++            const u32 op = kStores[R(5u)];
++            const int align = op == 0x2Bu ? 4 : op == 0x29u ? 2 : 1;
++            const u32 base = pointer(offset, align);
++            return stack ? i_type(op, 29u, rt, R(24u) & ~static_cast<u32>(align - 1)) : i_type(op, base, rt, static_cast<u32>(offset));
++        }
++        static constexpr u32 kPartial[] = {0x22u, 0x26u, 0x2Au, 0x2Eu};             // lwl, lwr, swl, swr
++        const u32 op = kPartial[R(4u)], base = pointer(offset, 1);
++        return i_type(op, base, op < 0x28u ? target() : rt, static_cast<u32>(offset));
++    }
++    void slot() { emit(P(35) ? 0u : simple()); }
++
++    // lui + addiu (a known address), then a load from .rodata or an access to .data.
++    void known_address() {
++        const u32 r = target();
++        const bool constant = P(50);
++        const u32 address = constant ? kRodata + (R(kRodataBytes / 2u) & ~3u) : kData + (R(kDataBytes - 64u) & ~3u);
++        emit(i_type(0xFu, 0u, r, (address + 0x8000u) >> 16));
++        emit(i_type(9u, r, r, address));
++        const u32 saved = reserved_;
++        reserved_ |= 1u << r;
++        for (u32 n = R(4u); n != 0u; --n) emit(simple());
++        reserved_ = saved;
++        if (constant || P(70)) emit(i_type(P(80) ? 0x23u : 0x25u, r, target(), R(16u) * 4u));
++        else emit(i_type(0x2Bu, r, source(), R(16u) * 4u));
++    }
++    void block(u32 count) {
++        for (; count != 0u; --count) {
++            if (P(5)) {
++                known_address();
++            } else if (P(3)) {                     // an unaligned word
++                int offset = 0;
++                const u32 base = pointer(offset, 1), low = static_cast<u32>(offset), high = low + 3u;
++                if (P(50)) {
++                    const u32 r = target();
++                    const bool left_first = P(50);
++                    emit(i_type(left_first ? 0x22u : 0x26u, base, r, left_first ? high : low));
++                    emit(i_type(left_first ? 0x26u : 0x22u, base, r, left_first ? low : high));
++                } else {
++                    const u32 r = source();
++                    emit(i_type(0x2Au, base, r, high));
++                    emit(i_type(0x2Eu, base, r, low));
++                }
++            } else if (vfpu && P(12)) {
++                prefixed_vfpu_op();
++            } else {
++                emit(simple());
++            }
++        }
++    }
++
++    // What comes before a conditional branch, and the branch without its distance.
++    u32 condition() {
++        if (fpu && P(25)) {
++            emit(0x46000030u | R(16u) | fpr() << 16 | fpr() << 11);
++            for (u32 n = P(40) ? R(3u) : 0u; n != 0u; --n) emit(simple());
++            return 0x45000000u | R(4u) << 16;                                        // bc1f, bc1t, bc1fl, bc1tl
++        }
++        if (vfpu && P(25)) {
++            const u32 length = R(4u);
++            if (P(60)) emit(0x6C000000u | R(128u) << 16 | R(128u) << 8 | R(16u) | (length & 1u) << 7 | (length >> 1) << 15);
++            return 0x49000000u | R(6u) << 18 | R(4u) << 16;                          // bvf, bvt, bvfl, bvtl
++        }
++        static constexpr u32 kTwo[] = {4u, 5u, 0x14u, 0x15u}, kOne[] = {6u, 7u, 0x16u, 0x17u};
++        const u32 k = R(8u);
++        if (k < 2u) {                                                                // slt and a branch on its result
++            const u32 r = target();
++            emit(P(50) ? i_type(P(50) ? 0xAu : 0xBu, source(), r, R(65536u)) : r_type(source(), source(), r, 0u, P(50) ? 0x2Au : 0x2Bu));
++            return kTwo[R(4u)] << 26 | r << 21;
++        }
++        if (k < 5u) return kTwo[R(4u)] << 26 | source() << 21 | source() << 16;
++        if (k < 7u) return kOne[R(4u)] << 26 | source() << 21;
++        return 1u << 26 | source() << 21 | R(4u) << 16;                              // bltz, bgez, bltzl, bgezl
++    }
++
++    // $t6 = the word at a new .rodata table, indexed by a random register; `scratch` is $at.
++    u32 table_load(u32 entries) {
++        const u32 table = kRodata + kRodataBytes - (tables_ + entries) * 4u;
++        tables_ += entries;
++        emit(r_type(0u, 1u, 1u, 2u, 0u));                                            // sll at, at, 2
++        emit(i_type(0xFu, 0u, 14u, (table + 0x8000u) >> 16));
++        emit(r_type(14u, 1u, 14u, 0u, 0x21u));
++        emit(i_type(0x23u, 14u, 14u, table));
++        return kRodataBytes / 4u - tables_;
++    }
++    void switch_statement(int depth) {
++        constexpr u32 kCases = 6u;
++        emit(i_type(0xCu, source(), 1u, 7u));                                        // andi at, x, 7
++        emit(i_type(0xBu, 1u, 14u, kCases));                                         // sltiu t6, at, 6
++        const std::size_t to_default = code.size();
++        emit(i_type(4u, 14u, 0u, 0u));
++        emit(0u);
++        const u32 first = table_load(kCases);
++        emit(r_type(14u, 0u, 0u, 0u, 8u));                                           // jr t6
++        emit(0u);
++        std::vector<std::size_t> ends;
++        for (u32 i = 0; i < kCases; ++i) {
++            rodata[first + i] = pc();
++            block(1u + R(2u));
++            if (P(20)) statement(depth - 1);
++            ends.push_back(code.size());
++            emit(4u << 26);
++            slot();
++        }
++        patch_branch(to_default);
++        block(1u);
++        for (const std::size_t at : ends) patch_branch(at);
++    }
++
++    void statement(int depth) {
++        const u32 k = R(100u);
++        const bool tables_free = tables_ < 256u && (reserved_ & (1u << 1 | 1u << 14)) == 0u;
++        if (depth <= 0 || k < 25u) {
++            block(1u + R(6u));
++        } else if (k < 53u) {                                                        // if, if-else
++            const u32 branch = condition();
++            const std::size_t at = code.size();
++            emit(branch);
++            slot();
++            block(R(4u));
++            for (u32 n = R(3u); n != 0u; --n) statement(depth - 1);
++            if (P(35)) {
++                const std::size_t skip = code.size();
++                emit(P(50) ? 2u << 26 : 4u << 26);
++                slot();
++                patch_branch(at);
++                block(1u + R(3u));
++                if (P(40)) statement(depth - 1);
++                if (code[skip] >> 26 == 2u) code[skip] |= pc() >> 2 & 0x03FFFFFFu;
++                else patch_branch(skip);
++            } else {
++                patch_branch(at);
++            }
++        } else if (k < 78u) {                                                        // a counted loop
++            u32 counter = 16u + R(4u);
++            if (leaf_) {
++                const auto free = std::count_if(palette_.begin(), palette_.end(), [&](u32 r) { return (reserved_ >> r & 1u) == 0u; });
++                if (free < 4) { block(3u); return; }
++                counter = target();
++            } else if ((reserved_ >> counter & 1u) != 0u) {
++                block(3u);
++                return;
++            }
++            emit(i_type(9u, 0u, counter, 1u + R(4u)));
++            const u32 saved = reserved_;
++            reserved_ |= 1u << counter;
++            if (P(50)) block(1u + R(2u));
++            const std::size_t top = code.size();
++            block(1u + R(5u));
++            if (P(60)) statement(depth - 1);
++            loop_end(counter, top);
++            reserved_ = saved;
++        } else if (k < 88u && !leaf_ && !callees_.empty()) {                         // a call
++            block(R(3u));
++            const u32 callee = callees_[R(static_cast<u32>(callees_.size()))];
++            if (P(25) && tables_free) {
++                rodata[kRodataBytes / 4u - tables_ - 1u] = callee;
++                emit(r_type(0u, 0u, 1u, 0u, 0x21u));
++                table_load(1u);
++                emit(r_type(14u, 0u, 31u, 0u, 9u));                                  // jalr t6
++            } else {
++                emit(3u << 26 | (callee >> 2 & 0x03FFFFFFu));
++            }
++            slot();
++            // After a call $v0/$v1 hold nothing the caller may use unless the callee returns something.
++            emit(i_type(9u, 0u, 2u, R(256u)));
++            emit(i_type(9u, 0u, 3u, R(256u)));
++        } else if (k < 91u && tables_free) {
++            switch_statement(depth);
++        } else if (k < 95u || entry_loop_) {                                         // leave the function early
++            const u32 branch = condition();
++            exits_.push_back(code.size());
++            emit(branch);
++            slot();
++        } else {
++            block(2u + R(8u));
++        }
++    }
++    void loop_end(u32 counter, std::size_t top) {
++        emit(i_type(9u, counter, counter, 0xFFFFu));
++        if (P(30)) block(R(3u));
++        static constexpr u32 kBack[] = {7u, 0x17u, 5u, 0x15u};                       // bgtz, bgtzl, bnez, bnezl
++        emit(kBack[R(4u)] << 26 | counter << 21 | (static_cast<u32>(top - code.size() - 1u) & 0xFFFFu));
++        slot();
++    }
++
++    // Pointers stay in $s6/$s7 and callees leave $s0..$s7 alone, so a caller's loops end. With `entry_loop` the function's first
++    // instruction is the head of a loop that runs $a3 times.
++    Function function(bool leaf, bool entry_loop) {
++        Function f{pc(), 0u, entry_loop};
++        leaf_ = leaf || entry_loop;
++        entry_loop_ = entry_loop;
++        reserved_ = 1u << 0 | 1u << 22 | 1u << 23 | 7u << 26 | 1u << 29 | 1u << 31 | (leaf_ ? 0xFFu << 16 : 0u) | (entry_loop ? 1u << 7 : 0u);
++        palette_.clear();
++        for (u32 n = 5u + R(6u); n != 0u;) {
++            const u32 r = 1u + R(25u);
++            if ((reserved_ >> r & 1u) == 0u) { palette_.push_back(r); --n; }
++        }
++        exits_.clear();
++        if (entry_loop) {
++            const std::size_t top = code.size();
++            block(R(3u));
++            const u32 branch = condition();
++            exits_.push_back(code.size());
++            emit(branch);
++            slot();
++            for (u32 n = 1u + R(3u); n != 0u; --n) statement(2);
++            loop_end(7u, top);
++            for (u32 n = R(3u); n != 0u; --n) statement(1);
++        } else {
++            if (!leaf_) {
++                emit(i_type(9u, 29u, 29u, static_cast<u32>(-48)));
++                emit(i_type(0x2Bu, 29u, 31u, 44u));
++                for (u32 i = 0; i < 4u; ++i) emit(i_type(0x2Bu, 29u, 16u + i, 28u + 4u * i));
++                for (u32 i = 0; i < 7u; ++i) emit(i_type(0x2Bu, 29u, source(), i * 4u));
++            }
++            for (u32 n = 1u + R(leaf_ ? 3u : 5u); n != 0u; --n) statement(leaf_ ? 2 : 3);
++        }
++        for (const std::size_t at : exits_) patch_branch(at);
++        if (leaf_) {
++            if (!callees_.empty() && P(12)) emit(2u << 26 | (callees_[R(static_cast<u32>(callees_.size()))] >> 2 & 0x03FFFFFFu));
++            else emit(0x03E00008u);
++            slot();
++        } else {
++            block(R(3u));
++            for (u32 i = 0; i < 4u; ++i) emit(i_type(0x23u, 29u, 16u + i, 28u + 4u * i));
++            emit(i_type(0x23u, 29u, 31u, 44u));
++            emit(0x03E00008u);
++            emit(i_type(9u, 29u, 29u, 48u));
++        }
++        f.end = pc();
++        return f;
++    }
++};
++
++struct Tally {
++    u32 runs{}, skipped{}, failed{};
++};
++
++void list(const Runtime &runtime, const Function &f) {
++    for (u32 pc = f.entry; pc < f.end; pc += 4u) {
++        const u32 word = runtime.memory().load32(pc);
++        const DecodedInstruction d = decode_allegrex(word);
++        std::printf("    %08x %08x %-8s rs %u rt %u rd %u sa %u imm %d\n", pc, word, d.mnemonic.c_str(), d.rs, d.rt, d.rd, d.sa, d.immediate);
++    }
++}
++
++// Compiles the program and compares every function from `states` random states. `only` >= 0: that function alone, with its listing.
++Tally compare_program(const char *name, const Program &program, u32 seed, u32 states, int only = -1) {
++    Runtime runtime;
++    runtime.memory().make_primary();
++    const Elf32Image elf = Elf32Image::from_bytes(program.elf());
++    (void)elf.load_and_relocate(runtime.memory(), kText);
++    arm_aot::AotCompileOptions options;
++    options.enable_auto_hooks = false;
++    arm_aot::AotProgram compiled;
++    std::string error;
++    Tally tally;
++    if (!compiled.compile_or_load(elf, runtime.memory(), kText, options, nullptr, &error)) {
++        std::printf("%s: the compiler failed: %s\n", name, error.c_str());
++        return Tally{0u, 0u, 1u};
++    }
++    compiled.install_into_exec();
++    std::uint8_t *const data = g_ram + (kData & GuestMemory::kHostMask);
++    std::vector<std::uint8_t> before(kDataBytes), expected(kDataBytes);
++    const bool floats = program.fpu || program.vfpu;
++    const float tolerance = program.vfpu ? 1e-4f : 0.0f;
++    for (std::size_t i = 0; i < program.functions.size(); ++i) {
++        const Function &f = program.functions[i];
++        if (only >= 0 && static_cast<int>(i) != only) continue;
++        if (exec_lean_entry(f.entry) == nullptr) {
++            std::printf("%s: function %zu was not compiled\n", name, i);
++            ++tally.failed;
++            continue;
++        }
++        for (u32 s = 0; s < states; ++s) {
++            rng.seed(seed * 1000003u + static_cast<u32>(i) * 131u + s);
++            AllegrexContext state{};
++            for (u32 r = 1; r < 32u; ++r) state.gpr[r] = P(30) ? R(16u) : P(20) ? 0x7FFFFFFEu + R(4u) : static_cast<u32>(rng());
++            state.gpr[22] = kPointer0;
++            state.gpr[23] = kPointer1;
++            state.gpr[29] = kStack;
++            state.gpr[31] = kGuestReturnSentinel;
++            if (f.entry_loop) state.gpr[7] = 1u + R(4u);
++            state.hi = static_cast<u32>(rng());
++            state.lo = static_cast<u32>(rng());
++            for (float &x : state.fpr) x = small_float();
++            for (float &x : state.vfpu) x = small_float();
++            state.vfpu_ctrl[0] = state.vfpu_ctrl[1] = 0xE4u;
++            state.vfpu_ctrl[3] = R(64u);
++            state.fcr31 = R(2u) << 23;
++            for (u32 at = 0; at < kDataBytes; at += 4u) {
++                const u32 w = program.random_word();
++                std::memcpy(before.data() + at, &w, 4u);
++            }
++            std::memcpy(data, before.data(), kDataBytes);
++            if (const int stopped = run(runtime, true, f.entry, state); stopped != 0) {
++                std::printf("%s: the interpreter stopped in function %zu (%d %s)\n", name, i, stopped, runtime.stop_reason().c_str());
++                ++tally.failed;
++                break;
++            }
++            const AllegrexContext want = g_cpu;
++            std::memcpy(expected.data(), data, kDataBytes);
++            std::memcpy(data, before.data(), kDataBytes);
++            const int stopped = run(runtime, false, f.entry, state);
++            const AllegrexContext got = g_cpu;
++
++            // Results that ran away to infinity or NaN: the two sides carry them on by different rules.
++            const auto wild = [](u32 bits) { return !(std::fabs(std::bit_cast<float>(bits)) < 1e12f); };
++            if (program.vfpu && std::any_of(want.vfpu.begin(), want.vfpu.end(), [&](float x) { return wild(std::bit_cast<u32>(x)); })) {
++                ++tally.skipped;
++                continue;
++            }
++            ++tally.runs;
++            std::string bad;
++            if (stopped != 0) note(bad, " stopped (%d)", stopped);
++            for (u32 r = 1; r < 31u; ++r) {
++                // $v0/$v1 are only defined after a function that writes them. $ra is not kept where nothing reads it.
++                if ((r == 2u || r == 3u) && want.gpr[r] == state.gpr[r]) continue;
++                if (want.gpr[r] != got.gpr[r]) note(bad, " $%u %08x/%08x", r, want.gpr[r], got.gpr[r]);
++            }
++            if (want.hi != got.hi || want.lo != got.lo) note(bad, " hi:lo %08x:%08x/%08x:%08x", want.hi, want.lo, got.hi, got.lo);
++            for (u32 r = 0; r < 32u; ++r)
++                if (!same_float(want.fpr_bits(r), got.fpr_bits(r), tolerance)) note(bad, " f%u %08x/%08x", r, want.fpr_bits(r), got.fpr_bits(r));
++            for (u32 r = 0; r < 128u; ++r)
++                if (!same_float(std::bit_cast<u32>(want.vfpu[r]), std::bit_cast<u32>(got.vfpu[r]), tolerance))
++                    note(bad, " v%u %g/%g", r, static_cast<double>(want.vfpu[r]), static_cast<double>(got.vfpu[r]));
++            for (u32 r = 0; r < 4u; ++r)
++                if (want.vfpu_ctrl[r] != got.vfpu_ctrl[r]) note(bad, " vc%u %x/%x", r, want.vfpu_ctrl[r], got.vfpu_ctrl[r]);
++            if (std::memcmp(expected.data(), data, kDataBytes) != 0) {
++                for (u32 at = 0; at < kDataBytes; at += 4u) {
++                    u32 x = 0u, y = 0u;
++                    std::memcpy(&x, expected.data() + at, 4u);
++                    std::memcpy(&y, data + at, 4u);
++                    if (x != y && !(floats && same_float(x, y, tolerance))) note(bad, " [%08x] %08x/%08x", kData + at, x, y);
++                }
++            }
++            if (!bad.empty()) {
++                std::printf("%s: function %zu, state %u, interpreter/compiled:%s\n", name, i, s, bad.c_str());
++                ++tally.failed;
++                break;
++            }
++        }
++        if (only >= 0) list(runtime, f);
++    }
++    exec_set_lean_table(nullptr, 0u);
++    return tally;
++}
++
++Program random_program(u32 seed, u32 count, const std::string &mode) {
++    rng.seed(seed);
++    Program program;
++    program.fpu = mode.find('f') != std::string::npos;
++    program.vfpu = mode.find('v') != std::string::npos;
++    program.generate(count);
++    return program;
++}
++
++// ---- fixed cases -------------------------------------------------------------------------------------------------------------------
++
++struct Case {
++    const char *name;
++    bool entry_loop;
++    std::vector<u32> words;
++};
++
++const std::vector<Case> &cases() {
++    static const std::vector<Case> all = {
++        // The function's first instruction is a loop head: $t0/$t1 change in the loop and leave through the first block.
++        {"first block jumped back to", true,
++         {0x10E00009u /* beq a3, zero, end */, 0u, 0x8EC90000u /* lw t1, 0(s6) */, 0x01094021u /* addu t0, t0, t1 */,
++          0x05200002u /* bltz t1, +2 */, 0x01074021u /* addu t0, t0, a3 */, 0x01094026u /* xor t0, t0, t1 */,
++          0x01094021u /* addu t0, t0, t1 */, 0x1000FFF7u /* b first */, 0x24E7FFFFu /* addiu a3, a3, -1 */, 0x03E00008u, 0u}},
++        // The slot of a likely branch writes the compare result; the path that falls through reads it.
++        {"slt, bnel with a slot that writes its result", false,
++         {0x0042102Bu /* sltu v0, v0, v0 */, 0x54400003u /* bnel v0, zero, end */, 0x02AD1007u /* srav v0, t5, s5 */,
++          0x384F797Bu /* xori t7, v0, 0x797b */, 0u, 0x03E00008u, 0u}},
++        // The same for the FPU condition: c.eq.s ; bc1tl with c.lt.s in the slot ; bc1t on the first result.
++        {"c.eq.s, bc1tl with a compare in the slot", false,
++         {0x46010032u /* c.eq.s f0, f1 */, 0x45030006u /* bc1tl end */, 0x4603103Cu /* c.lt.s f2, f3 */, 0x45010003u /* bc1t end */,
++          0u, 0x240A0001u /* addiu t2, zero, 1 */, 0u, 0u, 0x03E00008u, 0u}},
++        // A slot that runs in the C helper must not change the branch it belongs to.
++        {"bvf with a VFPU operation in the slot", false,
++         {0x490C0004u /* bvf 3, end */, 0xF2141C95u /* vmscl */, 0x294FE6ABu /* slti t7, t2, -6485 */, 0x11E00001u /* beq t7, zero, end */,
++          0u, 0x03E00008u, 0x7D4D5380u /* ext t5, t2, 14, 11 */}},
++    };
++    return all;
++}
++
++bool check_hooks() {
++    constexpr float inf = std::numeric_limits<float>::infinity(), nan = std::numeric_limits<float>::quiet_NaN();
++    bool ok = true;
++    const auto expect = [&](const char *what, float got, float want) {
++        if (std::isnan(want) ? std::isnan(got) : got == want) return;
++        std::printf("hooks: %s is %g, not %g\n", what, static_cast<double>(got), static_cast<double>(want));
++        ok = false;
++    };
++    // What the PSP SDK's own code answers (measured by running it in the interpreter).
++    expect("logf(-1)", aot_hook_logf(-1.0f), -inf);
++    expect("logf(0)", aot_hook_logf(0.0f), -inf);
++    expect("logf(1)", aot_hook_logf(1.0f), 0.0f);
++    expect("logf(nan)", aot_hook_logf(nan), nan);
++    expect("powf(-2, 0.5)", aot_hook_powf(-2.0f, 0.5f), 0.0f);
++    expect("powf(-0.5, -1.5)", aot_hook_powf(-0.5f, -1.5f), 0.0f);
++    expect("powf(-2, 3)", aot_hook_powf(-2.0f, 3.0f), -8.0f);
++    expect("powf(4, 0.5)", aot_hook_powf(4.0f, 0.5f), 2.0f);
++    expect("powf(nan, 0.5)", aot_hook_powf(nan, 0.5f), nan);
++    expect("acosf(1.0000001)", aot_hook_acosf(1.0000001f), 0.0f);
++    expect("acosf(-1.0000001)", aot_hook_acosf(-1.0000001f), 0.0f);
++    expect("acosf(1)", aot_hook_acosf(1.0f), 0.0f);
++    expect("acosf(nan)", aot_hook_acosf(nan), nan);
++    expect("asinf(1.5)", aot_hook_asinf(1.5f), 0.0f);
++    expect("asinf(-1.5)", aot_hook_asinf(-1.5f), 0.0f);
++    expect("asinf(0)", aot_hook_asinf(0.0f), 0.0f);
++    const auto minus_one = std::bit_cast<std::uint64_t>(-1.0);
++    expect("log(-1)", static_cast<float>(std::bit_cast<double>(aot_hook_log(static_cast<u32>(minus_one), static_cast<u32>(minus_one >> 32)))), -inf);
++    return ok;
++}
++
++int run_test() {
++    bool ok = check_hooks();
++    for (const Case &c : cases()) {
++        for (const bool with_float_data : {false, true}) {
++            Program program;
++            program.fpu = program.vfpu = with_float_data;
++            program.set_code(c.words, c.entry_loop);
++            ok = compare_program(c.name, program, 1u, 40u).failed == 0u && ok;
++        }
++    }
++    struct Batch { const char *mode; u32 seeds, count, states; };
++    for (const Batch &b : {Batch{"i", 4u, 200u, 3u}, Batch{"if", 3u, 200u, 2u}, Batch{"iv", 4u, 100u, 2u}}) {
++        Tally sum;
++        for (u32 seed = 1; seed <= b.seeds; ++seed) {
++            char name[40];
++            std::snprintf(name, sizeof name, "random %u %u %s", seed, b.count, b.mode);
++            const Tally t = compare_program(name, random_program(seed, b.count, b.mode), seed, b.states);
++            sum.runs += t.runs;
++            sum.skipped += t.skipped;
++            sum.failed += t.failed;
++        }
++        std::printf("random programs, mode %s: %u runs, %u skipped, %u functions differ\n", b.mode, sum.runs, sum.skipped, sum.failed);
++        ok = sum.failed == 0u && sum.runs > sum.skipped && ok;
++    }
++    std::printf(ok ? "aot_diff_tests: ok\n" : "aot_diff_tests: FAILED\n");
++    return ok ? 0 : 1;
++}
++
++// ---- the functions of an executable the user supplies -----------------------------------------------------------------------------
++
++constexpr u32 kHeap = 0x09400000u, kHeapBytes = 0x20000u;
++struct Page {
++    u32 offset;
++    std::vector<std::uint8_t> bytes;
++};
++std::vector<Page> *g_pages = nullptr;          // while set: the pages written so far, as they were before
++void on_game_signal(int number, siginfo_t *info, void *context) {
++    const auto *const at = static_cast<const std::uint8_t *>(info->si_addr);
++    if (g_pages != nullptr && number == SIGSEGV && at >= g_ram && at < g_ram + GuestMemory::kArenaBytes) {
++        const u32 offset = static_cast<u32>(at - g_ram) & ~4095u;
++        const bool known = std::any_of(g_pages->begin(), g_pages->end(), [&](const Page &p) { return p.offset == offset; });
++        if (!known && g_pages->size() < 600u) {
++            g_pages->push_back(Page{offset, std::vector<std::uint8_t>(g_ram + offset, g_ram + offset + 4096u)});
++            mprotect(g_ram + offset, 4096u, PROT_READ | PROT_WRITE);
++            return;
++        }
++    }
++    on_signal(number, info, context);
++}
++u32 g_spins = 0u;
++void on_spin(u32) {
++    if (++g_spins > 4u) throw std::runtime_error("too long");
++}
++u32 plausible_word() {
++    const u32 k = R(100u);
++    if (k < 40u) return kHeap + 0x2000u + (R(kHeapBytes - 0x6000u) & ~15u);
++    return k < 72u ? R(12u) : std::bit_cast<u32>(small_float());
++}
++
++int run_game(const char *path, u32 states, u32 only) {
++    Runtime runtime;
++    runtime.memory().make_primary();
++    const Elf32Image elf = Elf32Image::from_file(path);
++    (void)elf.load_and_relocate(runtime.memory(), kDefaultPspUserLoadBase);
++    if (const auto module = elf.find_module_info(runtime.memory(), kDefaultPspUserLoadBase))
++        for (const PspImport &import : elf.scan_imports(runtime.memory(), *module))
++            runtime.register_function(import.stub_address, [](CorpusRuntime &, AllegrexContext &ctx) { ctx.gpr[2] = ctx.gpr[4] * 0x9E3779B1u >> 30; }, "import");
++    arm_aot::AotCompileOptions options;
++    options.enable_auto_hooks = false;
++    arm_aot::AotCompileStats stats;
++    arm_aot::AotProgram compiled;
++    std::string error;
++    if (!compiled.compile_or_load(elf, runtime.memory(), kDefaultPspUserLoadBase, options, &stats, &error)) {
++        std::printf("the compiler failed: %s\n", error.c_str());
++        return 1;
++    }
++    compiled.install_into_exec();
++    exec_set_spin_hook(&on_spin, 20000u);
++    struct sigaction action{};
++    action.sa_sigaction = &on_game_signal;
++    action.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;
++    sigaction(SIGSEGV, &action, nullptr);
++    rng.seed(1u);
++    for (u32 at = 0; at < kHeapBytes; at += 4u) runtime.memory().store32(kHeap + at, plausible_word());
++
++    const auto traced_run = [&](bool interpreter, u32 entry, const AllegrexContext &state, std::vector<Page> &pages) {
++        pages.clear();
++        g_spins = 0u;
++        g_pages = &pages;
++        mprotect(g_ram, GuestMemory::kArenaBytes, PROT_READ);
++        const int result = run(runtime, interpreter, entry, state);
++        g_pages = nullptr;
++        mprotect(g_ram, GuestMemory::kArenaBytes, PROT_READ | PROT_WRITE);
++        return result;
++    };
++    std::vector<u32> entries = compiled.function_pcs();
++    std::sort(entries.begin(), entries.end());
++    std::vector<Page> old_a, new_a, old_b;
++    u32 compared = 0u, runs = 0u, skipped = 0u, differ = 0u;
++    for (const u32 entry : entries) {
++        if (only != 0u && entry != only) continue;
++        bool any = false;
++        for (u32 s = 0; s < states; ++s) {
++            rng.seed(entry + s * 104729u);
++            AllegrexContext state{};
++            for (u32 r = 1; r < 32u; ++r) state.gpr[r] = plausible_word();
++            state.gpr[29] = kStack;
++            state.gpr[31] = kGuestReturnSentinel;
++            for (float &x : state.fpr) x = small_float();
++            for (float &x : state.vfpu) x = small_float();
++            state.vfpu_ctrl[0] = state.vfpu_ctrl[1] = 0xE4u;
++            const int stopped_a = traced_run(true, entry, state, old_a);
++            const AllegrexContext want = g_cpu;
++            new_a = old_a;
++            for (Page &p : new_a) std::memcpy(p.bytes.data(), g_ram + p.offset, 4096u);
++            for (const Page &p : old_a) std::memcpy(g_ram + p.offset, p.bytes.data(), 4096u);
++            if (stopped_a != 0) { ++skipped; continue; }                             // a wild pointer, or too long
++            const int stopped_b = traced_run(false, entry, state, old_b);
++            const AllegrexContext got = g_cpu;
++            std::string bad;
++            for (const Page &p : new_a)
++                if (std::none_of(old_b.begin(), old_b.end(), [&](const Page &q) { return q.offset == p.offset; })) old_b.push_back(Page{p.offset, {}});
++            for (const Page &p : old_b) {
++                const auto same = std::find_if(new_a.begin(), new_a.end(), [&](const Page &q) { return q.offset == p.offset; });
++                const std::vector<std::uint8_t> &expected = same != new_a.end() ? same->bytes : p.bytes;
++                const u32 page = p.offset < GuestMemory::kArenaVramOffset ? GuestMemory::kPhysicalBase + p.offset : p.offset;
++                for (u32 at = 0; at < 4096u && !(page < kStack && page >= kStack - 0x40000u); at += 4u) {
++                    u32 x = 0u, y = 0u;
++                    std::memcpy(&x, expected.data() + at, 4u);
++                    std::memcpy(&y, g_ram + p.offset + at, 4u);
++                    if (!same_float(x, y, 1e-4f)) note(bad, " [%08x] %08x/%08x", page + at, x, y);
++                }
++            }
++            for (const Page &p : old_b) if (!p.bytes.empty()) std::memcpy(g_ram + p.offset, p.bytes.data(), 4096u);
++            if (stopped_b == 1000) { ++skipped; continue; }                          // an unaligned address that only the interpreter takes
++            if (stopped_b != 0) note(bad, " stopped (%d)", stopped_b);
++            for (const u32 r : {2u, 16u, 17u, 18u, 19u, 20u, 21u, 22u, 23u, 28u, 29u, 30u})
++                if (!same_float(want.gpr[r], got.gpr[r], 1e-4f) && !(r == 2u && want.gpr[r] == state.gpr[r])) note(bad, " $%u %08x/%08x", r, want.gpr[r], got.gpr[r]);
++            for (u32 r = 0; r < 32u; r = r == 0u ? 20u : r + 1u)
++                if (!same_float(want.fpr_bits(r), got.fpr_bits(r), 1e-4f)) note(bad, " f%u %08x/%08x", r, want.fpr_bits(r), got.fpr_bits(r));
++            for (u32 r = 0; r < 128u; ++r)
++                if (!same_float(std::bit_cast<u32>(want.vfpu[r]), std::bit_cast<u32>(got.vfpu[r]), 1e-4f))
++                    note(bad, " v%u %g/%g", r, static_cast<double>(want.vfpu[r]), static_cast<double>(got.vfpu[r]));
++            ++runs;
++            any = true;
++            if (!bad.empty()) {
++                std::printf("%08x, state %u, interpreter/compiled:%s\n", entry, s, bad.c_str());
++                ++differ;
++                break;
++            }
++        }
++        if (any) ++compared;
++    }
++    std::printf("%zu functions, %u compared in %u runs (%u runs skipped), %u differ\n", entries.size(), compared, runs, skipped, differ);
++    return 0;
++}
++
++} // namespace
++
++int main(int argc, char **argv) {
++    std::setvbuf(stdout, nullptr, _IOLBF, 4096u);
++    install_signals();
++    try {
++        if (argc == 1) return run_test();
++        const std::string command = argv[1];
++        const auto number = [&](int i, u32 fallback, int base = 10) { return argc > i ? static_cast<u32>(std::strtoul(argv[i], nullptr, base)) : fallback; };
++        if (command == "random" && argc > 2) {
++            const u32 seed = number(2, 1u);
++            const std::string mode = argc > 4 ? argv[4] : "i";
++            const Tally t = compare_program("random", random_program(seed, number(3, 200u), mode), seed, 6u, argc > 5 ? std::atoi(argv[5]) : -1);
++            std::printf("seed %u: %u runs, %u skipped, %u functions differ\n", seed, t.runs, t.skipped, t.failed);
++            return t.failed == 0u ? 0 : 1;
++        }
++        if (command == "game" && argc > 2) return run_game(argv[2], number(3, 3u), number(4, 0u, 16));
++    } catch (const std::exception &e) {
++        std::printf("aot_diff_tests: %s\n", e.what());
++        return 1;
++    }
++    std::printf("usage: aot_diff_tests [random <seed> [count] [mode] [function] | game <BOOT.BIN> [states] [address]]\n");
++    return 2;
++}

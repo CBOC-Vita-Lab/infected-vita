@@ -31,6 +31,7 @@
 #include "app_memory.h"
 #include "app_pad_script.h"
 #include "app_platform_hooks.h"
+#include "app_prof.h"
 #include "app_settings.h"
 #include "app_stdio_lock.h"
 #include "app_status.h"
@@ -45,6 +46,7 @@
 
 #include "kernel/kernel.hpp"
 #include "infected_bot.hpp"
+#include "infected_controls.hpp"
 #include "overlay/overlay_host.hpp"
 #include "perf/bringup_stats.hpp"
 #include "profile.hpp"
@@ -57,12 +59,14 @@
 #include "psprecomp/runtime.hpp"
 #if defined(INFECTED_AOT_ONLY)
 #include "psprecomp/arm_aot.hpp"
+#include "infected_native.hpp"
 #include "psprecomp/exec.hpp"
+extern "C" bool infected_kubridge_available(void);
 #include "psprecomp/sha256.hpp"
 #endif
 #include "gpu/ge_worker.hpp"
 #include "gpu/split_renderer.hpp"
-#include "hle/hle_common.hpp"
+#include "hle/hle_common.hpp"   // mpeg_active()
 
 extern psprecomp::AllegrexContext g_cpu;   // exec.cpp: the one live register file
 
@@ -180,7 +184,9 @@ plat::GlParams gl_params_from_config(bool safe_mode) {
     p.fragment_ring_kib = (int)app::cfg_int("gl_fragment_kib", 1024);
     p.usse_ring_kib = (int)app::cfg_int("gl_usse_kib", 64);
     p.scratch_for_stream = !safe_mode && app::cfg_bool("gl_cached_stream", true);
-    p.unihist = app::cfg_bool("gl_unihist", true);
+    // Off since 29 Dec 2026: the execution profile of a mission counts 53,010 hits in 750,966 looked-up vertex blocks (7 %) and 3,043 in 120,498 fragment
+    // blocks, while each miss hashes the block and copies it a second time. The reuse of the block set last (UNIREUSE) stays.
+    p.unihist = app::cfg_bool("gl_unihist", false);
     {
         const int stream_kib = (int)app::cfg_int("gl_cached_stream_kib", 3072);
         p.cached_stream_kib = stream_kib > 0 ? (uint32_t)stream_kib : 0u;
@@ -307,6 +313,7 @@ int main(int, char**) {
     plat::core3_retry_set((int)app::cfg_int("core3_retries", 20));   // tries of the core-3 probe
     plat::core3_watch_set(app::cfg_bool("core3_watchdog", true));
     plat::power_tick_set(app::cfg_bool("power_tick", true));
+    plat::pad_set_fresh(app::cfg_bool("pad_fresh", false));
     plat::audio_policy_set(app::cfg_bool("audio_fade", true), app::cfg_bool("audio_retry", true));
     plat::core3_allow(!safe_mode && app::cfg_bool("core3", true));
     plat::core3_unlock_allow(!safe_mode && app::cfg_bool("core3_unlock", true));
@@ -400,6 +407,7 @@ int main(int, char**) {
     const std::string mode = app::bench_mode();
     if (mode == "ge_replay") {
         const int rc = app::bench_ge_replay();
+        app::boot_guard_mark_healthy();
         plat::shutdown();
         plat::exit_process(rc);
     }
@@ -411,9 +419,11 @@ int main(int, char**) {
     const app::IsoCheck iso = app::iso_check(disc_name.c_str());
     if (iso.status != app::IsoStatus::Ok) {
         app::ui::boot_line("Game data problem: %s", iso.message.c_str());
+        app::boot_guard_mark_healthy();   // not a crash: the settings are not at fault
         app::fatal("Game data not usable", iso.message);
     }
 
+    bool shader_harvest_early_exit = false;
     try {
         // ---- guest memory, runtime, executable
         app::ui::loading_phase("Preparing memory", 0.14f, 0.16f, false, 2.0f);
@@ -443,11 +453,12 @@ int main(int, char**) {
         for (const EmbeddedNid& entry : kEmbeddedNids) runtime.nids().add(entry.library, entry.nid, entry.name);
         (void)elf.load_and_relocate(runtime.memory(), load_base);
 #if defined(INFECTED_AOT_ONLY)
-        if (!psprecomp::arm_aot::ExecCodeBuffer::available()) {
+        if (!psprecomp::arm_aot::ExecCodeBuffer::available() || !infected_kubridge_available()) {
             static constexpr char kNoKubridge[] =
                 "kubridge.skprx is required for Vita-only AOT mode. "
                 "Install kubridge.skprx under *KERNEL in ur0:tai/config.txt and reboot.";
             app::ui::boot_line("%s", kNoKubridge);
+            app::boot_guard_mark_healthy();   // not a crash: the settings are not at fault
             app::fatal("kubridge.skprx required", kNoKubridge);
         }
 
@@ -460,6 +471,7 @@ int main(int, char**) {
                 aot_opts.cache_path = "ux0:data/infected/aot_cache_v1.bin";
             }
         }
+        app::prof::aot_options(aot_opts);   // aot_prof=1: function marks, in a cache file of their own
         const std::string elf_hex =
             !iso.boot_sha256.empty() ? iso.boot_sha256 : psprecomp::sha256_bytes(iso.boot_bin);
         (void)psprecomp::arm_aot::parse_sha256_hex(elf_hex, aot_opts.elf_sha256);
@@ -477,6 +489,8 @@ int main(int, char**) {
             for (const AotHookDef& hook : kInfectedAotHooks) {
                 aot_opts.hook_overrides.emplace(hook.guest_pc, hook.name);
             }
+            infected::native::install(runtime.memory(), aot_opts, [](const char* key) { return app::cfg_bool(key, true); },
+                                      [](const std::string& line) { plat::logf("%s", line.c_str()); });
         }
 
         char profile_path[256];
@@ -499,13 +513,14 @@ int main(int, char**) {
                 last_milestone = milestone;
                 plat::logf("[aot] %s: %u / %u functions", stage ? stage : "compile", (unsigned)done, (unsigned)total);
             }
+            app::boot_guard_slow_begin();   // a compile is on (a cached program never calls this)
             if (total == 0u) return;
             if (app::ui::loading_active()) {
                 // The loading screen: a compile is on (a cached program never calls this). Real progress with a remaining-time estimate;
                 // it draws at most every 150 ms, whatever the call rate.
                 if (!compile_phase) {
                     compile_phase = true;
-                    app::ui::loading_phase("Compiling for your Vita", 0.16f, 0.86f, true, 0.0f, "First start only. The result is saved for the next time.");
+                    app::ui::loading_phase("Compiling for your Vita", 0.16f, 0.86f, true, 0.0f, "Once after installing or updating. The result is saved for the next time.");
                 }
                 if (total <= 1u) {
                     app::ui::loading_progress(0.01f, "Analysing the game's code");
@@ -528,19 +543,27 @@ int main(int, char**) {
         app::ui::boot_line("Compiling/loading on-device ARMv7 AOT code...");
         psprecomp::arm_aot::AotCompileStats aot_stats{};
         std::string aot_err;
-        if (!g_aot_program.compile_or_load(elf, runtime.memory(), load_base, aot_opts, &aot_stats, &aot_err)) {
+        const bool aot_ok = g_aot_program.compile_or_load(elf, runtime.memory(), load_base, aot_opts, &aot_stats, &aot_err);
+        app::boot_guard_slow_end();
+        if (!aot_ok) {
             app::ui::boot_progress(-1.0f, "");
             app::ui::boot_line("AOT error: %s", aot_err.c_str());
             app::fatal("On-device AOT failed", aot_err);
         }
         app::ui::boot_progress(-1.0f, "");
         g_aot_program.install_into_exec();
-        plat::logf("[aot] loaded_from_cache=%d functions_compiled=%u inlined=%u jump_tables_recovered=%u hooks_applied=%u vfpu_fast=%u vfpu_fallback=%u code_bytes=%u rx_base=0x%08X total_ms=%u",
+        if (aot_stats.loaded_from_cache)   // the counters below are of a compile; code from the cache has the same hooks ("[native] installed:")
+            plat::logf("[aot] loaded_from_cache=1 functions_compiled=%u code_bytes=%u rx_base=0x%08X total_ms=%u",
+                       (unsigned)aot_stats.functions_compiled, (unsigned)aot_stats.code_bytes,
+                       (unsigned)reinterpret_cast<std::uintptr_t>(g_aot_program.code_base()), (unsigned)aot_stats.total_ms);
+        else
+            plat::logf("[aot] loaded_from_cache=%d functions_compiled=%u inlined=%u jump_tables_recovered=%u hooks_applied=%u block_hooks=%u/%u vfpu_fast=%u vfpu_fallback=%u code_bytes=%u rx_base=0x%08X total_ms=%u",
                    aot_stats.loaded_from_cache ? 1 : 0,
                    (unsigned)aot_stats.functions_compiled,
                    (unsigned)aot_stats.functions_inlined_sites,
                    (unsigned)aot_stats.jump_tables_recovered,
                    (unsigned)aot_stats.hooks_applied,
+                   (unsigned)aot_stats.block_hooks_applied, (unsigned)aot_stats.block_hooks_skipped,
                    (unsigned)aot_stats.vfpu_fast_insns,
                    (unsigned)aot_stats.vfpu_fallback_insns,
                    (unsigned)aot_stats.code_bytes,
@@ -564,13 +587,23 @@ int main(int, char**) {
 #pragma GCC diagnostic ignored "-Waddress"
         if (lean_init_hooks_from_env != nullptr) lean_init_hooks_from_env();
 #pragma GCC diagnostic pop
-        plat::dir_make(plat::Root::Data, "ms0");
+        // The play-through bot finishes missions and the game saves by itself: it gets a memory stick of its own, never the player's.
+        // config.txt ms_dir=NAME names another folder under ux0:data/infected/ (letters, digits, '_' and '-').
+        char ms_name[64] = "ms0";
+        const char* bot = getenv("INFECTED_BOT");
+        if (bot != nullptr && bot[0] != '\0' && bot[0] != '0') snprintf(ms_name, sizeof(ms_name), "ms0_bot");
+        const char* ms_dir = getenv("INFECTED_MS_DIR");
+        if (ms_dir != nullptr && ms_dir[0] != '\0' && strlen(ms_dir) < sizeof(ms_name) &&
+            strspn(ms_dir, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") == strlen(ms_dir))
+            snprintf(ms_name, sizeof(ms_name), "%s", ms_dir);
+        plat::dir_make(plat::Root::Data, ms_name);
+        plat::logf("memory stick: %s", ms_name);
         portablekit::ProfilePaths paths;
         char disc[256];
         plat::path_resolve_data_fallback(disc_name.c_str(), disc, sizeof(disc));
         paths.disc_image = disc;
         char ms0[256];
-        plat::path_resolve(plat::Root::Data, "ms0", ms0, sizeof(ms0));
+        plat::path_resolve(plat::Root::Data, ms_name, ms0, sizeof(ms0));
         paths.memory_stick = ms0;
 
 #if defined(INFECTED_AOT_ONLY)
@@ -582,6 +615,7 @@ int main(int, char**) {
         portablekit::install_system(runtime, elf, paths);
         app::status::set_runtime(&runtime);
         app::status::install();
+        app::prof::install(runtime);   // core0_stats, hle_prof, the profiler's timed dump (all off by default)
         if (mode == "play") app::bench_play_start();
         {
             static bool first_flip_seen = false;
@@ -600,14 +634,16 @@ int main(int, char**) {
                 }
             });
         }
-        // OLED-safe keep-awake: keep Active only while loading or automated bot/pad-script is running;
-        // once in normal user play or overlay menu, set Idle so normal OLED burn-in dimming works.
+        // OLED-safe keep-awake: the display stays on while a mission or a movie runs (a cutscene takes no input for
+        // minutes), while loading and under the bot or a pad script. In menus, pause and the settings menu it may dim.
+        // Not left to the game's own tick: its audio thread ticks "everything" whatever is on the screen.
         {
             const char* ps = getenv("INFECTED_PAD_SCRIPT");
             static const bool kAutoInput = infected::bot::status().enabled || (ps != nullptr && ps[0] != '\0');
             portablekit::kernel().add_vblank_hook([] {
                 const bool menu_open = portablekit::overlay_host::menu().is_open();
-                const bool keep_active = !menu_open && (app::ui::loading_active() || kAutoInput);
+                const bool keep_active = !menu_open && (app::ui::loading_active() || kAutoInput ||
+                                                        infected::controls::is_live_gameplay() || portablekit::mpeg_active());
                 plat::power_set_keep_awake_mode(keep_active ? plat::KeepAwakeMode::Active : plat::KeepAwakeMode::Idle);
                 if (keep_active) plat::power_tick(1000);
             });
@@ -618,40 +654,71 @@ int main(int, char**) {
         plat::logf("%s", app::memory_line().c_str());
         plat::log_request_flush();
 
-        // ---- run: the guest on core 0, the GE list walk + GL submission on core 1 (this thread owns the GL context);
-        // perf.threaded_renderer=off (settings.txt) or threaded_renderer=0 (config.txt) runs everything on this thread as before.
-        const bool want_threaded = portablekit::gpu::ge_worker_setting_enabled() && mode != "ge_replay";
-        bool ran_threaded = false;
-        if (want_threaded) {
-            GuestRun guest{};
-            if (portablekit::gpu::SplitRenderer* split = portablekit::gpu::split_of(portablekit::media_renderer())) {
-                // config.txt ge_split=1: the list walk and vertex decode on core 2, GL submission on core 1 (this thread).
-                plat::logf("threaded renderer: guest executor on core 0, GE list walker on core 2, GL thread on core 1");
-                ran_threaded = split->run(portablekit::gpu::ge_worker(), &guest_thread_main, &guest, 0, 1024 * 1024, 2, 1024 * 1024, 1);
-            } else {
-                plat::logf("threaded renderer: guest executor on core 0, GE thread on core 1");
-                ran_threaded = portablekit::gpu::ge_worker().run_with_guest_thread(&guest_thread_main, &guest, 0, 1024 * 1024, 1);
+        if (app::cfg_int("shader_harvest", 0) != 0) {
+            plat::logf("shader_harvest: precompiling all listed variants and post passes on GL thread...");
+            if (portablekit::gpu::Renderer* r = portablekit::gpu::innermost(portablekit::media_renderer())) {
+                int steps = 0;
+                while (r->warm_up_step(1000000u)) {
+                    if ((++steps % 25) == 0) {
+                        plat::logf("shader_harvest: %d steps done...", steps);
+                        plat::log_request_flush();
+                    }
+                }
+                plat::logf("shader_harvest: complete (%d steps)", steps);
+                plat::log_request_flush();
             }
-            if (ran_threaded && !guest.error.empty()) throw std::runtime_error(guest.error);
-            if (!ran_threaded) plat::logf("threaded renderer: the guest thread could not be started; running on this thread");
-        } else {
-            plat::logf("threaded renderer: off");
+            if (app::cfg_int("shader_harvest_exit", 0) != 0) {
+                shader_harvest_early_exit = true;
+            }
         }
-        if (!ran_threaded) portablekit::kernel().run_main();
-        const std::string reason = runtime.stop_reason();
-        plat::logf("runtime stopped: %s", reason.empty() ? "(no reason)" : reason.c_str());
-        app::status::report("final");
-        plat::logf("%s", app::memory_line().c_str());
-        if (mode == "cpu") app::bench_cpu_report(reason.c_str());
-        if (!is_normal_stop(reason)) {
-            app::status::set_runtime(nullptr);
-            app::status::shutdown();
-            app::fatal("The game stopped", reason, true, g_cpu.pc);
+
+        if (!shader_harvest_early_exit) {
+#if defined(INFECTED_AOT_ONLY)
+            app::prof::sampler_start(g_aot_program);
+#endif
+            // ---- run: the guest on core 0, the GE list walk + GL submission on core 1 (this thread owns the GL context);
+            // perf.threaded_renderer=off (settings.txt) or threaded_renderer=0 (config.txt) runs everything on this thread as before.
+            const bool want_threaded = portablekit::gpu::ge_worker_setting_enabled() && mode != "ge_replay";
+            bool ran_threaded = false;
+            if (want_threaded) {
+                GuestRun guest{};
+                if (portablekit::gpu::SplitRenderer* split = portablekit::gpu::split_of(portablekit::media_renderer())) {
+                    // config.txt ge_split=1: the list walk and vertex decode on core 2, GL submission on core 1 (this thread).
+                    plat::logf("threaded renderer: guest executor on core 0, GE list walker on core 2, GL thread on core 1");
+                    ran_threaded = split->run(portablekit::gpu::ge_worker(), &guest_thread_main, &guest, 0, 1024 * 1024, 2, 1024 * 1024, 1);
+                } else {
+                    plat::logf("threaded renderer: guest executor on core 0, GE thread on core 1");
+                    ran_threaded = portablekit::gpu::ge_worker().run_with_guest_thread(&guest_thread_main, &guest, 0, 1024 * 1024, 1);
+                }
+                if (ran_threaded && !guest.error.empty()) throw std::runtime_error(guest.error);
+                if (!ran_threaded) plat::logf("threaded renderer: the guest thread could not be started; running on this thread");
+            } else {
+                plat::logf("threaded renderer: off");
+            }
+            if (!ran_threaded) portablekit::kernel().run_main();
+            app::prof::finish();
+            const std::string reason = runtime.stop_reason();
+            plat::logf("runtime stopped: %s", reason.empty() ? "(no reason)" : reason.c_str());
+            app::status::report("final");
+            plat::logf("%s", app::memory_line().c_str());
+            if (mode == "cpu") app::bench_cpu_report(reason.c_str());
+            if (!is_normal_stop(reason)) {
+                app::status::set_runtime(nullptr);
+                app::status::shutdown();
+                app::fatal("The game stopped", reason, true, g_cpu.pc);
+            }
         }
     } catch (const std::exception& e) {
         app::status::set_runtime(nullptr);
         app::status::shutdown();
         app::fatal("Infected stopped", std::string("exception: ") + e.what(), true, g_cpu.pc);
+    }
+
+    if (shader_harvest_early_exit) {
+        app::boot_guard_mark_healthy();
+        plat::log_request_flush();
+        plat::shutdown();
+        plat::exit_process(0);
     }
 
     {
@@ -670,6 +737,8 @@ int main(int, char**) {
 #pragma GCC diagnostic ignored "-Waddress"
     if (infected_pgo_shutdown != nullptr) infected_pgo_shutdown();
 #pragma GCC diagnostic pop
+    // A stop the player asked for, after a picture was shown, is no failed start (a black screen still leads to Safe Mode).
+    if (portablekit::bringup::flip_count() > 0) app::boot_guard_mark_healthy();
     plat::logf("clean exit");
     plat::shutdown();
     plat::exit_process(0);

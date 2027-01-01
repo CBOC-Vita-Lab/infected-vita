@@ -57,7 +57,7 @@ int main() {
         CHECK(is_fire_held(in, opt));
     }
 
-    // 2. Modern live gameplay on handheld Vita.
+    // 2. Modern live gameplay on handheld Vita (Two-Gun Shoulders + swap_triggers + Rear Touch).
     {
         State st;
         Options opt;
@@ -77,9 +77,9 @@ int main() {
         in.buttons = keep;
         CHECK(apply(st, in, opt, 11000) == keep);
 
-        // L1 -> Lock-on (kRTrigger); R1 -> Fire (kCross).
+        // Default (!swap_triggers): R -> Primary Gun (kCross); L -> Viral Gun (kSquare).
         in.buttons = kLTrigger;
-        CHECK(apply(st, in, opt, 12000) == kRTrigger);
+        CHECK(apply(st, in, opt, 12000) == kSquare);
         CHECK(!is_fire_held(in, opt));
         in.buttons = kRTrigger;
         CHECK(apply(st, in, opt, 13000) == kCross);
@@ -88,6 +88,20 @@ int main() {
         CHECK(is_fire_held(in, opt));
         in.buttons = kR2;
         CHECK(!is_fire_held(in, opt));
+
+        // Handheld swap_triggers ON: L -> Primary Gun (kCross); R -> Viral Gun (kSquare).
+        opt.swap_triggers = true;
+        in.buttons = 0;
+        CHECK(apply(st, in, opt, 13200) == 0);
+        in.buttons = kLTrigger;
+        CHECK(apply(st, in, opt, 13400) == kCross);
+        CHECK(is_fire_held(in, opt));
+        in.buttons = kRTrigger;
+        CHECK(apply(st, in, opt, 13600) == kSquare);
+        CHECK(!is_fire_held(in, opt));
+        in.buttons = kCross;
+        CHECK(is_fire_held(in, opt));
+        opt.swap_triggers = false;
 
         // Twin-stick hooks active: right_y extremes do NOT open Map.
         in.buttons = 0;
@@ -107,15 +121,15 @@ int main() {
         opt.twin_stick_hooks = true;
         in.right_y = 128;
 
-        // Rear touchpad: rear_right -> Viral Gun (kSquare), rear_left -> Speed Boost (kCircle).
+        // Rear touchpad: rear_right -> Lock-On & Strafe (kRTrigger), rear_left -> Speed Boost (kCircle).
         in.rear_right = true;
-        CHECK(apply(st, in, opt, 18000) == kSquare);
+        CHECK(apply(st, in, opt, 18000) == kRTrigger);
         in.rear_right = false;
         in.rear_left = true;
         CHECK(apply(st, in, opt, 19000) == kCircle);
         in.rear_left = true;
         in.rear_right = true;
-        CHECK(apply(st, in, opt, 20000) == (kSquare | kCircle));
+        CHECK(apply(st, in, opt, 20000) == (kRTrigger | kCircle));
 
         // Rear touch disabled in settings -> ignored.
         opt.rear_touch = false;
@@ -204,14 +218,15 @@ int main() {
         Input in;
         in.has_ext_triggers = true;
 
-        // Default (!swap_triggers): R2 Fire, L2 Lock-on, R1 Viral Gun, L1/L3 Boost, R3 Map.
+        // Default (!swap_triggers): R2 Primary Fire, L2 Viral Gun, R1 Lock-on, L1/L3 Boost, R3 Map.
         in.buttons = kR2;
         CHECK(apply(st, in, opt, 10000) == kCross);
         CHECK(is_fire_held(in, opt));
         in.buttons = kL2;
-        CHECK(apply(st, in, opt, 11000) == kRTrigger);
+        CHECK(apply(st, in, opt, 11000) == kSquare);
+        CHECK(!is_fire_held(in, opt));
         in.buttons = kRTrigger;
-        CHECK(apply(st, in, opt, 12000) == kSquare);
+        CHECK(apply(st, in, opt, 12000) == kRTrigger);
         CHECK(!is_fire_held(in, opt));
         in.buttons = kLTrigger;
         CHECK(apply(st, in, opt, 13000) == kCircle);
@@ -220,15 +235,16 @@ int main() {
         in.buttons = kR3;
         CHECK(apply(st, in, opt, 15000) == kLTrigger);
 
-        // Swapped (swap_triggers = true): R1 Fire, L1 Lock-on, R2 Viral Gun, L2/L3 Boost, R3 Map.
+        // Swapped (swap_triggers = true): R1 Primary Fire, L1 Viral Gun, R2 Lock-on, L2/L3 Boost, R3 Map.
         opt.swap_triggers = true;
         in.buttons = kRTrigger;
         CHECK(apply(st, in, opt, 20000) == kCross);
         CHECK(is_fire_held(in, opt));
         in.buttons = kLTrigger;
-        CHECK(apply(st, in, opt, 21000) == kRTrigger);
+        CHECK(apply(st, in, opt, 21000) == kSquare);
+        CHECK(!is_fire_held(in, opt));
         in.buttons = kR2;
-        CHECK(apply(st, in, opt, 22000) == kSquare);
+        CHECK(apply(st, in, opt, 22000) == kRTrigger);
         CHECK(!is_fire_held(in, opt));
         in.buttons = kL2;
         CHECK(apply(st, in, opt, 23000) == kCircle);
@@ -383,10 +399,304 @@ int main() {
             CHECK(apply(noaf, in, noaf_opt, t) == kCross);
         }
 
-        // Legacy 6-arg overload still works cleanly.
+        // Legacy 6-arg overload still works cleanly (L -> Viral Gun kSquare, right_y=0 -> Map kLTrigger).
         State leg;
-        CHECK(apply(leg, true, true, kLTrigger, 0, 1000) == (kRTrigger | kLTrigger));
+        CHECK(apply(leg, true, true, kLTrigger, 0, 1000) == (kSquare | kLTrigger));
         CHECK(apply(leg, false, true, kLTrigger | kRTrigger, 0, 2000) == (kLTrigger | kRTrigger));
+    }
+
+    // 7. Viral Gun 10 Hz pulsing (30 fps & 60 fps edge-safe, quick tap, direct Square passthrough, auto_fire OFF).
+    {
+        const uint64_t t0 = 2000000;
+        Options vopt;
+        vopt.modern = true;
+        vopt.in_gameplay = true;
+        vopt.auto_fire = true;
+        // Even when primary weapon is full-auto, Viral Gun trigger still pulses kSquare at 10 Hz.
+        vopt.native_auto_fire = true;
+
+        Input in;
+        in.buttons = kLTrigger;
+
+        // 10 Hz (50000 us half-period -> 10 down+up cycles in 1 second).
+        State vst;
+        int edges = 0;
+        bool last = false;
+        CHECK(apply(vst, in, vopt, t0) == kSquare);
+        for (uint64_t t = t0; t < t0 + 1000000; t += 1000) {
+            const uint32_t out = apply(vst, in, vopt, t);
+            const bool down = (out & kSquare) != 0;
+            if (down && !last) edges++;
+            last = down;
+            CHECK((out & kLTrigger) == 0);
+        }
+        CHECK(edges == 10);
+
+        // Verify clean down+up edges at BOTH 30 fps and 60 fps ticks!
+        const uint64_t kFrameDts[2] = {16667ull, 33333ull};
+        for (int fi = 0; fi < 2; ++fi) {
+            const uint64_t dt = kFrameDts[fi];
+            State st_fps;
+            int rises = 0, falls = 0;
+            bool prev = false;
+            for (uint64_t t = t0; t < t0 + 1000000; t += dt) {
+                const bool down = (apply(st_fps, in, vopt, t) & kSquare) != 0;
+                if (down && !prev) rises++;
+                if (!down && prev) falls++;
+                prev = down;
+            }
+            CHECK(rises >= 9 && rises <= 11);
+            CHECK(falls >= 9 && falls <= 11);
+        }
+
+        // Quick single tap of L (< 50 ms) emits HIGH then immediately LOW on release.
+        State vtap;
+        in.buttons = kLTrigger;
+        CHECK(apply(vtap, in, vopt, t0) == kSquare);
+        CHECK(apply(vtap, in, vopt, t0 + 20000) == kSquare);
+        in.buttons = 0;
+        CHECK(apply(vtap, in, vopt, t0 + 30000) == 0);
+
+        // Releasing resets phase; next press fires immediately.
+        in.buttons = 0;
+        CHECK(apply(vst, in, vopt, t0 + 1234567) == 0);
+        in.buttons = kLTrigger;
+        CHECK(apply(vst, in, vopt, t0 + 1234567 + 15000) == kSquare);
+
+        // Direct Square face button passes straight through unmodified (never pulsed, never dropped).
+        State direct_sq;
+        in.buttons = kSquare;
+        for (uint64_t t = t0; t < t0 + 250000; t += 10000) {
+            CHECK(apply(direct_sq, in, vopt, t) == kSquare);
+        }
+        in.buttons = 0;
+        CHECK(apply(direct_sq, in, vopt, t0 + 260000) == 0);
+
+        // Hold-to-fire OFF: holding L holds solid kSquare (no pulsing).
+        State vnoaf;
+        Options vnoaf_opt = vopt;
+        vnoaf_opt.auto_fire = false;
+        in.buttons = kLTrigger;
+        for (uint64_t t = t0; t < t0 + 250000; t += 10000) {
+            CHECK(apply(vnoaf, in, vnoaf_opt, t) == kSquare);
+        }
+    }
+
+    // 8. Simultaneous Primary + Viral held together with staggered press/release (handheld L+R & PSTV L2+R2).
+    for (int mode = 0; mode < 2; ++mode) {
+        const bool pstv = (mode == 1);
+        const uint32_t btn_primary = pstv ? kR2 : kRTrigger;
+        const uint32_t btn_viral   = pstv ? kL2 : kLTrigger;
+        const uint64_t t0 = 3000000;
+
+        // (a) Semi-auto primary + viral pulsing: independent staggered phases, clean release.
+        {
+            State st;
+            Options opt;
+            opt.modern = true;
+            opt.in_gameplay = true;
+            opt.auto_fire = true;
+            opt.native_auto_fire = false;
+            opt.twin_stick_hooks = true;
+
+            Input in;
+            in.has_ext_triggers = pstv;
+
+            // Press primary at t0 -> HIGH.
+            in.buttons = btn_primary;
+            CHECK(apply(st, in, opt, t0) == kCross);
+            // Add viral at t0+25ms -> both HIGH.
+            in.buttons = btn_primary | btn_viral;
+            CHECK(apply(st, in, opt, t0 + 25000) == (kCross | kSquare));
+            // At t0+55ms -> primary LOW (55ms), viral HIGH (30ms).
+            CHECK(apply(st, in, opt, t0 + 55000) == kSquare);
+            // At t0+80ms -> primary LOW (80ms), viral LOW (55ms).
+            CHECK(apply(st, in, opt, t0 + 80000) == 0);
+            // At t0+105ms -> primary HIGH (105ms), viral LOW (80ms).
+            CHECK(apply(st, in, opt, t0 + 105000) == kCross);
+            // At t0+130ms -> both HIGH (130ms / 105ms).
+            CHECK(apply(st, in, opt, t0 + 130000) == (kCross | kSquare));
+            // Release primary at t0+140ms while keeping viral held -> viral continues undisturbed.
+            in.buttons = btn_viral;
+            CHECK(apply(st, in, opt, t0 + 140000) == kSquare);  // viral held 115ms (HIGH)
+            CHECK(apply(st, in, opt, t0 + 180000) == 0);        // viral held 155ms (LOW)
+            CHECK(apply(st, in, opt, t0 + 230000) == kSquare);  // viral held 205ms (HIGH)
+            // Release viral -> idle.
+            in.buttons = 0;
+            CHECK(apply(st, in, opt, t0 + 240000) == 0);
+        }
+
+        // (b) Full-auto primary + viral pulsing: solid kCross while kSquare pulses independently.
+        {
+            State st;
+            Options opt;
+            opt.modern = true;
+            opt.in_gameplay = true;
+            opt.auto_fire = true;
+            opt.native_auto_fire = true;
+            opt.twin_stick_hooks = true;
+
+            Input in;
+            in.has_ext_triggers = pstv;
+
+            // Press viral first at t0 -> HIGH.
+            in.buttons = btn_viral;
+            CHECK(apply(st, in, opt, t0) == kSquare);
+            // Add primary at t0+25ms -> both HIGH.
+            in.buttons = btn_primary | btn_viral;
+            CHECK(apply(st, in, opt, t0 + 25000) == (kCross | kSquare));
+            // At t0+55ms -> viral LOW (55ms), primary stays solid HIGH.
+            CHECK(apply(st, in, opt, t0 + 55000) == kCross);
+            // At t0+105ms -> viral HIGH (105ms), primary stays solid HIGH.
+            CHECK(apply(st, in, opt, t0 + 105000) == (kCross | kSquare));
+            // Release viral at t0+120ms while keeping primary held -> solid kCross.
+            in.buttons = btn_primary;
+            CHECK(apply(st, in, opt, t0 + 120000) == kCross);
+            CHECK(apply(st, in, opt, t0 + 180000) == kCross);
+            // Release primary -> idle.
+            in.buttons = 0;
+            CHECK(apply(st, in, opt, t0 + 200000) == 0);
+        }
+    }
+
+    // 9. swap_triggers = true with auto_fire = true (semi-auto) and auto_fire = false (handheld & PSTV).
+    for (int mode = 0; mode < 2; ++mode) {
+        const bool pstv = (mode == 1);
+        const uint32_t btn_primary = pstv ? kRTrigger : kLTrigger;
+        const uint32_t btn_viral   = pstv ? kLTrigger : kRTrigger;
+        const uint64_t t0 = 4000000;
+
+        // (a) swap_triggers = true, auto_fire = true, semi-auto (native_auto_fire = false).
+        {
+            State st;
+            Options opt;
+            opt.modern = true;
+            opt.in_gameplay = true;
+            opt.auto_fire = true;
+            opt.native_auto_fire = false;
+            opt.twin_stick_hooks = true;
+            opt.swap_triggers = true;
+
+            Input in;
+            in.has_ext_triggers = pstv;
+
+            // Primary trigger pulses kCross at 10 Hz.
+            in.buttons = btn_primary;
+            CHECK(is_fire_held(in, opt));
+            CHECK(apply(st, in, opt, t0) == kCross);
+            CHECK(apply(st, in, opt, t0 + 55000) == 0);
+            CHECK(apply(st, in, opt, t0 + 105000) == kCross);
+
+            // Release primary, press viral trigger -> pulses kSquare at 10 Hz.
+            in.buttons = btn_viral;
+            CHECK(!is_fire_held(in, opt));
+            CHECK(apply(st, in, opt, t0 + 200000) == kSquare);
+            CHECK(apply(st, in, opt, t0 + 255000) == 0);
+            CHECK(apply(st, in, opt, t0 + 305000) == kSquare);
+
+            // On PSTV, swapped R2/L2 stay solid Lock-On / Boost (never pulsed).
+            if (pstv) {
+                in.buttons = kR2 | kL2;
+                CHECK(!is_fire_held(in, opt));
+                for (uint64_t t = t0 + 400000; t < t0 + 600000; t += 25000) {
+                    CHECK(apply(st, in, opt, t) == (kRTrigger | kCircle));
+                }
+            }
+        }
+
+        // (b) swap_triggers = true, auto_fire = false -> both swapped triggers stay solid (no pulsing).
+        {
+            State st;
+            Options opt;
+            opt.modern = true;
+            opt.in_gameplay = true;
+            opt.auto_fire = false;
+            opt.native_auto_fire = false;
+            opt.twin_stick_hooks = true;
+            opt.swap_triggers = true;
+
+            Input in;
+            in.has_ext_triggers = pstv;
+
+            in.buttons = btn_primary;
+            CHECK(is_fire_held(in, opt));
+            for (uint64_t t = t0; t < t0 + 250000; t += 10000) {
+                CHECK(apply(st, in, opt, t) == kCross);
+            }
+
+            in.buttons = btn_viral;
+            CHECK(!is_fire_held(in, opt));
+            for (uint64_t t = t0 + 300000; t < t0 + 550000; t += 10000) {
+                CHECK(apply(st, in, opt, t) == kSquare);
+            }
+        }
+    }
+
+    // The quit chord keeps a shoulder visible (the settings menu's guard) and fires nothing; R1-controls.md table.
+    {
+        struct Row { bool ext, swap; uint32_t shoulders; bool quit; };
+        const Row rows[] = {
+            {false, false, kLTrigger | kRTrigger, true}, {false, true, kLTrigger | kRTrigger, true},
+            {true, false, kL2 | kR2, true},              {true, true, kLTrigger | kRTrigger, true},
+            {true, false, kLTrigger | kRTrigger, true},  {true, true, kL2 | kR2, true},
+        };
+        for (const Row& r : rows) {
+            State st;
+            Input in;
+            Options opt;
+            opt.swap_triggers = r.swap;
+            opt.twin_stick_hooks = true;
+            in.has_ext_triggers = r.ext;
+            in.buttons = kSelect | kStart | r.shoulders;
+            const uint32_t out = apply(st, in, opt, 1000000);
+            CHECK((out & kRTrigger) != 0u);
+            CHECK((out & (kCross | kSquare)) == 0u);
+            in.buttons = 0;
+            CHECK((apply(st, in, opt, 1100000) & kLTrigger) == 0u);   // no Map pulse from the released SELECT
+        }
+    }
+
+    // Rear-touch Lock-On without a target lets go (150 ms, or at once with the right stick) until the finger lifts.
+    {
+        State st;
+        Input in;
+        Options opt;
+        opt.twin_stick_hooks = true;
+        in.rear_right = true;
+        CHECK(apply(st, in, opt, 0) == kRTrigger);
+        CHECK(apply(st, in, opt, 5000000) == kRTrigger);        // with a target it stays on
+        in.lock_no_target = true;
+        CHECK(apply(st, in, opt, 5016000) == kRTrigger);
+        CHECK(apply(st, in, opt, 5165000) == kRTrigger);
+        CHECK(apply(st, in, opt, 5166000) == 0u);               // 150 ms without a target
+        in.lock_no_target = false;                              // the game has released the lock
+        CHECK(apply(st, in, opt, 6000000) == 0u);               // still resting: still off
+        in.rear_right = false;
+        CHECK(apply(st, in, opt, 6016000) == 0u);
+        in.rear_right = true;
+        CHECK(apply(st, in, opt, 6032000) == kRTrigger);        // lifted and touched again
+        in.lock_no_target = true;
+        in.right_stick_moved = true;
+        CHECK(apply(st, in, opt, 6048000) == 0u);               // the camera wins at once
+        // A lost target that comes back within 150 ms keeps the lock.
+        in.rear_right = false;
+        apply(st, in, opt, 7000000);
+        in.rear_right = true;
+        in.right_stick_moved = false;
+        CHECK(apply(st, in, opt, 7016000) == kRTrigger);
+        in.lock_no_target = false;
+        CHECK(apply(st, in, opt, 7100000) == kRTrigger);
+        in.lock_no_target = true;
+        CHECK(apply(st, in, opt, 7200000) == kRTrigger);
+        // The R1 button of a pad with shoulder triggers is never dropped.
+        State st2;
+        Input pad;
+        pad.has_ext_triggers = true;
+        pad.buttons = kRTrigger;
+        pad.lock_no_target = true;
+        pad.right_stick_moved = true;
+        CHECK(apply(st2, pad, opt, 0) == kRTrigger);
+        CHECK(apply(st2, pad, opt, 1000000) == kRTrigger);
     }
 
     printf(bad ? "FAILED (%d)\n" : "OK\n", bad);

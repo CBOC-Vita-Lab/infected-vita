@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 12:17:38 -0500
+Subject: [PATCH 133/134] docs: core 3 prepares the draws by default on the
+ Vita
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ docs/GL_RENDERER.md | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/docs/GL_RENDERER.md b/docs/GL_RENDERER.md
+index e2e9687..7e8390b 100644
+--- a/docs/GL_RENDERER.md
++++ b/docs/GL_RENDERER.md
+@@ -376,7 +376,7 @@ States that are equal but for the texture share a number, and `apply_state()` th
+ `build_memo_key()`; when it is a fact of the texture that changes later, count `TextureEntry::content` up where it changes**, and call `end_memo_run()` from any new entry point that touches GL. `gl_memo_verify=1` derives every draw as before, compares, and counts the
+ differences in the `[glmemo]` line.
+ 
+-**`ge_prep_stage`** (off by default: not measured on the console yet)**.** `Renderer::prepare_state()` runs on a helper core (`GeWorkerPlatform::helper_core`). `DrawSlot::prep` holds the draw's number and an owner; whoever gets
++**`ge_prep_stage`** (on by default on the Vita, off elsewhere)**.** `Renderer::prepare_state()` runs on a helper core (`GeWorkerPlatform::helper_core`). `DrawSlot::prep` holds the draw's number and an owner; whoever gets
+ there first takes the draw with a compare-and-swap. A GL thread ahead of the stage prepares the draw itself, a walker that sees 96 draws waiting does it as
+ it would without the stage, and a preparation that takes longer than 60 us is not waited for (`submit_unprepared()`; the walker waits before it uses the slot again).
+ 

@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 12:11:32 -0500
+Subject: [PATCH 108/134] AOT: a leaf function that branches out of the program
+ saves its return address
+
+2.2 made such a branch a helper call, which overwrites lr; without a saved lr the function then returned into itself. No function of the
+game does this (the generated code is the same size); found in a sibling port.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/arm_aot.cpp           |  5 ++++
+ tests/aot_cache_tests.cpp | 55 +++++++++++++++++++++++++++++++--------
+ 2 files changed, 49 insertions(+), 11 deletions(-)
+
+diff --git a/src/arm_aot.cpp b/src/arm_aot.cpp
+index c8afd47..8637abe 100644
+--- a/src/arm_aot.cpp
++++ b/src/arm_aot.cpp
+@@ -2290,6 +2290,11 @@ private:
+                 if (tgt <= pc && block_labels_.contains(tgt)) {
+                     loop_ranges.emplace_back(tgt, pc + 4u);
+                 }
++                // A branch out of the function to something that is not compiled calls a helper and returns from here.
++                if (!block_labels_.contains(tgt) &&
++                    (!ctx_.func_labels.contains(tgt) || ctx_.info.import_stubs.contains(tgt))) {
++                    needs_lr_save_ = true;
++                }
+             } else if (d.kind == OpcodeKind::J) {
+                 const std::uint32_t tgt = direct_jump_target(pc, d.target);
+                 branch_targets_.insert(tgt);
+diff --git a/tests/aot_cache_tests.cpp b/tests/aot_cache_tests.cpp
+index d2be23a..2a43e18 100644
+--- a/tests/aot_cache_tests.cpp
++++ b/tests/aot_cache_tests.cpp
+@@ -1,6 +1,6 @@
+ // The disk cache of the on-device AOT compiler: used when nothing changed; refused, and replaced by a good one, when the compiler, an
+ // option, the game's hook list or the executable changed, or when the file is damaged (a power cut or a full card in the middle of the
+-// write). The emitted ARM code is never run here.
++// write). The emitted ARM code is never run here. Also: a leaf function that branches out of the program saves its return address.
+ #include "psprecomp/arm_aot.hpp"
+ #include "psprecomp/elf32.hpp"
+ #include "psprecomp/guest_memory.hpp"
+@@ -40,9 +40,22 @@ void put16(std::vector<std::uint8_t> &b, std::size_t at, std::uint32_t v) {
+     b[at + 1u] = static_cast<std::uint8_t>(v >> 8u);
+ }
+ 
++std::vector<std::uint8_t> elf_of(const std::vector<std::uint32_t> &code) {
++    const std::uint32_t size = static_cast<std::uint32_t>(code.size() * 4u);
++    std::vector<std::uint8_t> b(0x80u + size, 0u);
++    b[0] = 0x7Fu; b[1] = 'E'; b[2] = 'L'; b[3] = 'F';
++    b[4] = b[5] = b[6] = 1u;
++    put16(b, 16u, 2u); put16(b, 18u, 8u); put32(b, 20u, 1u); put32(b, 24u, kBase); put32(b, 28u, 52u);
++    put16(b, 40u, 52u); put16(b, 42u, 32u); put16(b, 44u, 1u); put16(b, 46u, 40u);
++    put32(b, 52u, 1u); put32(b, 56u, 0x80u); put32(b, 60u, kBase); put32(b, 64u, kBase);
++    put32(b, 68u, size); put32(b, 72u, size); put32(b, 76u, 5u); put32(b, 80u, 16u);
++    for (std::size_t i = 0; i < code.size(); ++i) put32(b, 0x80u + i * 4u, code[i]);
++    return b;
++}
++
+ // Two functions: the first calls the second, which a hook can replace.
+ std::vector<std::uint8_t> test_elf() {
+-    const std::uint32_t code[] = {
++    return elf_of({
+         0x27BDFFF0u,   // addiu sp, sp, -16
+         0xAFBF0000u,   // sw    ra, 0(sp)
+         0x0E201008u,   // jal   0x08804020
+@@ -56,16 +69,34 @@ std::vector<std::uint8_t> test_elf() {
+         0x44020000u,   // mfc1  v0, f0
+         0x03E00008u,   // jr    ra
+         0x24420001u,   // addiu v0, v0, 1
++    });
++}
++
++// The first ARM words of the function at kBase of a program with this code.
++std::vector<std::uint32_t> compiled(const std::vector<std::uint32_t> &code) {
++    psprecomp::GuestMemory memory(32u * 1024u * 1024u);
++    auto elf = psprecomp::Elf32Image::from_bytes(elf_of(code), "leaf.elf");
++    (void)elf.load_and_relocate(memory, kBase);
++    aot::AotCompileOptions o;
++    o.enable_auto_hooks = false;
++    aot::AotProgram program;
++    std::string error;
++    check(program.compile_or_load(elf, memory, kBase, o, nullptr, &error), "the leaf compiles: " + error);
++    const std::uintptr_t entry = program.internal_table()[(kBase - program.table_base()) / 4u];
++    const auto *words = reinterpret_cast<const std::uint32_t *>(entry);
++    const auto *end = reinterpret_cast<const std::uint32_t *>(program.code_base() + program.stats().code_bytes);
++    return {words, end};
++}
++
++void test_branch_out_of_the_program() {
++    const auto saves_lr = [](const std::vector<std::uint32_t> &words) {
++        for (const std::uint32_t w : words)
++            if ((w & 0xFFFF4000u) == 0xE92D4000u) return true;   // stmdb sp!, {..., lr}
++        return false;
+     };
+-    std::vector<std::uint8_t> b(0x80u + sizeof(code), 0u);
+-    b[0] = 0x7Fu; b[1] = 'E'; b[2] = 'L'; b[3] = 'F';
+-    b[4] = b[5] = b[6] = 1u;
+-    put16(b, 16u, 2u); put16(b, 18u, 8u); put32(b, 20u, 1u); put32(b, 24u, kBase); put32(b, 28u, 52u);
+-    put16(b, 40u, 52u); put16(b, 42u, 32u); put16(b, 44u, 1u); put16(b, 46u, 40u);
+-    put32(b, 52u, 1u); put32(b, 56u, 0x80u); put32(b, 60u, kBase); put32(b, 64u, kBase);
+-    put32(b, 68u, sizeof(code)); put32(b, 72u, sizeof(code)); put32(b, 76u, 5u); put32(b, 80u, 16u);
+-    for (std::size_t i = 0; i < std::size(code); ++i) put32(b, 0x80u + i * 4u, code[i]);
+-    return b;
++    // beq a0, zero, <target>; nop; jr ra; addiu v0, zero, 1
++    check(!saves_lr(compiled({0x10800001u, 0u, 0x03E00008u, 0x24020001u})), "a leaf that stays inside keeps lr where it is");
++    check(saves_lr(compiled({0x10802000u, 0u, 0x03E00008u, 0x24020001u})), "a leaf that branches out of the program saves lr: the way there is a call");
+ }
+ 
+ std::string g_path;
+@@ -120,6 +151,8 @@ int main() {
+     const rlimit memory_limit{400u << 20u, RLIM_INFINITY};
+     setrlimit(RLIMIT_AS, &memory_limit);
+ 
++    test_branch_out_of_the_program();
++
+     const auto dir = std::filesystem::temp_directory_path() / "portablekit_aot_cache_tests";
+     std::filesystem::remove_all(dir);
+     g_path = (dir / "aot_cache_v1.bin").string();

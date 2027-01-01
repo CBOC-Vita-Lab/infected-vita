@@ -42,12 +42,17 @@ endif()
 set(VITA_ATTRIBUTE2 "12" CACHE STRING "param.sfo ATTRIBUTE2 (extended memory mode); 0 = retail memory")
 set(VITA_TITLEID "INFC00001" CACHE STRING "title id")
 set(VITA_APP_NAME "Infected" CACHE STRING "bubble name")
-set(VITA_VERSION "02.11" CACHE STRING "version ##.##")
+set(VITA_VERSION "02.20" CACHE STRING "version ##.##")
 set(LIVEAREA_DIR "${CMAKE_BINARY_DIR}/livearea" CACHE PATH "generated LiveArea tree (contains sce_sys/)")
 set(RETROFLOW_DIR "${CMAKE_BINARY_DIR}/retroflow" CACHE PATH "RetroFlow pictures (COVERS/Homebrew/<id>.png, BACKGROUNDS/Homebrew/<id>.png); the app copies them to ux0:data/RetroFlow/ on its first start when RetroFlow is installed")
 set(NEWLIB_HEAP_MIB "144" CACHE STRING "_newlib_heap_size_user in MiB (includes 22 MiB rend_arena carved inside VGL_MEM_EXTERNAL; see src/app_memory.cpp)")
 set(INFECTED_TEXT_PAD 0 CACHE STRING "bytes of padding in .text (build.sh sets it so vita-elf-create finds room after the code segment)")
-set(INFECTED_SHADER_CACHE_DIR "" CACHE PATH "a vitaGL shader cache (the shader_cache folder of a run: v3/v/XX/*.gxp, v3/f/XX/*.gxp; a 1.0 cache with v2/ goes through vita/scripts/shader-cache-to-v3.sh first) to ship in the VPK; packed into shaders.vgxpack when INFECTED_PACK_SHADERS=ON")
+# Default: the pack committed in vita/shaders (checked against the shader sources by vita/scripts/check_shader_pack.sh).
+set(_default_shader_dir "")
+if(EXISTS "${VITA_TREE}/shaders/shaders.vgxpack")
+  set(_default_shader_dir "${VITA_TREE}/shaders")
+endif()
+set(INFECTED_SHADER_CACHE_DIR "${_default_shader_dir}" CACHE PATH "a folder with shaders.vgxpack (vita/shaders), or a vitaGL shader cache (the shader_cache folder of a run: v3/v/XX/*.gxp, v3/f/XX/*.gxp; a 1.0 cache with v2/ goes through vita/scripts/shader-cache-to-v3.sh first) to ship in the VPK; packed into shaders.vgxpack when INFECTED_PACK_SHADERS=ON")
 option(INFECTED_PACK_SHADERS "Pack shipped shader cache into single-file VGXPACK1 (shaders.vgxpack) for <0.2s RAM warm-up" ON)
 set(INFECTED_PGO "OFF" CACHE STRING "Profile-guided optimisation mode: OFF | GEN | USE")
 set(INFECTED_PGO_DIR "" CACHE PATH "Merged .gcda directory when INFECTED_PGO=USE")
@@ -90,6 +95,13 @@ set(CMAKE_ASM_FLAGS "${CMAKE_ASM_FLAGS} -mfpu=neon -mfloat-abi=hard")
 set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,-q -Wl,-O2 -Wl,--no-enum-size-warning")
 if(NOT INFECTED_PGO STREQUAL "GEN")
   set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,--gc-sections")
+endif()
+
+# Extra preprocessor definitions for a measurement or test build (build.sh --define NAME[=VALUE]); the release has none.
+set(INFECTED_EXTRA_DEFINES "" CACHE STRING "semicolon-separated definitions added to every target")
+if(INFECTED_EXTRA_DEFINES)
+  add_compile_definitions(${INFECTED_EXTRA_DEFINES})
+  message(STATUS "extra definitions: ${INFECTED_EXTRA_DEFINES}")
 endif()
 
 # ---------------------------------------------------------------------------------------------------- PortableKit
@@ -167,9 +179,9 @@ if(INFECTED_PGO STREQUAL "GEN")
   set_property(SOURCE ${_pk_pgo_sources} TARGET_DIRECTORY pk_runtime APPEND PROPERTY COMPILE_OPTIONS "${_pk_pgo_flags}")
 elseif(INFECTED_PGO STREQUAL "USE")
   if(INFECTED_PGO_DIR)
-    set(_pk_pgo_flags "-fprofile-use=${INFECTED_PGO_DIR};-fprofile-prefix-path=${CMAKE_BINARY_DIR};-fno-profile-values;-fprofile-partial-training;-fprofile-correction;-Wno-missing-profile")
+    set(_pk_pgo_flags "-fprofile-use=${INFECTED_PGO_DIR};-fprofile-prefix-path=${CMAKE_BINARY_DIR};-fno-profile-values;-fprofile-partial-training;-fprofile-correction;-Wmissing-profile;-Wno-error=coverage-mismatch")
   else()
-    set(_pk_pgo_flags "-fprofile-use;-fprofile-prefix-path=${CMAKE_BINARY_DIR};-fno-profile-values;-fprofile-partial-training;-fprofile-correction;-Wno-missing-profile")
+    set(_pk_pgo_flags "-fprofile-use;-fprofile-prefix-path=${CMAKE_BINARY_DIR};-fno-profile-values;-fprofile-partial-training;-fprofile-correction;-Wmissing-profile;-Wno-error=coverage-mismatch")
   endif()
   set_property(SOURCE ${_pk_pgo_sources} TARGET_DIRECTORY pk_runtime APPEND PROPERTY COMPILE_OPTIONS "${_pk_pgo_flags}")
 endif()
@@ -203,6 +215,7 @@ set(APP_SOURCES
   src/app_memory.cpp
   src/app_ui.cpp
   src/app_status.cpp
+  src/app_prof.cpp
   src/app_pad_script.cpp
   src/app_fatal.cpp
   src/app_platform_hooks.cpp
@@ -229,6 +242,12 @@ set(APP_SOURCES
   src/vita_pgo_rt.cpp
   src/vita_exit_trace.cpp
   src/text_pad.cpp)
+if(INFECTED_AOT_ONLY)
+  list(APPEND APP_SOURCES src/kubridge_guard.cpp)
+  set_source_files_properties(
+    src/kubridge_guard.cpp
+    PROPERTIES COMPILE_OPTIONS "-fno-exceptions;-fno-unwind-tables;-fno-asynchronous-unwind-tables")
+endif()
 set_source_files_properties(
   src/vita_aeabi_memops.S
   PROPERTIES COMPILE_OPTIONS "-mthumb;-mcpu=cortex-a9")
@@ -259,9 +278,9 @@ if(INFECTED_PGO STREQUAL "GEN")
   set(_app_pgo_opts "-fprofile-generate;-fno-profile-values;-fprofile-update=atomic;-fprofile-info-section=gcov_info")
 elseif(INFECTED_PGO STREQUAL "USE")
   if(INFECTED_PGO_DIR)
-    set(_app_pgo_opts "-fprofile-use=${INFECTED_PGO_DIR};-fprofile-prefix-path=${CMAKE_BINARY_DIR};-fno-profile-values;-fprofile-partial-training;-fprofile-correction;-Wno-missing-profile")
+    set(_app_pgo_opts "-fprofile-use=${INFECTED_PGO_DIR};-fprofile-prefix-path=${CMAKE_BINARY_DIR};-fno-profile-values;-fprofile-partial-training;-fprofile-correction;-Wmissing-profile;-Wno-error=coverage-mismatch")
   else()
-    set(_app_pgo_opts "-fprofile-use;-fprofile-prefix-path=${CMAKE_BINARY_DIR};-fno-profile-values;-fprofile-partial-training;-fprofile-correction;-Wno-missing-profile")
+    set(_app_pgo_opts "-fprofile-use;-fprofile-prefix-path=${CMAKE_BINARY_DIR};-fno-profile-values;-fprofile-partial-training;-fprofile-correction;-Wmissing-profile;-Wno-error=coverage-mismatch")
   endif()
 endif()
 set_property(SOURCE src/vita_rend_arena.cpp APPEND PROPERTY COMPILE_OPTIONS "-O3;-funroll-loops;-fno-threadsafe-statics")
@@ -326,6 +345,11 @@ set_source_files_properties(
   "${PROJ_ROOT}/port/host/infected_tuning.cpp"
   "${PROJ_ROOT}/port/host/infected_controls.cpp"
   PROPERTIES COMPILE_OPTIONS "-O3;-fno-exceptions;-fno-unwind-tables;-fno-asynchronous-unwind-tables")
+if(INFECTED_AOT_ONLY)
+  # NEON replacements of the game's hottest loops. The order of additions and the handling of NaN are the game's: no fast-math.
+  target_sources(infected PRIVATE "${PROJ_ROOT}/port/host/infected_native.cpp")
+  set_source_files_properties("${PROJ_ROOT}/port/host/infected_native.cpp" PROPERTIES COMPILE_OPTIONS "-O3;-ffp-contract=off;-fno-exceptions;-fno-unwind-tables;-fno-asynchronous-unwind-tables")
+endif()
 target_compile_options(infected PRIVATE -Wall -Wextra -Wno-unused-parameter)
 target_compile_definitions(infected PRIVATE ${PK_DEFS}
   NEWLIB_HEAP_MIB=${NEWLIB_HEAP_MIB} INFECTED_VITA_TITLEID="${VITA_TITLEID}"
@@ -409,9 +433,9 @@ if(INFECTED_LEAN_LTO AND NOT INFECTED_AOT_ONLY)
     target_link_options(infected PRIVATE -fprofile-generate -fno-profile-values -fprofile-update=atomic -fprofile-info-section=gcov_info)
   elseif(INFECTED_PGO STREQUAL "USE")
     if(INFECTED_PGO_DIR)
-      target_link_options(infected PRIVATE "-fprofile-use=${INFECTED_PGO_DIR}" "-fprofile-prefix-path=${CMAKE_BINARY_DIR}" -fno-profile-values -fprofile-partial-training -fprofile-correction -Wno-missing-profile)
+      target_link_options(infected PRIVATE "-fprofile-use=${INFECTED_PGO_DIR}" "-fprofile-prefix-path=${CMAKE_BINARY_DIR}" -fno-profile-values -fprofile-partial-training -fprofile-correction -Wno-missing-profile -Wno-error=coverage-mismatch)
     else()
-      target_link_options(infected PRIVATE -fprofile-use "-fprofile-prefix-path=${CMAKE_BINARY_DIR}" -fno-profile-values -fprofile-partial-training -fprofile-correction -Wno-missing-profile)
+      target_link_options(infected PRIVATE -fprofile-use "-fprofile-prefix-path=${CMAKE_BINARY_DIR}" -fno-profile-values -fprofile-partial-training -fprofile-correction -Wno-missing-profile -Wno-error=coverage-mismatch)
     endif()
   endif()
 endif()
@@ -429,14 +453,15 @@ target_link_options(infected PRIVATE "LINKER:-u,pthread_cancel" "LINKER:-u,pthre
   "LINKER:-u,pthread_mutex_lock" "LINKER:-u,pthread_mutex_trylock" "LINKER:-u,pthread_mutex_unlock"
   "LINKER:-u,pthread_cond_init" "LINKER:-u,pthread_cond_destroy" "LINKER:-u,pthread_create" "LINKER:-u,pthread_join"
   "LINKER:-u,pthread_detach" "LINKER:-u,pthread_equal" "LINKER:-u,pthread_self" "LINKER:-u,sched_yield"
-  "LINKER:-u,pthread_mutexattr_init" "LINKER:-u,pthread_mutexattr_settype" "LINKER:-u,pthread_mutexattr_destroy")
+  "LINKER:-u,pthread_mutexattr_init" "LINKER:-u,pthread_mutexattr_settype" "LINKER:-u,pthread_mutexattr_destroy"
+  "LINKER:-u,pthread_rwlock_rdlock" "LINKER:-u,pthread_rwlock_wrlock" "LINKER:-u,pthread_rwlock_unlock")
 # One lock around the stdio calls that write and the ones that open and close files (src/app_stdio_lock.cpp), plus
 # Wave 1 fast-TLS (vita_fasttls.c), 2-owner Core 2/Core 1 slab arena (vita_rend_arena.cpp), Cortex-A9 NEON memops
 # (vita_neon_memops.cpp), and VitaSDK runtime fixes (vita_runtime_fixes.cpp).
 target_link_options(infected PRIVATE
   "LINKER:--wrap,printf" "LINKER:--wrap,vprintf" "LINKER:--wrap,puts" "LINKER:--wrap,putchar" "LINKER:--wrap,fprintf"
   "LINKER:--wrap,vfprintf" "LINKER:--wrap,fputs" "LINKER:--wrap,fputc" "LINKER:--wrap,putc" "LINKER:--wrap,fwrite"
-  "LINKER:--wrap,fflush" "LINKER:--wrap,fopen" "LINKER:--wrap,freopen" "LINKER:--wrap,fdopen" "LINKER:--wrap,fclose"
+  "LINKER:--wrap,fflush" "LINKER:--wrap,fopen" "LINKER:--wrap,freopen" "LINKER:--wrap,fdopen" "LINKER:--wrap,tmpfile" "LINKER:--wrap,fclose"
   "LINKER:--wrap,__getreent" "LINKER:--wrap,pte_osTlsGetValue" "LINKER:--wrap,__emutls_get_address"
   "LINKER:--wrap,malloc" "LINKER:--wrap,free" "LINKER:--wrap,_free_r" "LINKER:--wrap,realloc" "LINKER:--wrap,_realloc_r" "LINKER:--wrap,calloc" "LINKER:--wrap,malloc_usable_size" "LINKER:--wrap,setvbuf"
   "LINKER:--wrap,memcpy" "LINKER:--wrap,memmove" "LINKER:--wrap,memset"
@@ -521,6 +546,14 @@ subprocess.check_call([ranlib_bin, stub_lib])
   add_custom_target(kubridge_stub_gen DEPENDS "${KUBRIDGE_STUB_LIB}")
   add_dependencies(infected kubridge_stub_gen)
   set(_kubridge_link_libs "${KUBRIDGE_STUB_LIB}")
+  target_link_options(infected PRIVATE
+    "LINKER:--wrap,kuKernelFlushCaches"
+    "LINKER:--wrap,kuKernelRegisterExceptionHandler"
+    "LINKER:--wrap,kuKernelReleaseExceptionHandler"
+    "LINKER:--wrap,kuPowerGetSysClockFrequency"
+    "LINKER:--wrap,kuKernelAllocMemBlock"
+    "LINKER:--wrap,kuKernelCpuUnrestrictedMemcpy"
+    "LINKER:--wrap,kuKernelMemProtect")
 endif()
 
 target_link_libraries(infected PRIVATE
@@ -570,7 +603,10 @@ set(sfo_flags "-d PARENTAL_LEVEL=1 -d ATTRIBUTE2=${VITA_ATTRIBUTE2}")
 set(VITA_MKSFOEX_FLAGS "${sfo_flags}" CACHE STRING "vita-mksfoex flags" FORCE)
 set(SHADER_CACHE_FILES "")
 set(_shader_pack_target "")
-if(INFECTED_SHADER_CACHE_DIR AND IS_DIRECTORY "${INFECTED_SHADER_CACHE_DIR}")
+if(INFECTED_SHADER_CACHE_DIR AND EXISTS "${INFECTED_SHADER_CACHE_DIR}/shaders.vgxpack")
+  list(APPEND SHADER_CACHE_FILES FILE "${INFECTED_SHADER_CACHE_DIR}/shaders.vgxpack" "shader_cache/shaders.vgxpack")
+  message(STATUS "shader cache: ${INFECTED_SHADER_CACHE_DIR}/shaders.vgxpack goes into the VPK as shader_cache/shaders.vgxpack")
+elseif(INFECTED_SHADER_CACHE_DIR AND IS_DIRECTORY "${INFECTED_SHADER_CACHE_DIR}")
   file(GLOB_RECURSE _gxp CONFIGURE_DEPENDS RELATIVE "${INFECTED_SHADER_CACHE_DIR}" "${INFECTED_SHADER_CACHE_DIR}/*.gxp")
   list(LENGTH _gxp _gxp_count)
   if(INFECTED_PACK_SHADERS AND _gxp_count GREATER 0)

@@ -1,0 +1,646 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 11:09:39 -0500
+Subject: [PATCH 105/134] AOT cache: the key follows the compiler's sources,
+ and a damaged cache is always replaced
+
+2.2 changed the code generator but not the hand-kept key, so an update went on running the code compiled by 2.1.
+
+- cmake/aot_source_salt.cmake hashes src/, include/psprecomp/ and the compile definitions at build time; arm_aot.cpp mixes the hash
+  into the key and does not compile without it. The value does not depend on the path, the host or CRLF. The hand-kept constant stays
+  (and moves too). PSPRECOMP_AOT_* switches set in the environment are part of the key.
+- The loader checks the checksum before it uses the contents. A cache whose end was never written (a power cut) had zeros for
+  function addresses: the dispatch table then asked for hundreds of MiB and every start ended in bad_alloc.
+- A cache that cannot be written whole is removed; the log says why a cache was refused and whether the new one was written.
+- Tests: aot_cache_tests (another build, every option, the hook list, cuts at every position, a full card), aot_source_salt_test.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt                   |  39 ++++++
+ cmake/aot_source_salt.cmake      |  36 ++++++
+ include/psprecomp/arm_aot.hpp    |   5 +
+ src/arm_aot.cpp                  |  58 ++++++++-
+ src/arm_aot_mem.cpp              |  71 +++++------
+ tests/aot_cache_tests.cpp        | 203 +++++++++++++++++++++++++++++++
+ tests/aot_source_salt_test.cmake |  56 +++++++++
+ 7 files changed, 426 insertions(+), 42 deletions(-)
+ create mode 100644 cmake/aot_source_salt.cmake
+ create mode 100644 tests/aot_cache_tests.cpp
+ create mode 100644 tests/aot_source_salt_test.cmake
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index ca9b94a..e8cd081 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -150,6 +150,24 @@ endforeach()
+ option(PORTABLEKIT_ARM_AOT "Build PortableKit on-device MIPS-to-ARMv7 AOT compiler" OFF)
+ option(PORTABLEKIT_VITA_KUBRIDGE "Use kubridge RX memory for ARMv7 AOT on PS Vita" OFF)
+ 
++# The cache key of the AOT compiler's output, made at build time from the sources that decide it (cmake/aot_source_salt.cmake):
++# an edited source, a new file or another -D gives another key, and a console with an older cache compiles again.
++function(portablekit_aot_source_salt target)
++    set(_dir "${CMAKE_CURRENT_BINARY_DIR}/aot_source_salt/${target}")
++    file(GLOB _inputs CONFIGURE_DEPENDS "${PORTABLEKIT_ROOT}/src/*.cpp" "${PORTABLEKIT_ROOT}/src/*.hpp"
++         "${PORTABLEKIT_ROOT}/include/psprecomp/*.hpp")
++    string(REGEX MATCHALL "-D *[A-Za-z_][^ ]*" _flag_definitions "${CMAKE_CXX_FLAGS}")
++    file(GENERATE OUTPUT "${_dir}/definitions.txt" CONTENT
++        "$<JOIN:$<TARGET_PROPERTY:${target},COMPILE_DEFINITIONS>, >|$<JOIN:$<FILTER:$<TARGET_PROPERTY:${target},COMPILE_OPTIONS>,INCLUDE,^-D>, >|${_flag_definitions}\n")
++    add_custom_command(OUTPUT "${_dir}/psprecomp_aot_source_salt.hpp"
++        COMMAND "${CMAKE_COMMAND}" "-DROOT=${PORTABLEKIT_ROOT}" "-DDEFINITIONS=${_dir}/definitions.txt"
++                "-DOUTPUT=${_dir}/psprecomp_aot_source_salt.hpp" -P "${PORTABLEKIT_ROOT}/cmake/aot_source_salt.cmake"
++        DEPENDS ${_inputs} "${_dir}/definitions.txt" "${PORTABLEKIT_ROOT}/cmake/aot_source_salt.cmake"
++        COMMENT "Hashing the AOT compiler's sources" VERBATIM)
++    target_sources(${target} PRIVATE "${_dir}/psprecomp_aot_source_salt.hpp")
++    target_include_directories(${target} PRIVATE "${_dir}")
++endfunction()
++
+ # Keep the runtime as an object library so profile executables own its objects.
+ # On Windows this also lets WINDOWS_EXPORT_ALL_SYMBOLS include runtime symbols
+ # in the executable's import library for separately linked overlay modules.
+@@ -181,6 +199,7 @@ if(PORTABLEKIT_ARM_AOT)
+     if(VITA OR PORTABLEKIT_VITA_KUBRIDGE)
+         target_compile_definitions(psprecomp_core PUBLIC PORTABLEKIT_VITA_KUBRIDGE=1)
+     endif()
++    portablekit_aot_source_salt(psprecomp_core)
+ endif()
+ target_include_directories(psprecomp_core PUBLIC ${PORTABLEKIT_ROOT}/include)
+ target_compile_features(psprecomp_core PUBLIC cxx_std_20)
+@@ -230,6 +249,26 @@ if(PSPRECOMP_BUILD_TESTS)
+     add_test(NAME psprecomp_tests COMMAND psprecomp_tests)
+ endif()
+ 
++# The on-device AOT compiler's disk cache and its key. POSIX only (the test limits the file size to play a full card).
++if(PSPRECOMP_BUILD_TESTS AND UNIX)
++    add_executable(portablekit_aot_cache_tests "${PORTABLEKIT_ROOT}/tests/aot_cache_tests.cpp")
++    if(NOT PORTABLEKIT_ARM_AOT)
++        target_sources(portablekit_aot_cache_tests PRIVATE
++            "${PORTABLEKIT_ROOT}/src/arm_aot_analysis.cpp"
++            "${PORTABLEKIT_ROOT}/src/arm_emitter.cpp"
++            "${PORTABLEKIT_ROOT}/src/arm_aot_mem.cpp"
++            "${PORTABLEKIT_ROOT}/src/arm_aot_hooks.cpp"
++            "${PORTABLEKIT_ROOT}/src/arm_aot_vfpu.cpp"
++            "${PORTABLEKIT_ROOT}/src/arm_aot.cpp")
++        portablekit_aot_source_salt(portablekit_aot_cache_tests)
++    endif()
++    target_link_libraries(portablekit_aot_cache_tests PRIVATE psprecomp_core)
++    set_target_properties(portablekit_aot_cache_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
++    add_test(NAME portablekit_aot_cache_tests COMMAND portablekit_aot_cache_tests)
++    add_test(NAME portablekit_aot_source_salt_test COMMAND "${CMAKE_COMMAND}" "-DROOT=${PORTABLEKIT_ROOT}"
++        "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/aot_source_salt_test" -P "${PORTABLEKIT_ROOT}/tests/aot_source_salt_test.cmake")
++endif()
++
+ # Save-data checks that need no game data: crypto test vectors and round trips,
+ # and the ad hoc server against the client, a raw protocol peer and local
+ # network discovery, all over the loopback address. Both link a stand-in
+diff --git a/cmake/aot_source_salt.cmake b/cmake/aot_source_salt.cmake
+new file mode 100644
+index 0000000..eebe796
+--- /dev/null
++++ b/cmake/aot_source_salt.cmake
+@@ -0,0 +1,36 @@
++# The key of the on-device AOT code cache must change whenever the compiler may produce other code. Nobody has to remember that:
++# this script hashes every source of the core library (the emitters, the hook tables, the native helpers and the context layout
++# their addresses and offsets come from) and the compile definitions, and writes the hash as a header arm_aot.cpp includes.
++#
++#   cmake -DROOT=<PortableKit> -DDEFINITIONS=<file, optional> -DOUTPUT=<header> -P aot_source_salt.cmake
++#
++# The value depends only on file names and contents: not on the path of the checkout, the host system, the order of the directory
++# listing or CRLF line ends, so two hosts that build the same sources write the same key.
++cmake_minimum_required(VERSION 3.20)
++
++get_filename_component(ROOT "${ROOT}" ABSOLUTE)
++file(GLOB files RELATIVE "${ROOT}" "${ROOT}/src/*.cpp" "${ROOT}/src/*.hpp" "${ROOT}/include/psprecomp/*.hpp")
++list(SORT files COMPARE STRING CASE SENSITIVE)
++list(LENGTH files count)
++if(count LESS 20 OR NOT "src/arm_aot.cpp" IN_LIST files)
++    message(FATAL_ERROR "aot_source_salt: no PortableKit sources under '${ROOT}'")
++endif()
++set(all "")
++foreach(name IN LISTS files)
++    file(READ "${ROOT}/${name}" text)
++    string(REPLACE "\r\n" "\n" text "${text}")
++    string(SHA256 digest "${text}")
++    string(APPEND all "${name} ${digest}\n")
++endforeach()
++if(DEFINITIONS)
++    file(READ "${DEFINITIONS}" text)
++    string(REPLACE "\r\n" "\n" text "${text}")
++    string(APPEND all "definitions ${text}\n")
++endif()
++string(SHA256 digest "${all}")
++string(SUBSTRING "${digest}" 0 16 salt)
++file(WRITE "${OUTPUT}" "// Generated by cmake/aot_source_salt.cmake from ${count} source files: do not edit.
++#pragma once
++#include <cstdint>
++namespace psprecomp::arm_aot { inline constexpr std::uint64_t kAotSourceSalt = 0x${salt}ull; }
++")
+diff --git a/include/psprecomp/arm_aot.hpp b/include/psprecomp/arm_aot.hpp
+index 42979a2..1001176 100644
+--- a/include/psprecomp/arm_aot.hpp
++++ b/include/psprecomp/arm_aot.hpp
+@@ -60,6 +60,11 @@ struct AotCompileOptions {
+ 
+ struct AotCompileStats {
+     bool loaded_from_cache{false};
++    // Why an existing cache was not used ("... flags hash mismatch" after an update), empty when it was used or there was none.
++    std::string cache_rejected;
++    // The new code was written to the cache; false with the reason in cache_error when it could not be (it is compiled again next time).
++    bool cache_saved{false};
++    std::string cache_error;
+     std::uint32_t functions_discovered{0};
+     std::uint32_t functions_compiled{0};
+     std::uint32_t functions_inlined_sites{0};
+diff --git a/src/arm_aot.cpp b/src/arm_aot.cpp
+index fb06e41..c8afd47 100644
+--- a/src/arm_aot.cpp
++++ b/src/arm_aot.cpp
+@@ -31,6 +31,16 @@
+ #include <sys/stat.h>
+ #endif
+ 
++#if __has_include("psprecomp_aot_source_salt.hpp")
++#include "psprecomp_aot_source_salt.hpp"   // kAotSourceSalt
++#else
++#error "arm_aot.cpp needs psprecomp_aot_source_salt.hpp: CMakeLists.txt makes it (portablekit_aot_source_salt), or run cmake -DROOT=<PortableKit> -DOUTPUT=<dir>/psprecomp_aot_source_salt.hpp -P cmake/aot_source_salt.cmake"
++#endif
++
++#if !defined(_WIN32)
++extern "C" char **environ;
++#endif
++
+ namespace psprecomp::arm_aot {
+ 
+ void (*g_vfpu_fallback_observer)(std::uint32_t, std::uint32_t, bool) = nullptr;
+@@ -49,7 +59,9 @@ std::vector<std::pair<std::uint32_t, std::uint32_t>> g_cf_marks;
+ 
+ namespace {
+ 
+-constexpr std::uint64_t kCompilerAbiSalt = 0x504B414F54563116ull;
++// The disk cache holds code of one build of this compiler. kAotSourceSalt (made at build time from the sources and definitions, see
++// cmake/aot_source_salt.cmake) keeps an older cache from being used; this constant is for a change the sources do not show.
++constexpr std::uint64_t kCompilerAbiSalt = 0x504B414F54563117ull;
+ 
+ // Round-2 optimisation switches (all on). Flip one to false to bisect a suspected miscompile on hardware.
+ static inline bool kR2ClobberMaskFlush_fn() { static const bool v = [] { const char* x = std::getenv("PSPRECOMP_AOT_R2_CLOBBER"); return !(x && x[0] == '0'); }(); return v; }
+@@ -104,6 +116,16 @@ template <typename T>
+     return sv.empty() ? hash : fnv1a_bytes(hash, sv.data(), sv.size());
+ }
+ 
++[[nodiscard]] bool cache_file_exists(const std::string &path) noexcept {
++#if defined(__vita__)
++    SceIoStat st{};
++    return sceIoGetstat(path.c_str(), &st) >= 0;
++#else
++    std::error_code ec;
++    return std::filesystem::exists(path, ec);
++#endif
++}
++
+ [[nodiscard]] std::uint64_t hash_file_stat(std::uint64_t hash, const std::string &path) noexcept {
+ #if defined(__vita__)
+     SceIoStat st{};
+@@ -136,10 +158,30 @@ template <typename T>
+ #endif
+ }
+ 
++// The switches for bisecting (PSPRECOMP_AOT_*=...) change the code too. All that are set are mixed in by prefix, so a new one cannot be
++// left out; with none set the key is the plain one.
++[[nodiscard]] std::uint64_t hash_env_switches(std::uint64_t hash) {
++    std::vector<std::string_view> set;
++#if defined(_WIN32)
++    char **const env = _environ;
++#else
++    char **const env = environ;
++#endif
++    for (char **e = env; e != nullptr && *e != nullptr; ++e) {
++        const std::string_view entry(*e);
++        if (entry.starts_with("PSPRECOMP_AOT_")) set.push_back(entry);
++    }
++    std::sort(set.begin(), set.end());
++    for (const std::string_view entry : set) hash = fnv1a_str(hash, entry);
++    return hash;
++}
++
+ [[nodiscard]] std::uint64_t compute_compiler_flags_hash(std::uint32_t load_base,
+                                                         const AotCompileOptions &opts) {
+     std::uint64_t h = 14695981039346656037ull;
+     h = fnv1a_val(h, kCompilerAbiSalt);
++    h = fnv1a_val(h, kAotSourceSalt);
++    h = hash_env_switches(h);
+     h = fnv1a_val(h, load_base);
+ 
+     const std::uint8_t flags = static_cast<std::uint8_t>(
+@@ -5509,6 +5551,10 @@ bool AotProgram::compile_or_load(const Elf32Image &elf, const GuestMemory &memor
+         }
+         lean_entries_.clear();
+         internal_entries_.clear();
++        if (cache_file_exists(opts.cache_path)) {
++            stats_.cache_rejected = cache_err;
++            std::fprintf(stderr, "[aot] the code cache is not used, compiling again: %s\n", cache_err.c_str());
++        }
+     }
+ 
+     // 2. Analyze ELF for AOT compilation
+@@ -5663,8 +5709,14 @@ bool AotProgram::compile_or_load(const Elf32Image &elf, const GuestMemory &memor
+         if (!cache_p.parent_path().empty()) {
+             std::filesystem::create_directories(cache_p.parent_path(), ec);
+         }
+-        std::string save_err;
+-        (void)disk_cache.save_to_file(cache_p, &save_err);
++        stats_.cache_saved = disk_cache.save_to_file(cache_p, &stats_.cache_error);
++        if (stats_.cache_saved) {
++            stats_.cache_error.clear();
++            std::fprintf(stderr, "[aot] code cache written, key %016llx (sources %016llx)\n",
++                         static_cast<unsigned long long>(flags_hash), static_cast<unsigned long long>(kAotSourceSalt));
++        } else {
++            std::fprintf(stderr, "[aot] the code cache could not be written (the next start compiles again): %s\n", stats_.cache_error.c_str());
++        }
+     }
+ 
+     const auto t_end = Clock::now();
+diff --git a/src/arm_aot_mem.cpp b/src/arm_aot_mem.cpp
+index 030c558..b0fc31a 100644
+--- a/src/arm_aot_mem.cpp
++++ b/src/arm_aot_mem.cpp
+@@ -838,9 +838,15 @@ bool AotDiskCache::save_to_file(const std::filesystem::path &path, std::string *
+     hdr.reserved = 0u;
+     hdr.payload_xxh3 = digest;
+ 
++    // Written in place: the old cache is of no use to this build, and freeing it first lets the new one fit on a nearly full card. A run
++    // killed in the middle leaves a short file or one with a wrong checksum, which load refuses. What could not be written whole is removed.
+     const std::string path_str = path.string();
+ #if defined(__vita__)
+-    const SceUID fd = sceIoOpen(path_str.c_str(), SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
++    SceUID fd = sceIoOpen(path_str.c_str(), SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
++    if (fd < 0) {   // an old file that cannot be opened for writing: replace it
++        sceIoRemove(path_str.c_str());
++        fd = sceIoOpen(path_str.c_str(), SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
++    }
+     if (fd < 0) {
+         set_err(err, "AotDiskCache::save_to_file: cannot open " + path_str);
+         return false;
+@@ -851,6 +857,7 @@ bool AotDiskCache::save_to_file(const std::filesystem::path &path, std::string *
+                     (relocs_bytes == 0u || write_all_raw(fd, relocs.data(), relocs_bytes));
+     const int close_rc = sceIoClose(fd);
+     if (!ok || close_rc < 0) {
++        sceIoRemove(path_str.c_str());
+         set_err(err, "AotDiskCache::save_to_file: write failed for " + path_str);
+         return false;
+     }
+@@ -869,6 +876,7 @@ bool AotDiskCache::save_to_file(const std::filesystem::path &path, std::string *
+                     std::fflush(fp) == 0;
+     const int close_rc = std::fclose(fp);
+     if (!ok || close_rc != 0) {
++        std::remove(path_str.c_str());
+         set_err(err, "AotDiskCache::save_to_file: write failed for " + path_str);
+         return false;
+     }
+@@ -1159,6 +1167,23 @@ bool load_cache_direct(const std::filesystem::path &path,
+         }
+     }
+ 
++    // The relocations are read whole before anything is done with the contents: the size of the dispatch table comes from the entries, and
++    // those of a damaged file (the zeros a power cut leaves) would ask for hundreds of MiB, which ends the start instead of recompiling.
++    meta_out.relocs.resize(hdr.reloc_count);
++    const std::size_t relocs_bytes = static_cast<std::size_t>(relocs_bytes64);
++    auto *const relocs_raw = reinterpret_cast<std::uint8_t *>(meta_out.relocs.data());
++    for (std::size_t off = 0u; off < relocs_bytes;) {
++        const std::size_t chunk = std::min<std::size_t>(relocs_bytes - off, kIoHashChunkBytes);
++        if (!read_exact(relocs_raw + off, chunk)) {
++            return fail_load("AotDiskCache::load_cache_direct: read failed for " + path_str);
++        }
++        XXH3_64bits_update(&xxh_state, relocs_raw + off, chunk);
++        off += chunk;
++    }
++    if (static_cast<std::uint64_t>(XXH3_64bits_digest(&xxh_state)) != hdr.payload_xxh3) {
++        return fail_load("AotDiskCache::load_cache_direct: payload XXH3 mismatch");
++    }
++
+     AotRelocBindings resolved = bindings;
+     if (resolved.code_base_ptr == 0u) {
+         resolved.code_base_ptr = static_cast<std::uint32_t>(
+@@ -1167,47 +1192,15 @@ bool load_cache_direct(const std::filesystem::path &path,
+     if (resolve_fast_table != nullptr) {
+         resolved.fast_table_ptr = resolve_fast_table(resolve_user, meta_out.entries, exec_buf.base());
+     }
+-
+-    if (hdr.reloc_count > 0u) {
+-        constexpr std::size_t kRelocChunkRecords = (64u * 1024u) / sizeof(AotRelocRecord);
+-        const std::size_t buf_records = std::min<std::size_t>(hdr.reloc_count, kRelocChunkRecords);
+-        std::unique_ptr<AotRelocRecord[]> reloc_buf(new AotRelocRecord[buf_records]);
+-        auto *const code_words = reinterpret_cast<std::uint32_t *>(code_dst);
+-        const std::size_t word_count = static_cast<std::size_t>(hdr.code_byte_size) / sizeof(std::uint32_t);
+-
+-        std::size_t relocs_left = hdr.reloc_count;
+-        while (relocs_left > 0u) {
+-            const std::size_t batch = std::min<std::size_t>(relocs_left, buf_records);
+-            const std::size_t batch_bytes = batch * sizeof(AotRelocRecord);
+-            if (!read_exact(reloc_buf.get(), batch_bytes)) {
+-                return fail_load("AotDiskCache::load_cache_direct: read failed for " + path_str);
+-            }
+-            XXH3_64bits_update(&xxh_state, reloc_buf.get(), batch_bytes);
+-            for (std::size_t i = 0u; i < batch; ++i) {
+-                if (!resolve_and_patch_reloc(reloc_buf[i], code_words, word_count, resolved, err)) {
+-                    close_file();
+-                    exec_buf.release();
+-                    meta_out.code.clear();
+-                    meta_out.entries.clear();
+-                    meta_out.relocs.clear();
+-                    return false;
+-                }
+-            }
+-            relocs_left -= batch;
+-        }
++    auto *const code_words = reinterpret_cast<std::uint32_t *>(code_dst);
++    const std::size_t word_count = static_cast<std::size_t>(hdr.code_byte_size) / sizeof(std::uint32_t);
++    std::string reloc_err;
++    for (const AotRelocRecord &r : meta_out.relocs) {
++        if (!resolve_and_patch_reloc(r, code_words, word_count, resolved, &reloc_err)) return fail_load(reloc_err);
+     }
++    std::vector<AotRelocRecord>().swap(meta_out.relocs);
+     close_file();
+ 
+-    const std::uint64_t actual_xxh3 = static_cast<std::uint64_t>(XXH3_64bits_digest(&xxh_state));
+-    if (actual_xxh3 != hdr.payload_xxh3) {
+-        exec_buf.release();
+-        meta_out.code.clear();
+-        meta_out.entries.clear();
+-        meta_out.relocs.clear();
+-        set_err(err, "AotDiskCache::load_cache_direct: payload XXH3 mismatch");
+-        return false;
+-    }
+-
+     meta_out.version = hdr.version;
+     std::memcpy(meta_out.elf_sha256.data(), hdr.elf_sha256, meta_out.elf_sha256.size());
+     meta_out.compiler_flags_hash = hdr.compiler_flags_hash;
+diff --git a/tests/aot_cache_tests.cpp b/tests/aot_cache_tests.cpp
+new file mode 100644
+index 0000000..d2be23a
+--- /dev/null
++++ b/tests/aot_cache_tests.cpp
+@@ -0,0 +1,203 @@
++// The disk cache of the on-device AOT compiler: used when nothing changed; refused, and replaced by a good one, when the compiler, an
++// option, the game's hook list or the executable changed, or when the file is damaged (a power cut or a full card in the middle of the
++// write). The emitted ARM code is never run here.
++#include "psprecomp/arm_aot.hpp"
++#include "psprecomp/elf32.hpp"
++#include "psprecomp/guest_memory.hpp"
++
++#include <csignal>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <filesystem>
++#include <fstream>
++#include <functional>
++#include <iterator>
++#include <string>
++#include <sys/resource.h>
++#include <vector>
++
++namespace aot = psprecomp::arm_aot;
++
++namespace {
++
++int failures = 0;
++void check(bool ok, const std::string &what) {
++    if (!ok) {
++        ++failures;
++        std::printf("FAILED: %s\n", what.c_str());
++    }
++}
++
++constexpr std::uint32_t kBase = 0x08804000u;
++constexpr std::size_t kHeaderFlagsHash = 48u;   // DiskHeader::compiler_flags_hash
++
++void put32(std::vector<std::uint8_t> &b, std::size_t at, std::uint32_t v) {
++    for (std::size_t i = 0; i < 4u; ++i) b[at + i] = static_cast<std::uint8_t>(v >> (8u * i));
++}
++void put16(std::vector<std::uint8_t> &b, std::size_t at, std::uint32_t v) {
++    b[at] = static_cast<std::uint8_t>(v);
++    b[at + 1u] = static_cast<std::uint8_t>(v >> 8u);
++}
++
++// Two functions: the first calls the second, which a hook can replace.
++std::vector<std::uint8_t> test_elf() {
++    const std::uint32_t code[] = {
++        0x27BDFFF0u,   // addiu sp, sp, -16
++        0xAFBF0000u,   // sw    ra, 0(sp)
++        0x0E201008u,   // jal   0x08804020
++        0x24040001u,   // addiu a0, zero, 1
++        0x8FBF0000u,   // lw    ra, 0(sp)
++        0x03E00008u,   // jr    ra
++        0x27BD0010u,   // addiu sp, sp, 16
++        0x00000000u,
++        0x44846000u,   // 0x08804020: mtc1 a0, f12
++        0x46006005u,   // abs.s f0, f12
++        0x44020000u,   // mfc1  v0, f0
++        0x03E00008u,   // jr    ra
++        0x24420001u,   // addiu v0, v0, 1
++    };
++    std::vector<std::uint8_t> b(0x80u + sizeof(code), 0u);
++    b[0] = 0x7Fu; b[1] = 'E'; b[2] = 'L'; b[3] = 'F';
++    b[4] = b[5] = b[6] = 1u;
++    put16(b, 16u, 2u); put16(b, 18u, 8u); put32(b, 20u, 1u); put32(b, 24u, kBase); put32(b, 28u, 52u);
++    put16(b, 40u, 52u); put16(b, 42u, 32u); put16(b, 44u, 1u); put16(b, 46u, 40u);
++    put32(b, 52u, 1u); put32(b, 56u, 0x80u); put32(b, 60u, kBase); put32(b, 64u, kBase);
++    put32(b, 68u, sizeof(code)); put32(b, 72u, sizeof(code)); put32(b, 76u, 5u); put32(b, 80u, 16u);
++    for (std::size_t i = 0; i < std::size(code); ++i) put32(b, 0x80u + i * 4u, code[i]);
++    return b;
++}
++
++std::string g_path;
++
++aot::AotCompileOptions options() {
++    aot::AotCompileOptions o;
++    o.cache_path = g_path;
++    o.elf_sha256[0] = 1u;
++    o.enable_auto_hooks = false;
++    o.hook_overrides = {{0x08804020u, "fabsf"}};   // the application's hook list
++    o.mutable_rodata_addrs = {0x08804030u};
++    return o;
++}
++
++aot::AotCompileStats run(const aot::AotCompileOptions &o) {
++    static psprecomp::GuestMemory memory(32u * 1024u * 1024u);
++    static const psprecomp::Elf32Image elf = [] {
++        auto image = psprecomp::Elf32Image::from_bytes(test_elf(), "test.elf");
++        (void)image.load_and_relocate(memory, kBase);
++        return image;
++    }();
++    aot::AotProgram program;
++    aot::AotCompileStats stats;
++    std::string error;
++    check(program.compile_or_load(elf, memory, kBase, o, &stats, &error), "the test program compiles: " + error);
++    check(program.ready(), "the program is ready");
++    return stats;
++}
++
++std::vector<std::uint8_t> read_all(const std::string &path) {
++    std::ifstream in(path, std::ios::binary);
++    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
++}
++void write_all(const std::string &path, const std::vector<std::uint8_t> &bytes) {
++    std::ofstream out(path, std::ios::binary | std::ios::trunc);
++    out.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
++}
++
++// The cache on disk is not usable for `o`: it is refused, a new one replaces it, and the start after that loads it.
++void expect_replaced(const aot::AotCompileOptions &o, const std::string &what, const char *reason = nullptr) {
++    const auto first = run(o);
++    check(!first.loaded_from_cache && !first.cache_rejected.empty() && first.cache_saved, what + ": refused and written again");
++    if (reason != nullptr) check(first.cache_rejected.find(reason) != std::string::npos, what + ": the reason is said (" + first.cache_rejected + ")");
++    const auto second = run(o);
++    check(second.loaded_from_cache && second.cache_rejected.empty() && second.code_bytes == first.code_bytes, what + ": the next start loads the new one");
++}
++
++} // namespace
++
++int main() {
++    // As little memory as a console has: a damaged cache must not ask for a dispatch table of hundreds of MiB.
++    const rlimit memory_limit{400u << 20u, RLIM_INFINITY};
++    setrlimit(RLIMIT_AS, &memory_limit);
++
++    const auto dir = std::filesystem::temp_directory_path() / "portablekit_aot_cache_tests";
++    std::filesystem::remove_all(dir);
++    g_path = (dir / "aot_cache_v1.bin").string();
++
++    const auto fresh = run(options());
++    check(!fresh.loaded_from_cache && fresh.cache_rejected.empty() && fresh.cache_saved, "no cache: compiled and written, nothing was refused");
++    check(run(options()).loaded_from_cache, "nothing changed: the cache is used");
++    const std::vector<std::uint8_t> good = read_all(g_path);
++    check(good.size() > 80u, "the cache has a header and a payload");
++
++    // A cache of another build of the compiler: the same file with another key.
++    std::vector<std::uint8_t> older = good;
++    older[kHeaderFlagsHash] ^= 1u;
++    write_all(g_path, older);
++    expect_replaced(options(), "another compiler build", "flags hash mismatch");
++    check(read_all(g_path) == good, "the replaced cache is the one this build makes");
++
++    // Everything the application chooses is part of the key.
++    const std::pair<const char *, std::function<void(aot::AotCompileOptions &)>> changes[] = {
++        {"a hook with another name", [](auto &o) { o.hook_overrides[0x08804020u] = "sqrtf"; }},
++        {"a hook at another address", [](auto &o) { o.hook_overrides = {{0x08804000u, "fabsf"}}; }},
++        {"a hook more", [](auto &o) { o.hook_overrides[0x08804000u] = "native0"; }},
++        {"no hooks", [](auto &o) { o.hook_overrides.clear(); }},
++        {"an analysis hook", [](auto &o) { o.analysis.hook_overrides[0x08804000u] = "strlen"; }},
++        {"another patched address", [](auto &o) { o.mutable_rodata_addrs = {0x08804034u}; }},
++        {"no inlining", [](auto &o) { o.enable_leaf_inlining = false; }},
++        {"no NEON", [](auto &o) { o.enable_neon_vfpu = false; }},
++        {"no rodata folding", [](auto &o) { o.enable_rodata_folding = false; }},
++        {"inflate hooks", [](auto &o) { o.auto_inflate_hooks = true; }},
++        {"a heat profile", [](auto &o) { o.profile = {{0x08804020u, 9u}}; }},
++        {"the profiler", [](auto &o) { o.profile_level = 1u; }},
++        {"another executable", [](auto &o) { o.elf_sha256[0] = 2u; }},
++    };
++    for (const auto &[what, change] : changes) {
++        write_all(g_path, good);
++        auto o = options();
++        change(o);
++        expect_replaced(o, what);
++    }
++    write_all(g_path, good);
++    setenv("PSPRECOMP_AOT_SOME_NEW_SWITCH", "0", 1);
++    expect_replaced(options(), "a bisecting switch in the environment");
++    unsetenv("PSPRECOMP_AOT_SOME_NEW_SWITCH");
++
++    // Killed in the middle of the write: the file ends anywhere, or its end was never written (zeros).
++    for (std::size_t cut = 0; cut < good.size(); cut += (cut < 96u ? 1u : 13u)) {
++        std::vector<std::uint8_t> part(good.begin(), good.begin() + static_cast<std::ptrdiff_t>(cut));
++        write_all(g_path, part);
++        auto stats = run(options());
++        check(!stats.loaded_from_cache && stats.cache_saved && read_all(g_path) == good, "a file cut at " + std::to_string(cut) + " bytes is replaced");
++        part.resize(good.size(), 0u);
++        if (part == good) continue;   // only zeros were cut off
++        write_all(g_path, part);
++        stats = run(options());
++        check(!stats.loaded_from_cache && read_all(g_path) == good, "a file with zeros from byte " + std::to_string(cut) + " is replaced");
++    }
++
++    // No room on the card: the program still runs, no broken file stays, and the next start with room writes it.
++    std::signal(SIGXFSZ, SIG_IGN);
++    rlimit old{};
++    getrlimit(RLIMIT_FSIZE, &old);
++    write_all(g_path, older);
++    rlimit small = old;
++    small.rlim_cur = 100u;
++    setrlimit(RLIMIT_FSIZE, &small);
++    const auto full = run(options());
++    setrlimit(RLIMIT_FSIZE, &old);
++    check(!full.loaded_from_cache && !full.cache_saved && !full.cache_error.empty(), "a full card: compiled, and the failure is said");
++    check(!std::filesystem::exists(g_path), "a full card: neither the old nor half of the new file stays");
++    check(run(options()).cache_saved && run(options()).loaded_from_cache, "with room again the cache is written and used");
++
++    // The place is taken by something that cannot be written.
++    std::filesystem::remove(g_path);
++    std::filesystem::create_directories(g_path + "/x");
++    const auto blocked = run(options());
++    check(!blocked.loaded_from_cache && !blocked.cache_saved, "a cache that cannot be written does not stop the start");
++
++    std::filesystem::remove_all(dir);
++    std::printf("%s: %d failure(s)\n", failures == 0 ? "ok" : "FAILED", failures);
++    return failures == 0 ? 0 : 1;
++}
+diff --git a/tests/aot_source_salt_test.cmake b/tests/aot_source_salt_test.cmake
+new file mode 100644
+index 0000000..087f192
+--- /dev/null
++++ b/tests/aot_source_salt_test.cmake
+@@ -0,0 +1,56 @@
++# cmake/aot_source_salt.cmake: the key follows the sources and the definitions, and nothing else.
++#   cmake -DROOT=<PortableKit> -DWORK=<scratch folder> -P aot_source_salt_test.cmake
++cmake_minimum_required(VERSION 3.20)
++file(REMOVE_RECURSE "${WORK}")
++file(MAKE_DIRECTORY "${WORK}/a/include" "${WORK}/some other place/include")
++foreach(copy "a" "some other place")
++    file(COPY "${ROOT}/src" DESTINATION "${WORK}/${copy}")
++    file(COPY "${ROOT}/include/psprecomp" DESTINATION "${WORK}/${copy}/include")
++endforeach()
++file(WRITE "${WORK}/d1.txt" "A=1 B=2|\n")
++file(WRITE "${WORK}/d2.txt" "A=1 B=3|\n")
++
++function(salt tree definitions out)
++    execute_process(COMMAND "${CMAKE_COMMAND}" "-DROOT=${WORK}/${tree}" "-DDEFINITIONS=${WORK}/${definitions}" "-DOUTPUT=${WORK}/salt.hpp"
++                            -P "${ROOT}/cmake/aot_source_salt.cmake" COMMAND_ERROR_IS_FATAL ANY)
++    file(READ "${WORK}/salt.hpp" text)
++    if(NOT text MATCHES "kAotSourceSalt = (0x[0-9a-f]+)ull;")
++        message(FATAL_ERROR "no salt in: ${text}")
++    endif()
++    set(${out} "${CMAKE_MATCH_1}" PARENT_SCOPE)
++endfunction()
++function(expect relation a b what)
++    if((relation STREQUAL "same" AND NOT a STREQUAL b) OR (relation STREQUAL "other" AND a STREQUAL b))
++        message(FATAL_ERROR "${what}: ${a} and ${b} should be the ${relation}")
++    endif()
++endfunction()
++
++salt("a" d1.txt first)
++salt("some other place" d1.txt elsewhere)
++expect(same "${first}" "${elsewhere}" "another path")
++salt("a" d2.txt defined)
++expect(other "${first}" "${defined}" "another definition")
++
++# CRLF line ends, as a checkout on Windows has them.
++set(windows_file "${WORK}/some other place/src/arm_aot_hooks.cpp")
++file(READ "${windows_file}" text)
++string(REPLACE "\n" "\r\n" text "${text}")
++file(WRITE "${windows_file}" "${text}")
++file(SIZE "${windows_file}" bytes_crlf)
++file(SIZE "${WORK}/a/src/arm_aot_hooks.cpp" bytes_lf)
++expect(other "${bytes_crlf}" "${bytes_lf}" "(the CRLF copy)")
++salt("some other place" d1.txt windows)
++expect(same "${first}" "${windows}" "CRLF line ends")
++
++foreach(name src/arm_aot.cpp src/arm_aot_hooks.cpp src/arm_emitter.cpp src/arm_aot_internal.hpp include/psprecomp/fast_inflate.hpp
++             include/psprecomp/allegrex_context.hpp)
++    file(APPEND "${WORK}/a/${name}" "// changed\n")
++    salt("a" d1.txt changed)
++    expect(other "${first}" "${changed}" "${name} changed")
++    set(first "${changed}")
++endforeach()
++file(WRITE "${WORK}/a/src/arm_aot_new.cpp" "int x;\n")
++salt("a" d1.txt added)
++expect(other "${first}" "${added}" "a new file")
++file(REMOVE_RECURSE "${WORK}")
++message(STATUS "ok")

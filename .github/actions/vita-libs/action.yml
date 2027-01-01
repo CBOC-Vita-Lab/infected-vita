@@ -1,0 +1,39 @@
+name: Vita SDK, libraries and PortableKit
+description: The pinned VitaSDK, the third-party libraries (cached; about ten minutes to build) and the patched PortableKit.
+inputs:
+  pgo-gen:
+    description: "true: vitaGL is built to record a profile"
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - name: VitaSDK (pinned)
+      shell: bash
+      run: |
+        .github/scripts/fetch-vitasdk.sh x86_64-linux-gnu "$RUNNER_TEMP/sdk"
+        echo "VITASDK=$RUNNER_TEMP/sdk/vitasdk" >> "$GITHUB_ENV"
+        echo "$RUNNER_TEMP/sdk/vitasdk/bin" >> "$GITHUB_PATH"
+    # The libraries depend on the SDK, on vita/scripts and (vitaGL) on the profile.
+    - name: Libraries from cache
+      id: sysroot
+      uses: actions/cache/restore@v4
+      with:
+        path: vita/sysroot
+        key: sysroot-v2-sdk-20260926.790.1-gen-${{ inputs.pgo-gen }}-${{ hashFiles('vita/scripts/**', 'vita/app/pgo/**') }}
+    - name: Build the libraries
+      if: steps.sysroot.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        VGL_PGO: ${{ inputs.pgo-gen == 'true' && 'GEN' || '' }}
+      run: |
+        vita/scripts/fetch-third-party.sh
+        vita/scripts/build-sysroot.sh
+    - name: Keep the libraries for next time
+      if: steps.sysroot.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: vita/sysroot
+        key: ${{ steps.sysroot.outputs.cache-primary-key }}
+    - name: PortableKit
+      shell: bash
+      run: scripts/get-portablekit.sh

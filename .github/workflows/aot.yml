@@ -1,0 +1,132 @@
+name: AOT VPK
+
+# The VPK players install: the on-Vita compiler build (--aot-only), no game code. Pull requests, v2.* branches and manual runs start
+# it here; builder* branches and main reach it through kits.yml, which calls it and, for a release, attaches what it made
+# (artifact "aot-release": infected-aot-vX.Y.vpk, its .sha256 and the shader cache zip).
+# A manual run can build for a profile capture (pgo_gen) or with extra definitions; such a build makes no release files.
+on:
+  pull_request:
+  push:
+    branches: ['v2.*']
+  workflow_dispatch:
+    inputs:
+      pgo_gen:
+        description: 'Instrumented build for a profile capture (build.sh --pgo-gen)'
+        type: boolean
+        default: false
+      defines:
+        description: 'Extra definitions, NAME or NAME=VALUE, separated by spaces'
+        type: string
+        default: ''
+  workflow_call:
+    inputs:
+      pgo_gen:
+        type: boolean
+        default: false
+      defines:
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aot-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  vpk:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    env:
+      PGO_GEN: ${{ inputs.pgo_gen == true || endsWith(github.ref_name, '-pgo') }}   # a push to v2.x-pgo is a profile build too
+      DEFINES: ${{ inputs.defines }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/vita-libs
+        with:
+          pgo-gen: ${{ env.PGO_GEN }}
+      - name: Shader pack covers the current shader sources
+        run: vita/scripts/check_shader_pack.sh third_party/PortableKit
+      - name: ccache
+        run: .github/scripts/apt-install.sh ccache
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-aot-v1-${{ github.sha }}
+          restore-keys: ccache-aot-v1-
+      - name: Build the VPK
+        run: |
+          set -f
+          args=(--aot-only --outdir "$GITHUB_WORKSPACE/build/vita" --dist "$GITHUB_WORKSPACE/dist")
+          [ "$PGO_GEN" != true ] || args+=(--pgo-gen)
+          for d in $DEFINES; do args+=(--define "$d"); done
+          # the checkout's path stays out of assert messages; not -ffile-prefix-map, which would also rename the profile's files
+          export CFLAGS="-fmacro-prefix-map=$GITHUB_WORKSPACE=/src" CXXFLAGS="-fmacro-prefix-map=$GITHUB_WORKSPACE=/src"
+          # ccache does not follow -fprofile-use/-generate reliably: only a build without a profile goes through it
+          if [ "$PGO_GEN" != true ] && ! compgen -G 'vita/app/pgo/*.gcda' >/dev/null; then
+            export CMAKE_C_COMPILER_LAUNCHER=ccache CMAKE_CXX_COMPILER_LAUNCHER=ccache CCACHE_DIR="$HOME/.cache/ccache" CCACHE_MAXSIZE=500M
+          fi
+          vita/app/build.sh "${args[@]}"
+      - name: Warnings and size
+        if: always()
+        run: |
+          mkdir -p out
+          [ -f build/vita/build.log ] || exit 0
+          cp build/vita/build.log out/
+          grep -h 'warning:' build/vita/build.log | sed "s#$GITHUB_WORKSPACE/##g" | sort | uniq -c > out/warnings.txt || true
+          [ ! -f build/vita/infected ] || arm-vita-eabi-size build/vita/infected > out/size.txt
+          { echo "### AOT VPK"; echo '```'; cat out/size.txt 2>/dev/null; echo "distinct compiler warnings: $(wc -l < out/warnings.txt)"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: The package is complete and names no personal path
+        run: python3 -I vita/scripts/checkvpk_closure.py dist/infected.vpk
+      - name: printf formats newlib does not know
+        run: python3 -I vita/scripts/check_printf_args.py
+      - name: Version of the package
+        run: python3 -I vita/scripts/check_version.py --docs warn --vpk dist/infected.vpk
+      - name: Profile and section order
+        run: |
+          [ "$PGO_GEN" = true ] && exit 0
+          python3 -I vita/scripts/check_pgo.py --pgo-dir vita/app/pgo --log build/vita/build.log --log vita/sysroot/lib/libvitaGL.log \
+              --elf build/vita/infected --nm arm-vita-eabi-nm | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Where the profile's files will be named from
+        if: env.PGO_GEN == 'true'
+        run: |
+          cmd="python3 vita/scripts/unpack_pgo_stream.py pgo.gcda.stream vita/app/pgo --strip-prefix $GITHUB_WORKSPACE/build/vita --strip-prefix $GITHUB_WORKSPACE/vita/build/vitagl-release"
+          echo "$cmd" > out/pgo-unpack.txt
+          { echo "### Profile capture build"; echo "Unpack the console's stream with:"; echo '```'; echo "$cmd"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Collect
+        run: cp dist/infected.vpk out/infected-aot.vpk && cp dist/infected.elf out/infected-aot.elf
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: infected-aot
+          path: out
+          retention-days: 14
+      - name: Release files
+        if: env.PGO_GEN != 'true' && env.DEFINES == ''
+        run: |
+          v="$(python3 -I vita/scripts/check_version.py --print)"
+          mkdir -p rel
+          cp dist/infected.vpk "rel/infected-aot-v$v.vpk"
+          (cd rel && sha256sum "infected-aot-v$v.vpk" > "infected-aot-v$v.vpk.sha256")
+          python3 -I - vita/shaders "rel/Infected-Vita-v$v-ShaderCache-v3.zip" <<'PY'
+          import pathlib, subprocess, sys, tempfile, zipfile
+          src = pathlib.Path(sys.argv[1])
+          with tempfile.TemporaryDirectory() as tmp:
+              tmp = pathlib.Path(tmp)
+              subprocess.run([sys.executable, '-I', 'vita/scripts/pack_shaders.py', '--unpack', str(src / 'shaders.vgxpack'), str(tmp)], check=True)
+              (tmp / 'variants.txt').write_bytes((src / 'variants.txt').read_bytes())
+              with zipfile.ZipFile(sys.argv[2], 'w') as z:       # fixed dates: the same pack gives the same zip
+                  for p in sorted(x for x in tmp.rglob('*') if x.is_file()):
+                      info = zipfile.ZipInfo(p.relative_to(tmp).as_posix(), (2026, 1, 1, 0, 0, 0))
+                      info.compress_type = zipfile.ZIP_DEFLATED
+                      info.external_attr = 0o644 << 16
+                      z.writestr(info, p.read_bytes())
+          PY
+          ls -l rel
+      - uses: actions/upload-artifact@v4
+        if: env.PGO_GEN != 'true' && env.DEFINES == ''
+        with:
+          name: aot-release
+          path: rel
+          retention-days: 14

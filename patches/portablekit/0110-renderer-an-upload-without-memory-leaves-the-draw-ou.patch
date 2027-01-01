@@ -1,0 +1,504 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 12:11:34 -0500
+Subject: [PATCH 110/134] renderer: an upload without memory leaves the draw
+ out, and a change of the sample count keeps the picture
+
+- vitaGL now reports GL_OUT_OF_MEMORY (its patch 0018). Old textures are given back and the upload is tried again; when there is still no
+  memory the draws of that texture are left out, instead of reading freed memory, and it is tried again once a frame. An HD replacement
+  without memory falls back to the original, made anew.
+- target_for() attaches the same colour texture again when only the MSAA sample count changes. It made the target anew, which cleared what
+  had been drawn to black. The first 3D draw is noted before the count is chosen.
+- Tests: uploads refused by the driver, 32 and 16 bit; an HD upload without memory. The census test switches the census on.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ host/gpu/gl/gl_hd_textures.cpp | 16 +++++-
+ host/gpu/gl/gl_hd_textures.hpp |  2 +
+ host/gpu/gl/gl_renderer.cpp    | 89 ++++++++++++++++++++++++-------
+ tests/gl_synthetic_tests.cpp   | 95 ++++++++++++++++++++++++++++++++++
+ tests/hd_live_gl_tests.cpp     | 22 +++++++-
+ tests/stubs/GLES2/gl2.h        |  3 ++
+ 6 files changed, 206 insertions(+), 21 deletions(-)
+
+diff --git a/host/gpu/gl/gl_hd_textures.cpp b/host/gpu/gl/gl_hd_textures.cpp
+index a2a9a4e..34e0ad9 100644
+--- a/host/gpu/gl/gl_hd_textures.cpp
++++ b/host/gpu/gl/gl_hd_textures.cpp
+@@ -532,6 +532,7 @@ bool GlHdTextures::upload_blob(std::uint32_t texture, const HdRecord &record, co
+                          static_cast<GLsizei>(height), 0, GL_RGBA, GL_UNSIGNED_BYTE, decode_.data());
+             gpu_bytes += static_cast<std::uint64_t>(width) * height * 4u;
+         }
++        if (level == 0u && no_memory()) return false;
+ #if defined(__vita__)
+         // vitaGL swizzles a compressed level with an asynchronous sceGxmTransferCopy and grows the buffer for the next level with a
+         // realloc that may move (and free) it: wait for the transfer first, or it lands in freed memory. The wait is for whatever
+@@ -882,6 +883,7 @@ bool GlHdTextures::upload_recoloured(std::uint32_t texture, const std::vector<st
+     if (base_texels > 0u && base_texels <= chain.size()) {
+         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(w), static_cast<GLsizei>(h), 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                      chain.data());
++        if (no_memory()) return false;
+         gpu_bytes = base_texels * 4u;
+         levels = 1u;
+         if (chain.size() > base_texels && (w > 1u || h > 1u)) {
+@@ -901,6 +903,7 @@ bool GlHdTextures::upload_recoloured(std::uint32_t texture, const std::vector<st
+         if (offset + texels > chain.size()) break;
+         glTexImage2D(GL_TEXTURE_2D, static_cast<GLint>(levels), GL_RGBA, static_cast<GLsizei>(w), static_cast<GLsizei>(h), 0,
+                      GL_RGBA, GL_UNSIGNED_BYTE, chain.data() + offset);
++        if (levels == 0u && no_memory()) return false;
+         gpu_bytes += texels * 4u;
+         offset += texels;
+         ++levels;
+@@ -958,6 +961,7 @@ bool GlHdTextures::upload_recoloured_dxt(std::uint32_t texture, const std::vecto
+                          GL_UNSIGNED_BYTE, decode_.data());
+             gpu_bytes += static_cast<std::uint64_t>(w) * h * 4u;
+         }
++        if (level == 0u && no_memory()) return false;
+ #if defined(__vita__)
+         if (!levels_in_place_) {
+             const Clock::time_point wait_start = Clock::now();
+@@ -1113,6 +1117,7 @@ bool GlHdTextures::try_recolour(std::uint32_t texture, const GuestMemory &memory
+ #if defined(__vita__)
+     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(w), static_cast<GLsizei>(h), 0,
+                  GL_RGBA, GL_UNSIGNED_BYTE, level.data());
++    if (no_memory()) return false;
+     gpu_bytes = static_cast<std::uint64_t>(w) * h * 4u;
+     levels = 1u;
+     if (w > 1u || h > 1u) {
+@@ -1128,6 +1133,7 @@ bool GlHdTextures::try_recolour(std::uint32_t texture, const GuestMemory &memory
+     for (;;) {
+         glTexImage2D(GL_TEXTURE_2D, static_cast<GLint>(levels), GL_RGBA, static_cast<GLsizei>(w), static_cast<GLsizei>(h), 0,
+                      GL_RGBA, GL_UNSIGNED_BYTE, level.data());
++        if (levels == 0u && no_memory()) return false;
+         gpu_bytes += static_cast<std::uint64_t>(w) * h * 4u;
+         ++levels;
+         if (w == 1u && h == 1u) break;
+@@ -1363,6 +1369,12 @@ bool GlHdTextures::try_live(std::uint32_t texture, const GuestMemory &memory, co
+     return false;
+ }
+ 
++bool GlHdTextures::no_memory() {
++    if (glGetError() != GL_OUT_OF_MEMORY) return false;
++    storage_lost_ = true;
++    return true;
++}
++
+ bool GlHdTextures::upload(std::uint32_t texture, const GuestMemory &memory, const TextureState &state, HdTextureInfo &info) {
+     const bool was_replaced = info.replaced;
+     const bool completing = info.pending;   // the loader thread was working on this texture's replacement
+@@ -1419,6 +1431,8 @@ bool GlHdTextures::upload(std::uint32_t texture, const GuestMemory &memory, cons
+ 
+     info.recoloured = false;
+     bool replaced = false;
++    storage_lost_ = false;
++    (void)glGetError();   // an older error is not one of the uploads below
+     // The packs hold what the decoder made of a swizzled texture that does not fill its blocks before it read the blocks whole (dot
+     // patterns for the small HUD icons, button glyphs and mission icons): those keep the original.
+     const bool pack_usable = pack_.is_open() && !texture_has_padded_blocks(state);
+@@ -1490,7 +1504,7 @@ bool GlHdTextures::upload(std::uint32_t texture, const GuestMemory &memory, cons
+             }
+         }
+     }
+-    info.respecify = was_replaced && !replaced;
++    info.respecify = (was_replaced || storage_lost_) && !replaced;
+     return replaced;
+ }
+ 
+diff --git a/host/gpu/gl/gl_hd_textures.hpp b/host/gpu/gl/gl_hd_textures.hpp
+index ec93ba6..e07177d 100644
+--- a/host/gpu/gl/gl_hd_textures.hpp
++++ b/host/gpu/gl/gl_hd_textures.hpp
+@@ -129,6 +129,7 @@ private:
+     // The same for a chain kept as DXT (`bytes`: `levels` levels, level 0 first; DXT5 when `alpha`).
+     bool upload_recoloured_dxt(std::uint32_t texture, const std::vector<std::uint8_t> &bytes, std::uint32_t levels, bool alpha,
+                                std::uint32_t width, std::uint32_t height, HdTextureInfo &info);
++    bool no_memory();   // after the upload of a level 0: there was no memory for it (vitaGL has freed the old texels by then)
+     bool admit(std::uint64_t needed_bytes);   // budget check with hysteresis; logs the first refusal
+     // The texture has no pack record: finds its on-device replacement in the persistent cache, or has the loader make it (hd_upscale.hpp), and
+     // uploads it when it is there. True when `texture` now holds the replacement; `info.pending` when it is being made or read.
+@@ -148,6 +149,7 @@ private:
+     std::function<void(std::uint32_t)> bind_;
+     bool s3tc_{true};
+     bool s3tc_known_{};
++    bool storage_lost_{};   // an upload found no memory: the texture has no storage now, so the original must be specified anew
+     bool levels_in_place_{};    // vitaGL reserves a compressed texture's chain (patch 0004): no wait between its levels
+     bool exhausted_{};          // the budget was spent: no replacements until memory is freed
+     bool logged_exhausted_{};
+diff --git a/host/gpu/gl/gl_renderer.cpp b/host/gpu/gl/gl_renderer.cpp
+index 170d480..944b6fd 100644
+--- a/host/gpu/gl/gl_renderer.cpp
++++ b/host/gpu/gl/gl_renderer.cpp
+@@ -402,6 +402,8 @@ struct TextureEntry {
+     std::uint64_t ui_tried{~0ull}; // the frame the pass was last tried in
+     GLenum gl_format{GL_RGBA};
+     GLenum gl_type{GL_UNSIGNED_BYTE};
++    bool upload_failed{};          // no memory for its texels: nothing on the GPU to sample; tried again when it is next used
++    std::uint64_t upload_tried{};  // the frame of the last try (one a frame: each waits for the GPU)
+ };
+ 
+ struct Sampler {
+@@ -1960,11 +1962,23 @@ struct GlRenderer::Impl {
+         }
+         if (target.unusable && frames < target.retry_frame && target.stride == stride && target.psp_width == width && target.scale == scale)
+             return target;
++        // Noted before the sample count is chosen, or the first 3D draw would get the count of a 2D target and the second change it.
++        if (first_draw != nullptr && !first_draw->through && !first_draw->clear_mode) target.has_3d_draws = true;
+         const bool is_presented = has_presented && key == presented;
+         const bool offscreen_2d_feedback = target.has_self_sample_history && !target.has_3d_draws && !is_presented;
+         const int want_msaa = target_takes_msaa(stride, target.scene_twin, width, height, offscreen_2d_feedback) ? desired_target_msaa() : 0;
+-        if (target.fbo == 0u || target.unusable || target.stride != stride || target.psp_width != width || target.scale != scale ||
+-            target.msaa_samples != want_msaa) {
++        const bool same_storage = target.fbo != 0u && !target.unusable && target.stride == stride && target.psp_width == width && target.scale == scale;
++        if (same_storage && target.msaa_samples != want_msaa) {
++            // Only the sample count changes: the same colour texture is attached again, as reattach_target_msaa_all() does between
++            // frames. allocate_target() would clear what has been drawn to black.
++            flush();
++            glBindFramebuffer(GL_FRAMEBUFFER, target.fbo);
++            cache.fbo = target.fbo;
++            glp::attach_color_multisample(target.color, want_msaa);
++            target.msaa_samples = want_msaa;
++            scene_fresh = true;
++        }
++        if (!same_storage) {
+             flush();
+             const bool created = target.fbo == 0u;
+             const std::uint32_t old_w = target.psp_width, old_h = target.psp_height, old_stride = target.stride;
+@@ -2251,6 +2265,37 @@ struct GlRenderer::Impl {
+         return traits;
+     }
+ 
++    std::uint64_t oom_evicted_frame_{~0ull};
++    std::uint32_t oom_logged_{};
++
++    // Runs `upload` (a glTexImage2D of the bound entry). Out of memory: the least recently used textures are given back, once a frame,
++    // and it runs again. False when there is still no memory: the entry then has nothing on the GPU, its draws are left out and
++    // acquire_texture() tries again in a later frame.
++    template <typename Upload>
++    bool upload_or_evict(TextureEntry &entry, Upload &&upload, bool counted) {
++        (void)glGetError();   // an older error is not this upload's
++        upload();
++        entry.upload_failed = glGetError() == GL_OUT_OF_MEMORY;
++        if (!entry.upload_failed) return true;
++        if (oom_evicted_frame_ != frames) {
++            oom_evicted_frame_ = frames;
++            evict_textures(true, &entry);
++            bind_texture(entry.id);
++            upload();
++            entry.upload_failed = glGetError() == GL_OUT_OF_MEMORY;
++            if (!entry.upload_failed) return true;
++        }
++        entry.upload_tried = frames;
++        set_gpu_bytes(entry, 0u, counted);
++        clear_hot_tex_memo();   // an earlier draw of this list may have remembered the entry as good
++        if (oom_logged_ < 16u) {
++            ++oom_logged_;
++            std::cerr << "[gl] no memory for a " << entry.width << "x" << entry.height << " texture (frame " << frames
++                      << "): its draws are left out until there is" << std::endl;
++        }
++        return false;
++    }
++
+     bool decode_into(TextureEntry &entry, const GuestMemory &memory, bool create,
+                      bool interface_draw = false, bool force_32 = false, bool force_respecify = false) {
+         struct Scope {
+@@ -2304,6 +2349,7 @@ struct GlRenderer::Impl {
+             entry.ui_deferred = false;
+             entry.gl_format = GL_RGBA;
+             entry.gl_type = GL_UNSIGNED_BYTE;
++            entry.upload_failed = false;
+             set_gpu_bytes(entry, entry.hd.gpu_bytes, counted);
+             ++st().texture_misses;
+             st().texture_upload_bytes += entry.hd.gpu_bytes;
+@@ -2358,23 +2404,20 @@ struct GlRenderer::Impl {
+                 if (decoded_owner == &entry) decoded_owner = nullptr;
+                 bind_texture(entry.id);
+                 if ((entry.width & 1u) != 0u) glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
++                bool uploaded = true;
+                 if (create) {
+-                    glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(upload_format),
+-                                 static_cast<GLsizei>(entry.width), static_cast<GLsizei>(entry.height),
+-                                 0, upload_format, upload_type, decode_buffer_16.data());
+-                    if (glGetError() == GL_OUT_OF_MEMORY) {
+-                        evict_textures(true, &entry);
+-                        bind_texture(entry.id);
++                    uploaded = upload_or_evict(entry, [&] {
+                         glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(upload_format),
+                                      static_cast<GLsizei>(entry.width), static_cast<GLsizei>(entry.height),
+                                      0, upload_format, upload_type, decode_buffer_16.data());
+-                    }
++                    }, counted);
+                 } else {
+                     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
+                                     static_cast<GLsizei>(entry.width), static_cast<GLsizei>(entry.height),
+                                     upload_format, upload_type, decode_buffer_16.data());
+                 }
+                 if ((entry.width & 1u) != 0u) glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
++                if (!uploaded) return false;
+                 ++st().texture_misses;
+                 st().texture_upload_bytes += static_cast<std::uint64_t>(texels) * 2u;
+                 return true;
+@@ -2395,14 +2438,11 @@ struct GlRenderer::Impl {
+         const std::uint32_t *pixels = ui ? ui_buffer.data() : decode_buffer.data();
+         bind_texture(entry.id);
+         if (create) {
+-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(entry.width * scale), static_cast<GLsizei>(entry.height * scale),
+-                         0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+-            if (glGetError() == GL_OUT_OF_MEMORY) {
+-                evict_textures(true, &entry);
+-                bind_texture(entry.id);
++            const bool uploaded = upload_or_evict(entry, [&] {
+                 glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(entry.width * scale), static_cast<GLsizei>(entry.height * scale),
+                              0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+-            }
++            }, counted);
++            if (!uploaded) return false;
+         } else {
+             glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(entry.width * scale), static_cast<GLsizei>(entry.height * scale),
+                             GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+@@ -2590,12 +2630,15 @@ struct GlRenderer::Impl {
+             entry->ui_candidate = interface_draw && ui_shape_suits(state);
+             entry->ui_tried = frames;
+             glGenTextures(1, &entry->id);
+-            if (!decode_into(*entry, memory, true, interface_draw)) {
++            const bool made = decode_into(*entry, memory, true, interface_draw);
++            if (!made && !entry->upload_failed) {
++                if (cache.texture == entry->id) cache.texture = ~0u;
++                forget_sampler(entry->id);
+                 glDeleteTextures(1, &entry->id);
+                 return nullptr;
+             }
+             hash_all(data, bytes, entry->phase_hash);
+-            if (!entry->hd.replaced && entry->gl_type == GL_UNSIGNED_BYTE) decoded_owner = entry.get();   // decode_buffer holds this texture's texels (not when HD or 16-bit was uploaded)
++            if (made && !entry->hd.replaced && entry->gl_type == GL_UNSIGNED_BYTE) decoded_owner = entry.get();   // decode_buffer holds this texture's texels (not when HD or 16-bit was uploaded)
+             entry->created = entry->last_check = entry->last_used = frames;
+             entry->list_serial = list_serial;
+             entry->uses = 1u;
+@@ -2603,12 +2646,21 @@ struct GlRenderer::Impl {
+             TextureEntry *raw = entry.get();
+             textures.emplace(key, std::move(entry));
+             front = TextureFront{key, raw, fp};
+-            return raw;
++            return made ? raw : nullptr;   // without memory it is kept as a texture to try again, once a frame
+         }
+         TextureEntry &entry = *known;
+         ++st().texture_hits;
+         entry.last_used = frames;
+         ++entry.uses;
++        if (entry.upload_failed) {   // there was no memory for it: once a frame, try again
++            if (entry.upload_tried == frames) return nullptr;
++            flush();
++            if (!decode_into(entry, memory, false, interface_draw, false, true)) return nullptr;
++            entry.mip_levels = 1u;
++            entry.mips_tried = false;
++            if (entry.gl_type == GL_UNSIGNED_BYTE) entry.traits_known = false;
++            decoded_owner = !entry.hd.replaced && entry.gl_type == GL_UNSIGNED_BYTE ? &entry : nullptr;
++        }
+         // Its MMPX pass was put off by the frame's time budget, the original drawn meanwhile: once a frame, try again.
+         if (entry.ui_deferred && entry.ui_tried != frames) {
+             entry.ui_tried = frames;
+@@ -5439,6 +5491,7 @@ struct GlRenderer::Impl {
+         out.id = entry->id;
+         out.entry = entry;
+         if (!call.through && (opt.smooth || opt.mips)) note_3d_use(*entry, call, memory);
++        if (entry->upload_failed) return false;   // note_3d_use made it anew for its mips and found no memory
+         out.hd_mips = entry->hd.replaced ? std::max<std::uint8_t>(entry->hd.mips, 1u) : 0u;
+         if (hd.dumping()) hd.note_draw(entry->hd, call);  // texture dump metadata only
+         if (call.through) {
+diff --git a/tests/gl_synthetic_tests.cpp b/tests/gl_synthetic_tests.cpp
+index 5ad77f0..0771404 100644
+--- a/tests/gl_synthetic_tests.cpp
++++ b/tests/gl_synthetic_tests.cpp
+@@ -9,12 +9,43 @@
+ #include "psprecomp/guest_memory.hpp"
+ #include "settings/port_settings.hpp"
+ 
++#include <GLES2/gl2.h>
++#include <dlfcn.h>
++
+ #include <cstdio>
+ #include <cstring>
+ #include <memory>
+ #include <string>
+ #include <vector>
+ 
++// The driver's texture upload with a switch: the next `g_uploads_refused` uploads that carry texels find no memory, as vitaGL says it.
++namespace {
++int g_uploads_refused = 0, g_uploads = 0;
++GLenum g_injected_error = GL_NO_ERROR;
++}
++extern "C" void glTexImage2D(GLenum target, GLint level, GLint internal, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type,
++                             const void *pixels) {
++    static const auto real = reinterpret_cast<decltype(&glTexImage2D)>(dlsym(RTLD_NEXT, "glTexImage2D"));
++    if (pixels != nullptr && level == 0 && width == 32 && height == 32) {
++        ++g_uploads;
++        if (g_uploads_refused > 0) {
++            --g_uploads_refused;
++            g_injected_error = GL_OUT_OF_MEMORY;
++            return;
++        }
++    }
++    real(target, level, internal, width, height, border, format, type, pixels);
++}
++extern "C" GLenum glGetError() {
++    static const auto real = reinterpret_cast<decltype(&glGetError)>(dlsym(RTLD_NEXT, "glGetError"));
++    if (g_injected_error != GL_NO_ERROR) {
++        const GLenum error = g_injected_error;
++        g_injected_error = GL_NO_ERROR;
++        return error;
++    }
++    return real();
++}
++
+ // renderer.cpp (the window title from the build label) is not part of this test.
+ namespace portablekit::gpu {
+ std::string default_window_title() { return "synthetic"; }
+@@ -78,6 +109,7 @@ Result run(bool blend_elide, bool precreate) {
+     settings.blend_elide = blend_elide;
+     settings.target_precreate = precreate;
+     settings.through_depth = true;
++    settings.alpha_census = true;   // off by default: it costs vertex work, and only this test looks at it
+     renderer.set_settings(settings);
+     std::string error;
+     if (!renderer.initialize(RendererConfig{}, error)) {
+@@ -198,6 +230,67 @@ static bool masked_sprite_clears() {
+     return read() && pixel(21, 4) == 0xFF00FF00u && pixel(19, 4) == 0x660000FFu;
+ }
+ 
++// A 32x32 texture whose upload finds no memory: one refusal is healed by giving old textures back; two leave the draw out (never drawn with
++// whatever the GPU finds there), without another try in the same frame; the next frame draws it.
++static bool upload_without_memory(TextureFormat format) {
++    portablekit::port::settings().set(portablekit::port::Key::GfxHdTextures, "off");   // no replacement may come in between
++    GlRenderer renderer;
++    auto opts = renderer.settings();
++    opts.display_scale = 1;
++    opts.use_port_options = false;
++    opts.ui_upscale = false;   // (it would upload 64x64)
++    renderer.set_settings(opts);
++    std::string error;
++    if (!renderer.initialize(RendererConfig{}, error)) return false;
++    GuestMemory memory(32u << 20);
++    constexpr std::uint32_t kTexture = 0x08A00000u;
++    for (std::uint32_t i = 0; i < 32u * 32u * (format == TextureFormat::Rgba8888 ? 4u : 2u); i += 4u) memory.store32(kTexture + i, 0xFFFFFFFFu);
++    DrawCall draw = rect(0, 0, 32, 32, 0xFFFFFFFFu, 200.0f, false, true);
++    draw.texture.enabled = true;
++    draw.texture.address = kTexture;
++    draw.texture.buffer_width = draw.texture.width = draw.texture.height = 32;
++    draw.texture.format = format;
++    draw.texture.function = 3u;   // replace
++    draw.texture.wrap_s = draw.texture.wrap_t = 1u;
++    draw.vertices[0].texcoord = {0.0f, 0.0f};
++    draw.vertices[1].texcoord = {32.0f, 32.0f};
++    // Red, then the texture over it (twice); what the middle of it shows.
++    const auto frame = [&] {
++        renderer.begin_display_list();
++        renderer.submit(rect(0, 0, 480, 272, 0xFF0000FFu, 100.0f, false, true), memory);
++        renderer.submit(draw, memory);
++        renderer.submit(draw, memory);
++        renderer.flush();
++        std::vector<std::uint8_t> px;
++        std::uint32_t w = 0, h = 0, v = 0;
++        if (!renderer.read_target(kDisplay, px, w, h)) return 0u;
++        std::memcpy(&v, px.data() + 4u * (w * 16u + 16u), 4);
++        renderer.present(kDisplay);
++        return v & 0x00FFFFFFu;
++    };
++    constexpr std::uint32_t kRed = 0x0000FFu, kWhite = 0xFFFFFFu;
++    bool ok = true;
++    const auto expect = [&](std::uint32_t got, std::uint32_t want, const char *what) {
++        if (got == want) return;
++        std::printf("     %s: %06x, expected %06x\n", what, got, want);
++        ok = false;
++    };
++    g_uploads = 0;
++    g_uploads_refused = 1000;
++    expect(frame(), kRed, "no memory: the draw is left out");
++    const int tried = g_uploads;
++    g_uploads_refused = 1;
++    expect(frame(), kWhite, "the next frame, one refusal: old textures are given back and it is drawn");
++    g_uploads_refused = 0;
++    expect(frame(), kWhite, "and it stays");
++    if (tried != 2) {
++        std::printf("     %d tries in one frame\n", tried);
++        ok = false;
++    }
++    g_injected_error = GL_NO_ERROR;
++    return ok;
++}
++
+ int main(int argc, char** argv) {
+     check(masked_sprite_clears(),
+           "persistent target: exact multi-sprite/scissor coverage, RGBA preservation, separate depth values and single clear");
+@@ -224,6 +317,8 @@ int main(int argc, char** argv) {
+     GlStats failed;
+     check(failing_target_is_skipped(failed), "a target that cannot be made: nothing is presented, nothing crashes");
+     check(failed.target_failures >= 1u && failed.skipped_draws >= 2u, "... the failure is counted and both draws are skipped");
++    check(upload_without_memory(TextureFormat::Rgba8888), "no memory for a 32-bit texture: left out, then drawn");
++    check(upload_without_memory(TextureFormat::Rgba5650), "no memory for a 16-bit texture: left out, then drawn");
+     std::printf("%s\n", g_failures == 0 ? "all passed" : "FAILED");
+     return g_failures == 0 ? 0 : 1;
+ }
+diff --git a/tests/hd_live_gl_tests.cpp b/tests/hd_live_gl_tests.cpp
+index 47f6cd7..4e67a78 100644
+--- a/tests/hd_live_gl_tests.cpp
++++ b/tests/hd_live_gl_tests.cpp
+@@ -27,12 +27,19 @@ struct Call {
+     unsigned format;
+ };
+ std::vector<Call> g_calls;
++bool g_no_memory = false;       // level 0 finds no memory, as vitaGL reports it
++GLenum g_error = GL_NO_ERROR;
++void upload(const Call &call) {
++    g_calls.push_back(call);
++    if (g_no_memory && call.level == 0) g_error = GL_OUT_OF_MEMORY;
++}
+ }
+ extern "C" {
+ void glBindTexture(GLenum, GLuint) {}
+-void glTexImage2D(GLenum, GLint level, GLint, GLsizei w, GLsizei h, GLint, GLenum, GLenum, const void *) { g_calls.push_back({false, level, w, h, 0u}); }
+-void glCompressedTexImage2D(GLenum, GLint level, GLenum fmt, GLsizei w, GLsizei h, GLint, GLsizei, const void *) { g_calls.push_back({true, level, w, h, fmt}); }
++void glTexImage2D(GLenum, GLint level, GLint, GLsizei w, GLsizei h, GLint, GLenum, GLenum, const void *) { upload({false, level, w, h, 0u}); }
++void glCompressedTexImage2D(GLenum, GLint level, GLenum fmt, GLsizei w, GLsizei h, GLint, GLsizei, const void *) { upload({true, level, w, h, fmt}); }
+ void glGenerateMipmap(GLenum) {}
++GLenum glGetError(void) { const GLenum e = g_error; g_error = GL_NO_ERROR; return e; }
+ const GLubyte *glGetString(GLenum) { return reinterpret_cast<const GLubyte *>("GL_EXT_texture_compression_s3tc"); }
+ void glDisable(GLenum) {}
+ void glFramebufferTexture2D(GLenum, GLenum, GLenum, GLuint, GLint) {}
+@@ -234,6 +241,17 @@ int main() {
+         check(hd.upload(1, memory, state, info) && info.replaced && !info.pending, "HD_ASYNC=0: made and uploaded on the spot");
+         check(hd.stats().live_persisted == 0u && hd.stats().live_unconfirmed == 1u, "... and not kept on its first sight");
+         check(hd.upload(1, memory, state, info) && hd.stats().live_persisted == 1u, "... kept on the second (the same identity at its slot again)");
++
++        // No memory for the replacement: its storage is gone, so the original must be specified anew, and nothing counts as resident.
++        g_no_memory = true;
++        g_calls.clear();
++        check(!hd.upload(1, memory, state, info) && !info.replaced && info.respecify, "no memory: not replaced, the original is specified anew");
++        check(g_calls.size() == 1u && hd.resident_bytes() == 0u, "... no further level is sent, nothing is resident");
++        HdTextureInfo first_sight;
++        check(!hd.upload(2, memory, state, first_sight) && first_sight.respecify, "... also for a texture that never held a replacement");
++        g_no_memory = false;
++        g_error = GL_OUT_OF_MEMORY;   // left by something else
++        check(hd.upload(1, memory, state, info) && info.replaced, "with memory again it is replaced, whatever error was lying around");
+     }
+ 
+     {   // the wrap modes are part of what a built texture is kept under
+diff --git a/tests/stubs/GLES2/gl2.h b/tests/stubs/GLES2/gl2.h
+index a5872a0..5f8d11d 100644
+--- a/tests/stubs/GLES2/gl2.h
++++ b/tests/stubs/GLES2/gl2.h
+@@ -17,6 +17,8 @@ typedef unsigned char GLubyte;
+ #define GL_DITHER 0x0BD0
+ #define GL_FRAMEBUFFER 0x8D40
+ #define GL_COLOR_ATTACHMENT0 0x8CE0
++#define GL_NO_ERROR 0
++#define GL_OUT_OF_MEMORY 0x0505
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+@@ -24,6 +26,7 @@ void glBindTexture(GLenum target, GLuint texture);
+ void glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, const void *pixels);
+ void glCompressedTexImage2D(GLenum target, GLint level, GLenum internalformat, GLsizei width, GLsizei height, GLint border, GLsizei image_size, const void *data);
+ void glGenerateMipmap(GLenum target);
++GLenum glGetError(void);
+ const GLubyte *glGetString(GLenum name);
+ void glDisable(GLenum cap);
+ void glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level);

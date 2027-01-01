@@ -1,45 +1,48 @@
-Infected for PS Vita - Version 2.0 (60 FPS + 2x HW MSAA + Twin-Stick)
-======================================================================
+Infected for PS Vita - Version 2.2
+=================================
 
-Thanks for trying the native PS Vita port of Infected! It compiles the
-game directly to native ARMv7 + NEON code (no emulator) and runs at up
-to 60 fps at full 960x544 with 2x Hardware MSAA, HD 2x textures, and
-true Modern Twin-Stick shooter controls across all 4 Vita CPU cores.
+The PSP game Infected, running natively on the PS Vita at full 960x544, with
+twin-stick controls. It is not an emulator. You bring your own disc image.
 
 
-Two ways to install (both use your own Infected .iso)
------------------------------------------------------
-You need a Vita or PS TV with HENkaku or Enso, VitaShell, and your own
-US Infected disc image (ULUS-10054, 1.02, .iso — CSO/PBP unsupported).
+What you need
+-------------
+- A PS Vita or PS TV with HENkaku or Enso, and VitaShell.
+- Settings > HENkaku Settings > Enable Unsafe Homebrew: ON.
+- Your own US Infected disc image (ULUS-10054, 1.02) as an .iso file.
+  CSO and PBP do not work.
 
-OPTION 1 — PC-Built Native VPK (58.8 fps avg, zero extra plugins)
-  1. Open CBOC Vita Installer (v2.0+) on Windows, macOS, or Linux:
-     https://github.com/CBOC-Vita-Lab/vita-installer/releases/latest
-     (or use the standalone infected-build CLI: infected-build Infected.iso)
-  2. Open VitaShell on your Vita and press SELECT.
-  3. Pick Infected, select your .iso, and press Install -> Allow.
-     Builds with real-Vita GCC 15 PGO + LTO + 169 harvested shaders and
-     sends everything to your Vita automatically.
-  4. Launch the Infected bubble on the LiveArea home screen.
 
-OPTION 2 — Zero-PC Vita-Only AOT VPK (55.0 fps avg / 60.0 fps peak)
-  No PC build required — the 3.6 MiB VPK contains zero game code and
-  compiles BOOT.BIN directly on your PS Vita!
-  1. Install kubridge.skprx to ur0:tai/kubridge.skprx, add it under
-     *KERNEL in ur0:tai/config.txt, and reboot your Vita.
-  2. Install infected-aot.vpk in VitaShell.
-  3. Copy your Infected.iso to ux0:data/infected/Infected.iso.
-  4. Launch the Infected bubble. First boot compiles in ~10.8 seconds;
-     every boot after reloads from disk cache in 1.00 second!
+Two ways to install
+-------------------
+1. BUILT ON YOUR PC
+   No kernel plugin needed.
+   a. Open CBOC Vita Installer on Windows, macOS or Linux:
+      https://github.com/CBOC-Vita-Lab/vita-installer/releases/latest
+      (or run the command line tool: infected-build Infected.iso)
+   b. Open VitaShell on your Vita and press SELECT.
+   c. Pick Infected, select your .iso, press Install, then Allow.
+   d. Start Infected from the home screen.
+
+2. ON THE VITA ONLY
+   Needs kubridge.skprx v0.3.1 or newer.
+   a. Copy kubridge.skprx to ur0:tai/, add ur0:tai/kubridge.skprx under
+      *KERNEL in ur0:tai/config.txt, and reboot.
+   b. Install infected-aot-v2.2.vpk in VitaShell.
+   c. Copy your disc image to ux0:data/infected/Infected.iso.
+   d. Start Infected. The first start takes longer; let it finish.
 
 
 While you play
 --------------
-- Move: Left stick | 360 camera: Right stick (Modern Twin-Stick default)
-- Fire: R (with Auto-Fire option) | Lock-on & strafe: L
-- Viral gun: Square | Weapon swap: Rear Touch (or L2/R2 on PS TV)
+(The buttons changed in 2.2.)
+- Left stick: move        Right stick: aim
+- R: primary gun          L: viral gun          (pad: R2, L2)
+- Rear touch upper right: lock on               (pad: R1)
+- Rear touch upper left:  speed boost           (pad: L1 or L3)
+- Tap SELECT: map         START: pause
 - Settings menu: hold SELECT + START, or tap the top-right corner
-- Clean exit: hold START + SELECT + L + R for one second
+- Leave the game: hold START + SELECT + L + R for about a second
 
 
 More information
@@ -47,6 +50,6 @@ More information
 Install details ......... INSTALL.md
 Every setting ........... SETTINGS.md
 Controls ................ CONTROLS.md
-Sharper textures ........ HD-TEXTURES.md (optional 2x / 4x packs)
-Hardware benchmarks ..... docs/STATUS.md
+What is new ............. CHANGELOG.md
+Sharper textures ........ HD-TEXTURES.md (optional)
 Known issues ............ KNOWN-ISSUES.md

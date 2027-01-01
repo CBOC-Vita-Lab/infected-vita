@@ -1,8 +1,24 @@
 # Status
 
-What runs, where it was verified on real retail PS Vita hardware, and what remains open. Dates are 2026. All console numbers come directly from the game's own `log.txt` (`[stat]`, `[play]`, `[vgl]`, `[mem-fast]`, and `[controls]` lines) with zero estimation.
+What runs, where it was verified on real retail PS Vita hardware, and what remains open. Dates are 2026 unless a year is given. All console numbers come directly from the game's own `log.txt` (`[stat]`, `[play]`, `[vgl]`, `[mem-fast]`, and `[controls]` lines).
 
-## In One Paragraph
+## Version 2.2
+
+| What | State |
+| --- | --- |
+| Mission 1, combat, 500 MHz with the fourth core | 56.6 fps (61 s of automatic play, 29 December) |
+| Mission 2, combat, same console | 57.0 fps over 55 s (the released code, 1 January 2027); 56.4 and 55.9 fps in two runs of 43 s before the last fix. The first 2.2 test build on the same scene: 38.7 fps |
+| Mission 2, combat, without the fourth core (`core3=0`) | 49.0 fps over 51 s (the released code, 1 January 2027) |
+| Longest run on the console | 357 s in mission 2: 52.6 fps on average over 305 s of combat, no crash, 8 screenshots right |
+| Start time | about 3 s to the game; about 25 s for the first start after installing or updating |
+| Check of the remembered drawing state (`gl_memo_verify=1`) | 2.08 million draws compared on the console, 0 differences |
+| Controls, sleep and resume, screen dimming, PC-built package | not yet verified by hand on a console |
+
+A 2.2 run of 21 December is not used as a result: it loaded compiled code left in the cache by an earlier build.
+Technical changes: [CHANGES-2.2.md](CHANGES-2.2.md). Everything below was measured on **2.1 or earlier** and is labelled so.
+
+## Version 2.1 in one paragraph
+
 
 Version 2.1 runs natively on a retail PS Vita at full **`960×544` + `2× Hardware MSAA` + smooth `GL_LINEAR` + HD `2×` textures** across all **4 CPU cores** with **true Modern Twin-Stick controls**, **real-Vita GCC 15 PGO + `order.ld` across both the app/PortableKit runtime and `libvitaGL.a` (58 `.gcda` units)**, and **264 hardware-harvested precompiled shaders** (`shaders.vgxpack`, covering `284 / 284` FP16 variants plus FXAA, sharpen, deband, and overlay with **0 runtime shader compiles**):
 - **Warm boot drops 44%** vs v2.0 (`4.72 s -> 2.63 s`; AOT cache reload `1,001 ms -> 696 ms`, lazy `SceShaccCg` skipped completely).
@@ -16,7 +32,7 @@ All **9 / 9** v2.1 real-hardware verification runs (including brand-new fresh-in
 
 ## Version 2.1 on Real Hardware (PS Vita, December 2026)
 
-Measured on retail PS Vita hardware with the final shipped `dist/2.1-ready/infected-aot-v2.1.vpk` (`4.3 MiB`, GCC 15 PGO across 58 TUs including `libvitaGL.a`, `order.ld`, 264-shader `shaders.vgxpack`, loose disk `shader_cache/v3/` cleared before testing to prove `0` shader compiles):
+Measured on retail PS Vita hardware with the final shipped `infected-aot-v2.1.vpk` (`4.3 MiB`, GCC 15 PGO across 58 TUs including `libvitaGL.a`, `order.ld`, 264-shader `shaders.vgxpack`, loose disk `shader_cache/v3/` cleared before testing to prove `0` shader compiles):
 
 | Scenario | Clocks / Cores | Settings (`960×544`, HD `2×`) | Avg FPS | Peak FPS | Guest ms/f | Shaders Compiled | Arena Fallbacks | Free `USER_RW` | Crashes (`psp2core`) |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -65,7 +81,7 @@ All measurements at **`960×544` native, `2× Hardware MSAA`, `GL_LINEAR` smooth
 
 ### Build, Offline & Hardware Release Gates (December 2026 — v2.1 Release)
 
-* **`INFECTED_AOT_ONLY=ON` final production VPK (`dist/2.1-ready/infected-aot-v2.1.vpk`):** Builds `4.3 MiB` (`4,458,112 B`) VPK (SHA-256 `650c50aa0b1b0dda1d7e8812279e5e0560775e3a70a37b769ae19b65b058abd7`, `APP_VER 02.10`, `14` entries, `module/infected_core3.skprx`, `shader_cache/shaders.vgxpack` with `264` verified shaders covering `284/284` FP16 variants + post passes, `shader_cache/variants.txt`, `aot_profile.txt`, GCC 15 PGO across `58` real-Vita `.gcda` units including `libvitaGL.a`, `order.ld` hot-runtime pinning, and Direct FBO 0 `msaa2` fresh-install default). Passes `checkvpk_closure.py`, `pack_shaders.py --verify`, zero defined static `g_lean_entry`, zero weak undefined `pthread_*` functions, **0 VFP/NEON instructions** across all 12 `__wrap___aeabi_*` Thumb-2 wrappers and pure-int `aot_hook_{memcpy,memset,strcpy}`, and **60 NEON `veor` instructions** in linked `_glDrawElements_CustomShadersIMPL`.
+* **`INFECTED_AOT_ONLY=ON` final production VPK (`infected-aot-v2.1.vpk`):** Builds `4.3 MiB` (`4,458,112 B`) VPK (SHA-256 `650c50aa0b1b0dda1d7e8812279e5e0560775e3a70a37b769ae19b65b058abd7`, `APP_VER 02.10`, `14` entries, `module/infected_core3.skprx`, `shader_cache/shaders.vgxpack` with `264` verified shaders covering `284/284` FP16 variants + post passes, `shader_cache/variants.txt`, `aot_profile.txt`, GCC 15 PGO across `58` real-Vita `.gcda` units including `libvitaGL.a`, `order.ld` hot-runtime pinning, and Direct FBO 0 `msaa2` fresh-install default). Passes `checkvpk_closure.py`, `pack_shaders.py --verify`, zero defined static `g_lean_entry`, zero weak undefined `pthread_*` functions, **0 VFP/NEON instructions** across all 12 `__wrap___aeabi_*` Thumb-2 wrappers and pure-int `aot_hook_{memcpy,memset,strcpy}`, and **60 NEON `veor` instructions** in linked `_glDrawElements_CustomShadersIMPL`.
 * **`INFECTED_AOT_ONLY=OFF` default static-recomp build:** Builds cleanly, passes `checkvpk_closure.py`, and links with **zero `kubridge` symbols** and **zero weak undefined `pthread_*` functions**.
 * **PortableKit & `vitaGL` patch replay:** `scripts/get-portablekit.sh` replays all **103 patches** cleanly on upstream `33800c4060c53f3233e08f8ab2cc4590a0872063` to exact tree `8089ed9ba8f592616104da31f3d9ec4a4ea59c84`; all **15 `vitaGL` patches** (`vitagl-0001`..`0015`) apply cleanly on `e119b3ec` and build `vita/sysroot/lib/libvitaGL.a` (rebuilt with `VGL_PGO=USE`).
 * **PortableKit Host CTest (`PORTABLEKIT_ARM_AOT=ON`):** **63 / 63 runnable tests pass (100%)**, plus **5 / 5 ASan+UBSan** concurrency/cache/settings tests (`split_renderer`, `iso_cache`, `fast_loading`, `port_settings`, `settings_smoke`), **3,022 / 3,022** default 3D shader output hashes preserved identically, and bit-exact SAS voice batching.

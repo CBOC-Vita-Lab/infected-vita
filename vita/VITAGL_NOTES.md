@@ -515,3 +515,42 @@ Pin: `e119b3ec158067725659a25b650ebb8f537d1e8f`. Upstream added `fbb190f` (leak 
 (warnings when a dummy function is called) and `e119b3e` (`HAVE_ACCURATE_MSAA`, off in our build). The shader cache is untouched. Our four
 patches apply with small offsets; 0003 additionally covers the second `setup_frag_program` variant that `HAVE_ACCURATE_MSAA` introduced.
 **UNVERIFIED** on hardware until the first console run.
+
+## 16. Patches 0017 and 0018 (28 Dec 2026)
+
+| Patch | What it does |
+| --- | --- |
+| 0017 `purge-list-race` | The list `mark_as_dirty()` fills is moved on by the GL thread itself, no longer by the garbage collector thread, with 7 lists and at most 3 collections queued. Before, a collector that was held up and then ran several times in a row freed the list still being filled, while the GPU was reading it. A free is as late as before (three swaps). |
+| 0018 `linear-repeat-and-upload-oom` | Patch 0016 clamped every linear texture; now only those with a side that is no power of two (the GPU repeats the others, as up to 2.1.1). A texture upload without memory sets `GL_OUT_OF_MEMORY` in release builds too and leaves the texture uninitialised; the renderer gives old textures back and tries again. |
+
+Known and left as it is: when an allocation in the middle of a draw runs dry, `glFinish()` ends the scene and that one draw is lost (gxm refuses
+it outside a scene). Beginning the scene again there would let the draw run with vertex data that the forced collections may have freed.
+**UNVERIFIED** on hardware.
+
+## 17. Patch 0019 and the overlay without a shader compiler (28 Dec 2026)
+
+vitaGL makes the shaders of the fixed-function pipeline from Cg text with `libshacccg.suprx` and keeps them in `ux0:data/shader_cache/v31`.
+They are in no `shaders.vgxpack`. When one could not be made, the first draw was left out (patch 0014), but `ffp_mask` already said
+"built": the second draw went on with NULL programs and crashed.
+
+| Patch | What it does |
+| --- | --- |
+| 0019 `ffp-draw-without-shader` | A failed shader resets the remembered state, so every such draw is left out and sets `GL_INVALID_OPERATION`; one line goes to `sceClibPrintf`. `glEnd()` checks too, and a cached shader without memory to load it counts as failed. |
+
+The only fixed-function draw of the application was the overlay quad in `platform/vita/gl_vita.cpp` (loading, status and error screens). It now
+uses the renderer's blit program, which is in the pack, with a vertex array object of its own. When that program cannot be made either,
+the overlay is drawn by the CPU (`overlay=cpu`). `check_shader_pack.sh` checks the blit, overlay, FXAA and sharpen programs beside the variants.
+**UNVERIFIED** on hardware.
+
+## 18. Patch 0020 and the uniform history (29 Dec 2026)
+
+| Patch | What it does |
+| --- | --- |
+| 0020 `mapped-triangles` | `vglDrawMappedTriangles(count, vertices, indices)`: a triangle list from GPU-visible memory through the bound vertex array, in one call instead of two `vglBufferData()` and a `glDrawElements()`. Anything it does not know (several streams, a sampler object, a layout seen for the first time) goes to those three. `gl_mapped_draw=0` switches the renderer back. |
+
+Checked with vitaGL's own code built by the Vita compiler against a GXM that records its calls, run with qemu-arm: 16 random sequences of 40,000
+draws with changing programs, vertex arrays, textures, uniforms, blending and scenes give the same calls with the same arguments in the same order.
+
+`gl_unihist` (0011, 0016) is off now. The execution profile captured in mission 1 (`vita/app/pgo`) counts it: 7 % of the vertex uniform blocks and 2.5 % of
+the fragment blocks were found in the history; each of the others was hashed, looked up and copied twice. The other cache, which sets the
+block of the last draw of the same program again, hits 66 % of the fragment blocks and stays on. **UNVERIFIED** on hardware: the time it saves.

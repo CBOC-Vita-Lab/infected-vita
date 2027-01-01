@@ -17,6 +17,10 @@ You need no SDK, no compiler, no Python and no terminal.
   space and 1.5 GB of memory for each compiler process it runs (it chooses how many from the free memory); macOS needs version 10.13 or newer on an Intel Mac and 11 or newer on an Apple silicon Mac.
   How it works and how the kit is made: [`builder/README.md`](../builder/README.md).
 
+On a Mac, if macOS blocks a downloaded file: **System Settings > Privacy & Security > Open Anyway**.
+
+A package built this way carries the precompiled shaders of `vita/shaders`, so `libshacccg.suprx` is optional.
+
 Both build the same package as the manual way below, from the same source, with the same compiler, and every system makes the byte-identical game.
 The rest of this page is the manual route, **for developers**: it builds everything yourself, which you want when you change the source.
 
@@ -160,6 +164,23 @@ the licences of the networks and how the packs are used. It builds a small tool 
 | `LEAN_LIB is not set` | `build.sh` needs `--lean-lib FILE` (section 4). |
 | a missing `libvitaGL.a`, `libavcodec.a` ... in the sysroot | Run `vita/scripts/build-sysroot.sh` (section 2) with the same `VITASDK`. |
 | The Vita says the ISO is not the one the build was generated from | The ISO on the Vita is a different version from the one in section 3. |
+
+## Host tests (no Vita needed)
+
+Some of the app's logic is header-only or platform-free and runs on the PC. Each test file's first lines give its exact command.
+
+| Test in `vita/selftest/` | Covers |
+| --- | --- |
+| `t_pad_layout_host.cpp` | button mapping, hold to fire, rear lock-on release, quit chord |
+| `t_aim_host.cpp` | aim curve, pitch hold and re-centring, yaw lag |
+| `t_power_events_host.cpp` | suspend and resume notifications |
+| `t_boot_guard_host.cpp` | when Safe Mode starts |
+
+For example:
+
+```sh
+g++ -O2 -std=c++17 -Wall -Wextra vita/selftest/t_aim_host.cpp -o /tmp/t_aim_host && /tmp/t_aim_host
+```
 
 ## What is not covered here
 

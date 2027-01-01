@@ -1,5 +1,37 @@
 # What's New
 
+## Version 2.2 — January 1, 2027
+
+**Fire both guns from the shoulder buttons, and get a steadier, more dependable game.**
+
+### What you will notice
+
+- **The buttons have changed.** **R** fires the primary gun and **L** now fires the viral gun. Hold either to keep shooting.
+- **Lock-on moved to the back of the Vita:** touch the upper right of the rear pad. The upper left gives a speed boost.
+  With **Rear touch actions** off there is no lock-on button; choose the **Classic** layout if you want it on a button.
+- **DualShock and PS TV:** R2 primary gun, L2 viral gun, R1 lock-on, L1 or L3 boost.
+- Prefer the guns the other way round? **Swap triggers** now works on the handheld too. If you had turned it on before, check it:
+  it now swaps **R** and **L**.
+- **Camera:** looking left or right no longer drags the view up or down. A look up or down stays while you stand still, and
+  drifts back to level only while you walk.
+- A finger resting on the rear pad with nothing to lock on to no longer takes the right stick away.
+- **The screen stays on** in missions and movies, and may dim in menus and pause.
+- Fire, explosions and particles no longer blink out for single frames, and repeating textures (roads, walls) are drawn properly.
+- The loading screen no longer crashes on a Vita without `libshacccg.suprx`.
+- The package built on your PC now has the shaders built in as well, so `libshacccg.suprx` is optional for both packages.
+- Fixes for sleep and resume, for other picture glitches and for possible crashes.
+- The `ShaderCache` ZIP among the downloads is optional. Both packages already have what is in it.
+
+**Updating:** install the new version over the old one. Your saves and settings are kept. If you use the on-Vita version, the
+first start after updating takes about 25 seconds, because the game is prepared again.
+
+**Speed:** all four processor cores now share the drawing work. In combat at 500 MHz it runs at
+about 57 frames a second in mission 1 and 53 to 56 in mission 2, the busier one (39 before this work). The game starts in about 3 seconds.
+
+Technical changes: [docs/CHANGES-2.2.md](https://github.com/CBOC-Vita-Lab/infected-vita/blob/main/docs/CHANGES-2.2.md).
+
+---
+
 ## Version 2.1.1 — Controls, Shooting & Camera Pitch Hotfix (December 2026)
 
 **Fixes semi-auto shooting on `R` and `Cross`, fixes Right Stick vertical camera pitch & yaw-lag tightening, and hardens PS Vita handheld/virtual-pad port selection — hardware-verified in live Mission 1 gameplay on PS Vita with all `264` pre-compiled shaders (`0` runtime compiles).**
@@ -22,7 +54,7 @@
 
 **Controls reliability fixes, 44% faster warm boots, zero-fallback arena & crash elimination, full real-Vita GCC 15 PGO across the app/PortableKit/`vitaGL`, 264 harvested shaders (`0` runtime compiles), and verified Stock-Vita (`444 MHz`, no Core 3) & Heavy Horde `200%` stability (`9/9` hardware runs, `psp2core delta = 0`).**
 
-### Real-Vita Hardware Highlights (`dist/2.1-ready/infected-aot-v2.1.vpk`)
+### Real-Vita Hardware Highlights (`infected-aot-v2.1.vpk`)
 - **Warm Boot Cut by 44% (`4.72 s -> 2.63 s`):** Direct `USER_RW` AOT reload (`1,001 ms -> 696 ms`), lazy `SceShaccCg` (`libshacccg.suprx` skipped completely on warm boots), pre-baked `boot_plate.bin`, and `264`-shader `VGXPACK1` (`142 ms` RAM load).
 - **264 Harvested Shaders (`0` Runtime Compiles) & Direct FBO 0 `2× Hardware MSAA` Default:** Covers `284 / 284` FP16 variants in `variants.txt` (vertex-lit, pixel-lit `LIGHT_PIXEL`, bicubic `sharp`, edge-adaptive `edge`, `skin4`/`skin8`) plus `fxaa`, `sharpen`, `deband`, and `overlay` — verified with loose disk `shader_cache/v3/` cleared. Fresh installs now default `gfx.antialiasing` to **`msaa2`** (with one-time `aa_msaa2.done` migration from untouched `auto`) so players immediately get 1-scene Direct FBO 0 `2× Hardware MSAA` (`54–59 fps`) without an extra offscreen FBO resolve pass.
 - **Full Real-Vita GCC 15 PGO + `order.ld` (`58` `.gcda` Units):** Profiled on real PS Vita hardware in Heavy Horde `200%/200%` across `infected`, `pk_runtime`, `gl_renderer`, platform (`28` units), and `libvitaGL.a` (`30` units), linked with `--section-ordering-file` hot-runtime pinning (`order.ld`).

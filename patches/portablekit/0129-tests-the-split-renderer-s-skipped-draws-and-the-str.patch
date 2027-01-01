@@ -1,0 +1,246 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 09:34:15 -0500
+Subject: [PATCH 129/134] tests: the split renderer's skipped draws and the
+ stream's fence; ge_replay --split
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ tests/gl_synthetic_tests.cpp  | 108 ++++++++++++++++++++++++++++++++++
+ tools/ge_replay/ge_replay.cpp |  33 ++++++++---
+ 2 files changed, 133 insertions(+), 8 deletions(-)
+
+diff --git a/tests/gl_synthetic_tests.cpp b/tests/gl_synthetic_tests.cpp
+index 0771404..1a0ab48 100644
+--- a/tests/gl_synthetic_tests.cpp
++++ b/tests/gl_synthetic_tests.cpp
+@@ -5,7 +5,9 @@
+ 
+ #include "gpu/ge_state.hpp"
+ #include "gpu/gl/gl_renderer.hpp"
++#include "gpu/ge_worker.hpp"
+ #include "gpu/renderer.hpp"
++#include "gpu/split_renderer.hpp"
+ #include "psprecomp/guest_memory.hpp"
+ #include "settings/port_settings.hpp"
+ 
+@@ -291,6 +293,104 @@ static bool upload_without_memory(TextureFormat format) {
+     return ok;
+ }
+ 
++// Triangles that cover the left half of the picture through the matrices (identity but for the world matrix).
++static DrawCall world_quad(std::uint32_t colour, std::uint64_t version) {
++    DrawCall call = rect(0, 0, 480, 272, colour, 0.0f, false, true);
++    call.through = false;
++    call.primitive = PrimitiveType::Triangles;
++    call.vertices.resize(6);
++    const float xy[6][2] = {{0, 0}, {1, 0}, {0, 1}, {0, 1}, {1, 0}, {1, 1}};
++    for (std::size_t i = 0; i < 6; ++i) {
++        call.vertices[i].position = {xy[i][0], xy[i][1], 0.0f, 1.0f};
++        call.vertices[i].color = colour;
++    }
++    const std::array<float, 16> identity = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
++    call.view = call.projection = identity;
++    call.world = {1, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1, 0, -1, -1, 0, 1};
++    call.matrix_version = version;
++    call.viewport.x_scale = 240.0f;
++    call.viewport.y_scale = -136.0f;
++    call.viewport.z_scale = 32767.0f;
++    call.viewport.x_offset = call.viewport.y_offset = 2048.0f;
++    call.viewport.z_offset = 32767.0f;
++    call.viewport.offset_x = 1808.0f;
++    call.viewport.offset_y = 1912.0f;
++    call.depth.function = 1u;
++    return call;
++}
++
++// The walker copies the matrices only into the first slot of a matrix version. When the GL thread leaves that draw out (here: every vertex at
++// alpha 0), the next draw of the version must still be drawn with them.
++static std::uint32_t after_a_skipped_draw(bool split_threads) {
++    auto gl = std::make_unique<GlRenderer>();
++    GlRenderer *const inner = gl.get();
++    auto opts = gl->settings();
++    opts.display_scale = 1;
++    opts.use_port_options = false;
++    gl->set_settings(opts);
++    std::string error;
++    if (!gl->initialize(RendererConfig{}, error)) return 0u;
++    GuestMemory memory(32u << 20);
++    DrawCall back = rect(0, 0, 480, 272, 0xFF0000FFu, 0.0f, false, true), invisible = world_quad(0x00FFFFFFu, 7u), seen = world_quad(0xFF00FF00u, 7u);
++    invisible.blend.enabled = true;
++    invisible.depth.write_enabled = false;
++    invisible.alpha_test.enabled = true;   // greater than 0: nothing of it is drawn
++    if (!split_threads) {
++        gl->submit(back, memory);
++        gl->submit(invisible, memory);
++        gl->submit(seen, memory);
++        gl->flush();
++    } else {
++        SplitRenderer split(std::move(gl), 64u);
++        struct Guest { SplitRenderer *split; GuestMemory *memory; DrawCall *draws[3]; } guest{&split, &memory, {&back, &invisible, &seen}};
++        split.run(ge_worker(), [](void *pointer) {
++            auto *g = static_cast<Guest *>(pointer);
++            ge_worker().post([g] { for (DrawCall *d : g->draws) g->split->submit_taking(*d, *g->memory); });
++            ge_worker().wait_completed(ge_worker().posted());
++        }, &guest, -1, 1u << 20, -1, 1u << 20, -1);
++        inner->flush();
++        std::vector<std::uint8_t> px;
++        std::uint32_t w = 0, h = 0, v = 0;
++        if (inner->read_target(kDisplay, px, w, h)) std::memcpy(&v, px.data() + 4u * (w * 136u + 60u), 4);
++        return v;
++    }
++    std::vector<std::uint8_t> px;
++    std::uint32_t w = 0, h = 0, v = 0;
++    if (inner->read_target(kDisplay, px, w, h)) std::memcpy(&v, px.data() + 4u * (w * 136u + 60u), 4);
++    return v;
++}
++
++// gl_prep_offload=2: a chunk the GPU may still read is not written again. Presents that are not shown (fast loading leaves most of them out)
++// do not wait for the GPU, so they must not free a chunk. Returns how many of `frames` one-chunk draws got a chunk (there are four).
++static int stream_chunks_given(bool shown, int frames) {
++    GlRenderer renderer;
++    auto opts = renderer.settings();
++    opts.display_scale = 1;
++    opts.use_port_options = false;
++    opts.prep_offload = 2u;
++    opts.prep_stream_on_walker = true;
++    opts.prep_stream_chunks = 4u;
++    renderer.set_settings(opts);
++    std::string error;
++    if (!renderer.initialize(RendererConfig{}, error)) return -1;
++    GuestMemory memory(32u << 20);
++    renderer.set_fast_forward(!shown);
++    renderer.submit(rect(0, 0, 480, 272, 0xFF0000FFu, 0.0f, false, true), memory);
++    renderer.present(kDisplay);   // the first is always shown
++    DrawCall big = world_quad(0xFF00FF00u, 9u);
++    big.vertices.resize(15000u, big.vertices[0]);   // 600 KB: one to a chunk
++    int given = 0;
++    std::uint64_t presents = 1u;
++    for (int i = 0; i < frames; ++i) {
++        renderer.prepare_state(big, true, PrepClock{presents, presents});
++        given += big.gl_prep.stream_valid == kGlStreamValid ? 1 : 0;
++        renderer.submit(big, memory);
++        renderer.present(kDisplay);
++        ++presents;
++    }
++    return given;
++}
++
+ int main(int argc, char** argv) {
+     check(masked_sprite_clears(),
+           "persistent target: exact multi-sprite/scissor coverage, RGBA preservation, separate depth values and single clear");
+@@ -319,6 +419,14 @@ int main(int argc, char** argv) {
+     check(failed.target_failures >= 1u && failed.skipped_draws >= 2u, "... the failure is counted and both draws are skipped");
+     check(upload_without_memory(TextureFormat::Rgba8888), "no memory for a 32-bit texture: left out, then drawn");
+     check(upload_without_memory(TextureFormat::Rgba5650), "no memory for a 16-bit texture: left out, then drawn");
++    const std::uint32_t one = after_a_skipped_draw(false), three = after_a_skipped_draw(true);
++    std::printf("     one thread %08x, split %08x\n", one, three);
++    check(one == 0xFF00FF00u, "a draw after an invisible one with the same matrices is drawn (one thread)");
++    check(three == one, "... and with the walker on its own thread");
++    const int shown = stream_chunks_given(true, 9), hidden = stream_chunks_given(false, 9);
++    std::printf("     stream draws given a chunk: %d of 9 with every present shown, %d of 9 with none shown\n", shown, hidden);
++    check(shown == 9, "the stream: a chunk is free again once its frame and three more were shown");
++    check(hidden == 4, "the stream: presents that are not shown free nothing");
+     std::printf("%s\n", g_failures == 0 ? "all passed" : "FAILED");
+     return g_failures == 0 ? 0 : 1;
+ }
+diff --git a/tools/ge_replay/ge_replay.cpp b/tools/ge_replay/ge_replay.cpp
+index 6d748ed..0465cde 100644
+--- a/tools/ge_replay/ge_replay.cpp
++++ b/tools/ge_replay/ge_replay.cpp
+@@ -26,6 +26,8 @@
+ //     --threaded          run the lists, uploads and presents on the GE thread (gpu::GeWorker), fed from a driver thread
+ //                         as the guest would; the picture has to be identical (the driver drains the queue before it
+ //                         changes memory, as a game does through sceGeDrawSync)
++//     --split             the port's own arrangement: a guest (driver) thread, the list walker, and the GL thread (gpu::SplitRenderer),
++//                         so that gl_prep_offload, its stream and walk_merge (<PREFIX>_WALK_MERGE=1) take part
+ //     --port KEY=VALUE    a port option (gfx.texture_filter=original, perf.show_fps=on, ...; host/settings/port_settings.hpp),
+ //                         as an environment override would set it. Options not named keep their defaults (the Vita's).
+ //     --port baseline     every graphics option off: the renderer draws what the game asks for and nothing else
+@@ -46,6 +48,7 @@
+ #include "gpu/ge_state.hpp"
+ #include "gpu/ge_worker.hpp"
+ #include "gpu/renderer.hpp"
++#include "gpu/split_renderer.hpp"
+ #include "gpu/texture_decode.hpp"
+ #include "settings/port_settings.hpp"
+ #if defined(GE_REPLAY_HAS_GL)
+@@ -110,6 +113,7 @@ struct Options {
+     std::uint32_t scale{2};
+     std::uint32_t offscreen_scale{1};
+     bool stats{};
++    bool split{};    // through gpu::SplitRenderer
+     bool prepare{};  // Renderer::prepare_draw before submit, as the split renderer does
+     bool analyze{};
+     bool zstats{};
+@@ -622,6 +626,7 @@ int main(int argc, char **argv) {
+         else if (arg == "--null-draw") options.null_draw = true;
+         else if (arg == "--no-submit") options.no_submit = true;
+         else if (arg == "--threaded") options.threaded = true;
++        else if (arg == "--split") options.threaded = options.split = true;
+         else if (arg == "--repeat") options.repeat = static_cast<std::uint32_t>(std::max(1, std::atoi(value().c_str())));
+         else if (arg == "--port") {
+             const std::string pair = value();
+@@ -786,6 +791,7 @@ int main(int argc, char **argv) {
+         }
+         gl = made.get();
+         renderer = std::move(made);
++        if (options.split) renderer = std::make_unique<gpu::SplitRenderer>(std::move(renderer), 640u);
+ #else
+         std::cerr << "this build has no GL renderer; use --analyze\n";
+         return 1;
+@@ -825,6 +831,12 @@ int main(int argc, char **argv) {
+ 
+     std::unique_ptr<gpu::GuestMemory> memory;
+     gpu::GeState ge;
++    gpu::SplitRenderer *const split = options.split ? static_cast<gpu::SplitRenderer *>(renderer.get()) : nullptr;
++    if (split != nullptr) {   // as host/hle/hle_media.cpp sets the walker up
++        ge.set_compact_decode(renderer->compact_decode());
++        ge.set_gpu_skinning(renderer->gpu_skinning());
++        ge.set_static_vbo_directory(renderer->static_vbo_directory());
++    }
+     std::map<std::uint64_t, std::uint64_t> register_values;
+     std::map<std::uint32_t, std::uint64_t> mask_draws;
+     double total_walk_ms = 0, total_flip_ms = 0, total_submit_ms = 0, total_present_ms = 0;
+@@ -912,7 +924,8 @@ int main(int argc, char **argv) {
+                                 renderer->submit(clipped, *memory);
+                             } else {
+                                 ge_replay_profile_submit_on();
+-                                renderer->submit(call, *memory);
++                                if (split != nullptr) renderer->submit_taking(call, *memory);
++                                else renderer->submit(call, *memory);
+                                 ge_replay_profile_submit_off();
+                             }
+                             submit_ms += (now_ms() - submit_start);
+@@ -990,7 +1003,11 @@ int main(int argc, char **argv) {
+             total_flip_ms += flip_ms;
+             ++replayed;
+ #if defined(GE_REPLAY_HAS_GL)
+-            if (gl != nullptr) run_job([&, pass, flip, walk_ms, submit_ms, present_ms, flip_ms] {
++            const auto gl_job = [&](std::function<void()> job) {   // on the thread that owns the GL context
++                if (split != nullptr) run_job([split, job = std::move(job)] { split->post(job); });
++                else run_job(std::move(job));
++            };
++            if (gl != nullptr) gl_job([&, pass, flip, walk_ms, submit_ms, present_ms, flip_ms] {
+                 gl->flush();
+                 if (!options.png.empty() && pass + 1 == options.repeat) {
+                     std::vector<std::uint8_t> rgba;
+@@ -1050,12 +1067,12 @@ int main(int argc, char **argv) {
+             const std::function<int()> *replay;
+             int result;
+         } driver{&replay_fn, 0};
+-        const bool started = gpu::ge_worker().run_with_guest_thread(
+-            [](void *pointer) {
+-                auto *d = static_cast<Driver *>(pointer);
+-                d->result = (*d->replay)();
+-            },
+-            &driver, -1, 8u << 20, -1);
++        const auto guest = [](void *pointer) {
++            auto *d = static_cast<Driver *>(pointer);
++            d->result = (*d->replay)();
++        };
++        const bool started = split != nullptr ? split->run(gpu::ge_worker(), guest, &driver, -1, 8u << 20, -1, 8u << 20, -1)
++                                              : gpu::ge_worker().run_with_guest_thread(guest, &driver, -1, 8u << 20, -1);
+         if (!started) {
+             std::cerr << "cannot start the guest thread\n";
+             return 1;

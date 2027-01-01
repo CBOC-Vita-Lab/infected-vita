@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 09:34:15 -0500
+Subject: [PATCH 128/134] GL: a stream chunk is reused only after pictures that
+ were shown; some of the pool stays free
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ host/gpu/gl/gl_platform.h   |  8 ++++++++
+ host/gpu/gl/gl_renderer.cpp | 16 ++++++++++++++--
+ 2 files changed, 22 insertions(+), 2 deletions(-)
+
+diff --git a/host/gpu/gl/gl_platform.h b/host/gpu/gl/gl_platform.h
+index 475ed46..887abd2 100644
+--- a/host/gpu/gl/gl_platform.h
++++ b/host/gpu/gl/gl_platform.h
+@@ -98,6 +98,14 @@ inline void *alloc_static_gpu(std::size_t bytes) {
+     return nullptr;
+ #endif
+ }
++// How much of that memory is free (no limit where there is none of it).
++[[nodiscard]] inline std::size_t static_gpu_free() {
++#if defined(__vita__)
++    return vglMemFree(VGL_MEM_RAM);
++#else
++    return ~static_cast<std::size_t>(0u);
++#endif
++}
+ inline void free_static_gpu(void *ptr) {
+ #if defined(__vita__)
+     if (ptr != nullptr) vglFree(ptr);
+diff --git a/host/gpu/gl/gl_renderer.cpp b/host/gpu/gl/gl_renderer.cpp
+index 19a5eb5..3538f28 100644
+--- a/host/gpu/gl/gl_renderer.cpp
++++ b/host/gpu/gl/gl_renderer.cpp
+@@ -3098,11 +3098,15 @@ struct GlRenderer::Impl {
+     // lcm(S, 16) bytes (so index = byte offset / S is exact and every draw, hence every batch, starts 16-byte aligned like the old batches); the
+     // gap is never indexed. Indices start at a multiple of settings.prep_stream_idx_align elements, the gap filled with degenerate triangles
+     // (index triple (v,v,v) draws nothing). Fence: a chunk last written in frame F (PrepClock::posted at that draw) is rewritten only when the
+-    // GL thread has finished present F + 1 + depth (PrepClock::done); a chunk that is not free yet is skipped (the draw takes the old path).
++    // GL thread has finished that frame's present (PrepClock::done >= F + 1: it draws nothing more from the chunk) and 1 + depth pictures were
++    // SHOWN since it last drew from it (drawn_at): only a shown picture waits for the GPU (the display queue). A present that is not shown (fast
++    // loading, a display target without memory) returns at once and says nothing about the GPU. A chunk that is not free yet is skipped (the
++    // draw takes the old path).
+     // The writes go to uncached GPU RAM (alloc_static_gpu, the static VBOs' kind), so no cache maintenance is needed; the poster ends each
+     // draw's write with a DSB so that the write buffers are drained before the draw is posted.
+     static constexpr std::size_t kStreamVBytes = 1024u * 1024u;
+     static constexpr std::size_t kStreamIndices = 65536u;
++    static constexpr std::size_t kStreamPoolReserve = 8u * 1024u * 1024u;
+     struct PrepStream {
+         struct Chunk {
+             std::uint8_t *v{};
+@@ -3119,10 +3123,12 @@ struct GlRenderer::Impl {
+         bool mapped{};                  // GPU memory (alloc_static_gpu); false: the heap (a desktop GL, client arrays)
+         std::atomic<bool> ready{false};
+         std::atomic<bool> busy{false};
++        std::array<std::atomic<std::uint32_t>, 64> drawn_at{};   // GL thread: pst_shown_ when it last drew from the chunk
+         std::vector<std::uint16_t> itmp;
+         std::vector<std::uint8_t> vtmp;
+     };
+     std::unique_ptr<PrepStream> pstream_;
++    std::atomic<std::uint32_t> pst_shown_{0u};   // pictures shown (written by the GL thread)
+     // Poster counters (relaxed load + store; one poster at a time) and the GL thread's own.
+     mutable std::atomic<std::uint32_t> pst_made_{0u}, pst_inelig_{0u}, pst_full_{0u}, pst_busy_{0u}, pst_us_{0u}, pst_samples_{0u};
+     std::uint32_t pst_used_{}, pst_chk_{}, pst_chk_skip_{}, pst_bad_{};
+@@ -3235,7 +3241,8 @@ struct GlRenderer::Impl {
+         std::uint32_t voff = 0u;
+         for (int attempt = 0;; ++attempt) {
+             if (!c->open) {
+-                if (c->tag != ~0ull && clock.done < c->tag + 1u + s->depth) {   // the GPU may still read what it holds
++                if (c->tag != ~0ull && (clock.done < c->tag + 1u ||   // the GPU may still read what it holds
++                                        pst_shown_.load(std::memory_order_acquire) - s->drawn_at[s->cur].load(std::memory_order_relaxed) < 1u + s->depth)) {
+                     bump(pst_full_);
+                     return false;
+                 }
+@@ -3307,6 +3314,8 @@ struct GlRenderer::Impl {
+         const std::size_t want = std::clamp<std::size_t>(settings.prep_stream_chunks, 2u, 64u);
+         for (std::size_t n = 0u; n < want; ++n) {
+             PrepStream::Chunk c;
++            // The pool is shared with the static meshes and the textures that find no room in video memory: some of it stays theirs.
++            if (n >= 4u && glp::static_gpu_free() < kStreamPoolReserve + kStreamVBytes + kStreamIndices * sizeof(std::uint16_t)) break;
+             void *v = glp::alloc_static_gpu(kStreamVBytes);
+             void *i = v != nullptr ? glp::alloc_static_gpu(kStreamIndices * sizeof(std::uint16_t)) : nullptr;
+             if (v != nullptr && i != nullptr) {
+@@ -3377,6 +3386,7 @@ struct GlRenderer::Impl {
+             batch_stride = b.s_stride;
+             batch_is_stream_ = true;
+             sb_.vbase = c.v;
++            pstream_->drawn_at[b.s_chunk].store(pst_shown_.load(std::memory_order_relaxed), std::memory_order_relaxed);   // PrepClock::done carries it to the poster
+             sb_.ibeg = c.i + b.s_ioff;
+             sb_.chunk = b.s_chunk;
+             sb_.ifirst = b.s_ioff;
+@@ -6720,6 +6730,7 @@ struct GlRenderer::Impl {
+         }
+         const bool scene_frame = scene_draws >= kFxaaMinDraws && target->stride >= 512u;
+         show(*target);
++        pst_shown_.fetch_add(1u, std::memory_order_release);
+         direct_display_active = false;
+         direct_display_target = 0u;
+         direct_fbo0_frame = false;
+@@ -6779,6 +6790,7 @@ struct GlRenderer::Impl {
+         Target *target = find_target(presented);
+         if (target == nullptr) return false;
+         show(*target);
++        pst_shown_.fetch_add(1u, std::memory_order_release);
+         return true;
+     }
+ 

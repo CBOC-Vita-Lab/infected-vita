@@ -79,6 +79,7 @@ struct FastRatio64 {
 
 constexpr FastRatio64 kUsToSec = FastRatio64::Make(1, 1000000);
 constexpr uint64_t kUsPerSec = 1000000ull;
+constexpr uint32_t kAnchorAdvanceUs = 1u << 25;
 
 static_assert(std::atomic<uint64_t>::is_always_lock_free);
 static_assert(std::atomic<int64_t>::is_always_lock_free);
@@ -87,9 +88,11 @@ constinit std::atomic<uint32_t> sReady{0};
 constinit std::atomic<uint32_t> sSeq{0};
 constinit std::atomic<uint32_t> sRebaseBusy{0};
 constinit std::atomic<unsigned> sSeenResumeGen{0};
+constinit std::atomic<uint32_t> sReseedReq{0};
+constinit std::atomic<uint32_t> sReseedDone{0};
 constinit std::atomic<uint64_t> sBootProcUs{0};
-constinit std::atomic<uint64_t> sLastProcUs{0};
-constinit std::atomic<uint64_t> sLastWallUs{0};
+alignas(64) constinit std::atomic<uint64_t> sLastProcUs{0};
+alignas(64) constinit std::atomic<uint64_t> sLastWallUs{0};
 constinit std::atomic<int64_t> sBootSec{0};
 constinit std::atomic<int64_t> sBootUsec{0};
 
@@ -128,32 +131,52 @@ __attribute__((constructor(101))) void InitFastGettimeofday() {
 }
 
 uint64_t MonotonicProcUs() noexcept {
-    uint64_t prev = sLastProcUs.load(std::memory_order_relaxed);
+    const uint32_t req = sReseedReq.load(std::memory_order_acquire);
+    if (__builtin_expect(req != sReseedDone.load(std::memory_order_acquire), 0)) {
+        const uint64_t wide = static_cast<uint64_t>(sceKernelGetProcessTimeWide());
+        uint64_t prev = sLastProcUs.load(std::memory_order_relaxed);
+        while (wide > prev &&
+               !sLastProcUs.compare_exchange_weak(prev, wide, std::memory_order_relaxed, std::memory_order_relaxed)) {
+        }
+        uint32_t done = sReseedDone.load(std::memory_order_relaxed);
+        while (static_cast<int32_t>(req - done) > 0 &&
+               !sReseedDone.compare_exchange_weak(done, req, std::memory_order_release, std::memory_order_relaxed)) {
+        }
+        return (wide > prev) ? wide : prev;
+    }
+    uint64_t prev = sLastProcUs.load(std::memory_order_acquire);
     if (__builtin_expect(prev == 0ull, 0)) {
         const uint64_t seed = static_cast<uint64_t>(sceKernelGetProcessTimeWide());
         uint64_t expected = 0ull;
-        if (sLastProcUs.compare_exchange_strong(expected, seed, std::memory_order_relaxed, std::memory_order_relaxed)) {
+        if (sLastProcUs.compare_exchange_strong(expected, seed, std::memory_order_acq_rel, std::memory_order_relaxed)) {
             prev = seed;
         } else {
             prev = expected;
         }
     }
     const uint32_t low = static_cast<uint32_t>(sceKernelGetProcessTimeLow());
+    const uint32_t diff = low - static_cast<uint32_t>(prev);
+    if (__builtin_expect(diff < kAnchorAdvanceUs, 1)) {
+        return prev + diff;
+    }
     for (;;) {
         const int32_t delta = static_cast<int32_t>(low - static_cast<uint32_t>(prev));
         if (__builtin_expect(delta > 0, 1)) {
             const uint64_t cand = prev + static_cast<uint64_t>(delta);
-            if (sLastProcUs.compare_exchange_weak(prev, cand, std::memory_order_relaxed, std::memory_order_relaxed)) {
+            if (static_cast<uint32_t>(delta) < kAnchorAdvanceUs) {
+                return cand;
+            }
+            if (sLastProcUs.compare_exchange_weak(prev, cand, std::memory_order_acq_rel, std::memory_order_relaxed)) {
                 return cand;
             }
             continue;
         }
-        if (delta == 0 || __builtin_expect(delta >= -0x04000000, 1)) {
+        if (delta == 0 || __builtin_expect(delta >= -2000000, 1)) {
             return prev;
         }
         const uint64_t wide = static_cast<uint64_t>(sceKernelGetProcessTimeWide());
         while (wide > prev &&
-               !sLastProcUs.compare_exchange_weak(prev, wide, std::memory_order_relaxed, std::memory_order_relaxed)) {
+               !sLastProcUs.compare_exchange_weak(prev, wide, std::memory_order_acq_rel, std::memory_order_relaxed)) {
         }
         return (wide > prev) ? wide : prev;
     }
@@ -196,6 +219,10 @@ void MaybeRebaseOnResume() noexcept {
 }
 
 }  // namespace
+
+extern "C" void infected_fastclock_note_resume(void) {
+    sReseedReq.fetch_add(1u, std::memory_order_release);
+}
 
 extern "C" int gettimeofday(struct timeval* __restrict tv, void* __restrict tz) {
     if (!tv || tz || sReady.load(std::memory_order_acquire) == 0u) {

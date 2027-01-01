@@ -1,18 +1,23 @@
 name: CI
 
-# Cheap checks of the builder (the Go program and the kit scripts). The kits themselves are built by kits.yml.
+# The checks that need no Vita and no game: the builder (Go and the kit scripts), the Vita layer's host tests, the engine's tests and
+# the release gates. Pull requests and v2.* pushes start it here; builder* branches and main reach it through kits.yml.
 on:
   pull_request:
   push:
-    branches: ['builder*']
-    paths: ['builder/**', '.github/**', 'vita/platform/**', 'vita/selftest/**']
+    branches: ['v2.*']
+  workflow_call:
+    inputs:
+      release:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   go:
@@ -40,12 +45,24 @@ jobs:
       - uses: actions/checkout@v4
       - name: Shell scripts parse and are free of errors
         run: |
-          for f in builder/kit/*.sh builder/hosttool/*.sh .github/scripts/*.sh scripts/*.sh vita/scripts/*.sh vita/app/build.sh vita/tools/*.sh vita/tools/test/*.sh; do bash -n "$f"; done
-          shellcheck --severity=error builder/kit/*.sh builder/hosttool/*.sh .github/scripts/*.sh vita/tools/*.sh vita/tools/test/*.sh
+          for f in $(git ls-files '*.sh'); do bash -n "$f"; done
+          shellcheck --severity=error builder/kit/*.sh builder/hosttool/*.sh .github/scripts/*.sh vita/tools/*.sh vita/tools/test/*.sh vita/scripts/check_shader_pack.sh
+      - name: Release planning (what publishes and what never does)
+        run: .github/scripts/test_plan_release.sh
+      - name: The release tools test themselves
+        run: |
+          for t in pack_shaders checkvpk_closure unpack_pgo_stream check_pgo check_version; do python3 -I "vita/scripts/$t.py" --selftest; done
+      - name: printf formats newlib does not know
+        run: python3 -I vita/scripts/check_printf_args.py
+      - name: One version in the changelog, VITA_VERSION and the documents
+        env:
+          # work branches warn about documents that are behind; pull requests and releases fail
+          DOCS: ${{ (inputs.release || github.event_name == 'pull_request') && 'error' || 'warn' }}
+        run: python3 -I vita/scripts/check_version.py --docs "$DOCS"
       - name: The install manifest has the disc check
         run: python3 -I .github/scripts/test_make_manifest.py
       - name: Python scripts compile
-        run: python3 -m py_compile builder/kit/kit_tool.py builder/hosttool/*.py .github/scripts/*.py vita/tools/*.py vita/tools/test/*.py
+        run: python3 -m py_compile $(git ls-files '*.py')
       - name: The A/B session runner against a pretend console
         run: vita/tools/test/test_ab_session.sh
 
@@ -60,8 +77,8 @@ jobs:
         working-directory: vita/selftest
         run: |
           set -e
-          for t in t_log_queue_host t_retry_host t_audio_rate_host t_resample_host t_pad_layout_host; do
-            g++ -O2 -std=c++17 -Wall -pthread -I../platform -I../app/src "$t.cpp" -o "/tmp/$t"
+          for t in t_log_queue_host t_retry_host t_audio_rate_host t_resample_host t_pad_layout_host t_aim_host t_power_events_host t_boot_guard_host; do
+            g++ -O2 -std=c++17 -Wall -Wextra -pthread -I../platform -I../app/src "$t.cpp" -o "/tmp/$t"
             "/tmp/$t"
           done
           g++ -O1 -g -fsanitize=thread -std=c++17 -pthread -I../platform t_log_queue_host.cpp -o /tmp/t_log_queue_tsan
@@ -76,3 +93,41 @@ jobs:
         run: scripts/get-portablekit.sh
       - name: Boot art tests
         run: vita/scripts/test-host.sh third_party/PortableKit
+      - name: Shader pack covers the current shader sources
+        run: vita/scripts/check_shader_pack.sh third_party/PortableKit
+
+  engine-tests:
+    # PortableKit's own tests (with the GL renderer on Mesa; the AOT compiler against the interpreter needs the ARM compiler and
+    # qemu-arm) and, where the tree has them, the port's own ARM code tests.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      EGL_PLATFORM: surfaceless
+      LIBGL_ALWAYS_SOFTWARE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: .github/scripts/apt-install.sh ninja-build ccache libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri zlib1g-dev g++-arm-linux-gnueabihf qemu-user
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-pk-v1-${{ github.sha }}
+          restore-keys: ccache-pk-v1-
+      - run: scripts/get-portablekit.sh
+      - name: Build
+        env:
+          CCACHE_DIR: /home/runner/.cache/ccache
+        run: |
+          cmake -G Ninja -S third_party/PortableKit -B build/pk -DCMAKE_BUILD_TYPE=Release -DPSPRECOMP_BUILD_LOCK=OFF \
+                -DPORTABLEKIT_GL_RENDERER=ON -DPORTABLEKIT_GE_REPLAY=ON -DCMAKE_CXX_STANDARD_LIBRARIES="-lGLESv2 -lEGL"
+          # (the last option: ge_walk_bench compiles the GL renderer in and does not link the GL libraries itself)
+          cmake --build build/pk -j4
+      - name: ctest
+        # some engine tests time the realtime clock (kernel pause scope: fails when a microsecond ticks between two reads), so a
+        # failed test gets two more tries; a retry shows in the log
+        run: ctest --test-dir build/pk --output-on-failure --timeout 300 --repeat until-pass:3
+      - name: GL shader lint
+        run: mkdir -p build/lint && INFECTED_DATA_DIR="$PWD/build/lint" build/pk/bin/ge_replay --shader-lint
+      - name: Port code on ARM (port/tests)
+        if: hashFiles('port/tests/run.sh') != ''
+        run: port/tests/run.sh third_party/PortableKit

@@ -22,6 +22,8 @@
 #include "overlay/overlay_host.hpp"
 #include "settings/port_settings.hpp"
 
+#include <cstring>
+
 namespace app {
 namespace {
 
@@ -54,6 +56,9 @@ void* gw_thread_start(void (*fn)(void*), void* arg, const char* name, int core, 
     d.arg = arg;
     d.stack_bytes = stack_bytes;
     d.core = core;
+    if (name && (std::strcmp(name, "ge-walker") == 0 || std::strcmp(name, "ge-prep") == 0)) {
+        d.priority = -12;   // ge-prep works in bursts of some 25 us between short sleeps: ahead of the sound decoder it shares core 3 with, never for long
+    }
     return plat::thread_start(d);
 }
 void gw_thread_join(void* t) { plat::thread_join(static_cast<plat::Thread*>(t)); }
@@ -127,10 +132,12 @@ bool pad_read(portablekit::PadSample& out) {
     pin.has_ext_triggers = s.has_ext_triggers;
     pin.rear_left = s.rear_left;
     pin.rear_right = s.rear_right;
+    pin.lock_no_target = infected::controls::is_lock_without_target();
+    pin.right_stick_moved = right.x * right.x + right.y * right.y > 0.2f * 0.2f;
 
     padlayout::Options popt;
     popt.modern = modern;
-    popt.in_gameplay = in_gameplay && !menu_open;
+    popt.in_gameplay = in_gameplay && !menu_open && (!hooks || infected::controls::hook_tick_fresh());
     popt.auto_fire = port::auto_fire();
     // Hold solid kCross ONLY when the active weapon is confirmed full-auto (MP5, Chainsaw); semi-auto weapons
     // (Pistol, Shotgun) prime on press (f_088A0904) and fire on release (f_088A0BDC), so they pulse cleanly.
@@ -151,7 +158,8 @@ bool pad_read(portablekit::PadSample& out) {
 
     // In unlocked Modern twin-stick gameplay, zero the PSP analog stick so CPSPStndController does not tank-turn
     // Officer Stevens from Left Stick X while the engine hook drives true 360-degree strafe + movement.
-    if (modern && !menu_open && hooks && infected::controls::is_unlocked_gameplay() && infected::controls::hook_drive_fresh()) {
+    if (modern && !menu_open && hooks && infected::controls::is_unlocked_gameplay() &&
+        (infected::controls::hook_drive_fresh() || infected::controls::hook_tick_fresh())) {
         out.analog_x = 128u;
         out.analog_y = 128u;
     } else {
@@ -180,7 +188,8 @@ size_t audio_pull(int16_t* out, size_t frames) {
 int64_t audio_fill() { return portablekit::audio::AudioSink::instance().telemetry().lead; }
 // The lead the clock follower settles at: the sink's cushion (its restart margin), which grows after real underruns.
 int64_t audio_target() { return (int64_t)portablekit::audio::AudioSink::instance().telemetry().cushion; }
-// sceKernelPowerTick of the game (movies, attract loops): the console's own timers get the tick, at most twice a second.
+// sceKernelPowerTick of the game: the console's own timers get the tick, at most twice a second. It holds off auto suspend; whether
+// the display may dim is the keep-awake mode's business (app_main.cpp), not the game's tick type.
 void kp_power_tick(uint32_t) { plat::power_tick(500); }
 void on_resume() {
     portablekit::IsoImage::notify_resumed();
@@ -214,6 +223,7 @@ void install_platform_hooks() {
     gw.thread_join = &gw_thread_join;
     gw.pin_current_thread = &gw_pin_current;
     gw.monotonic_us = &kp_monotonic_us;
+    gw.helper_core = plat::core3_usable() ? 3 : -1;   // the prep stage (config.txt ge_prep_stage): only on a core of its own, never beside the walker
     portablekit::gpu::set_ge_worker_platform(gw);
 
     // The movie player decodes one picture ahead on core 2 (idle while a movie plays: the geometry thread has nothing to walk).
@@ -248,7 +258,7 @@ void install_platform_hooks() {
     hd.thread_join = &gw_thread_join;
     hd.sleep_us = &hd_sleep_us;
     hd.core = plat::helper_core();
-    hd.priority = 8;   // Low priority on helper core so background texture loading does not preempt gameplay.
+    hd.priority = 16;   // Lowest priority on helper core so background HD texture builds never starve disc I/O (8) or GE walking (-12).
     portablekit::gpu::set_hd_thread_platform(hd);
     plat::logf("hdtex: the async texture loader will run on core %d at low priority", hd.core);
 

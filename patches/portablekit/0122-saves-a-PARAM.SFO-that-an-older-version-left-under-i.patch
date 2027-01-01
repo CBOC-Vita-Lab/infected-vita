@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 14:26:18 -0500
+Subject: [PATCH 122/134] saves: a PARAM.SFO that an older version left under
+ its temporary name is taken up
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ host/save_data/savedata_store.cpp | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/host/save_data/savedata_store.cpp b/host/save_data/savedata_store.cpp
+index 281c8c6..520aac7 100644
+--- a/host/save_data/savedata_store.cpp
++++ b/host/save_data/savedata_store.cpp
+@@ -78,6 +78,12 @@ void recover_folder(const std::filesystem::path &folder) {
+         target.replace_extension();
+         (void)filereplace::recover(target.string());
+     }
++    // An older version's replacement deleted the target before the rename: a cut between the two left a whole new save whose
++    // PARAM.SFO exists only under its temporary name.
++    const std::filesystem::path sfo = folder / kParamSfo, sfo_temporary = sfo.string() + ".tmp";
++    std::vector<std::uint8_t> bytes;
++    if (!filereplace::ops().exists(sfo.string().c_str()) && read_file(sfo_temporary, bytes) == Read::Ok && ParamSfo::parse(bytes))
++        (void)filereplace::ops().rename(sfo_temporary.string().c_str(), sfo.string().c_str());
+ }
+ 
+ // A hash stored in the file list for `name`, if any.

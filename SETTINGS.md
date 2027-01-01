@@ -18,13 +18,12 @@ It works anywhere, in a mission or in the game's own menus. The game **pauses** 
 | --- | --- |
 | UP / DOWN | choose a row |
 | LEFT / RIGHT | change the value |
-| L / R | switch page (**Graphics**, **Performance**, **Controls**) |
+| L / R | switch page (**Graphics**, **Performance**, **Controls**, **General**) |
 | CIRCLE or START | close the menu and save |
 
-* Each row has a one-line explanation under the list. A row in **grey** can't be used right now; the reason is shown in its place, for example "No texture pack installed".
+* Each row has a one-line explanation under the list. A row in **grey** can't be used right now; the reason is shown in its place, for example that HD movies are not installed.
 * Your choices are saved in `ux0:data/infected/settings.txt`. **Delete that file to go back to the defaults.**
-* **Coming from version 1.0:** anti-aliasing is **Auto** now. If you never changed anything in the menu, you get Auto by itself at the first start. If you did change
-  something, your anti-aliasing stays as it was (the old menu saved every row, so the port can't tell a chosen Off from an untouched one): pick **Auto** in the menu if you want it.
+* **Coming from an older version:** your choices are kept. An anti-aliasing setting you never changed becomes **MSAA 2x**, today's default.
 * A value marked **restart needed** takes effect the next time you start the game.
 
 > **SELECT + START opens the menu. It does not quit.** To leave the game, hold **START + SELECT + L + R** for about a second. That
@@ -32,20 +31,12 @@ It works anywhere, in a mission or in the game's own menus. The game **pauses** 
 
 ## Recommended settings
 
-**The v2.1 defaults target up to 60 fps at full native `960×544` with `2× Hardware MSAA` and HD `2×` textures.** HD textures (**Automatic**: the 2× pack when installed), smooth texture filter, mipmaps, **MSAA 2x**, effects Normal, **60 fps** frame limit, frame skip Auto, the Split renderer, and **500 MHz** CPU clock (automatically falling back to `444 MHz` when PSVshellPlus is not installed) are enabled out of the box.
+The defaults are the recommended settings: 960x544, **MSAA 2x**, HD textures **Automatic**, **60 fps** frame limit, frame skip
+**Auto**, the **Split** renderer and **500 MHz** (444 MHz without PSVshellPlus). They aim for 60 frames a second; measured on
+2.2 in combat: about 57 in mission 1 and 53 to 56 in mission 2. Older measurements, labelled with their version, are in [docs/STATUS.md](docs/STATUS.md).
 
-These were measured on a retail PS Vita (`960×544`, HD `2×` pack, 264 precompiled shaders in `shaders.vgxpack`):
-
-| Settings | Frames shown per second |
-| --- | --- |
-| **v2.1 Defaults — Mission 1 (`100%`, `500 MHz` + Core 3, `2× HW MSAA`, On-Vita AOT + PGO)** | **53.9 fps avg** (peaking **59.2 fps**, `0` shader compiles) |
-| **v2.1 Heavy Horde (`200%/200%`, `500 MHz` + Core 3, `2× HW MSAA`, 16 infected)** | **50.2 fps avg** (peaking **59.1 fps**, full mission completed) |
-| **v2.1 Visual Stress (`2× MSAA` + `pixel_lighting=on` + `sharpen=2` + `deband=2` + `200%` Horde)** | **44.4 fps avg** (peaking **50.7 fps**, `0` shader compiles) |
-| **v2.1 Stock Vita (`444 MHz`, `core3=0` without 4th core or OC, `2× HW MSAA`)** | **49.0 fps** Heavy Horde `200%` / **54.3 fps** Mission 1 (`100%`) |
-| **v2.0 PC-Built (`500 MHz` + Core 3, `2× HW MSAA`, GCC 15 PGO+LTO)** | **58.8 fps** Mission 1 / **58.5 fps** Heavy Horde `200%` |
-| *v1.0–v1.1 Historical Reference (30 cap, AA Off / FXAA)* | 30 fps (AA Off / light FXAA); 10–14 fps with v1.0 pixel lighting + 4× pack |
-
-The heavier optional visuals are **Pixel lighting**, **MSAA 4x**, **Sharpen / Deband** (which add a full-screen post pass), and **Effects resolution: Double**. In v2.1, pixel lighting is 2.5–3× faster via FP16 early-discard shaders and ships precompiled in `shaders.vgxpack` (`0` compile stalls). Turn **Show FPS** on to compare any option live.
+The heavier optional visuals are **Pixel lighting**, **MSAA 4x**, **Sharpen** and **Deband** (a full-screen pass) and
+**Effects resolution: Double**. Turn **Show FPS** on to compare.
 
 **Cost** in the tables below means how much slower an option makes the game: None, Low, Medium or High. A cost that was **measured** says so. The rest are estimates.
 
@@ -55,17 +46,17 @@ The heavier optional visuals are **Pixel lighting**, **MSAA 4x**, **Sharpen / De
 
 | Option | Values (Vita default in bold) | What it does | Cost |
 | --- | --- | --- | --- |
-| **HD textures** | **Automatic**, Off, 2x pack, 4x pack | Replaces the game's textures with sharper ones from `texpack_2x.bin` or `texpack_4x.bin` in `ux0:data/infected/` (made from your own disc, see [`docs/BUILDING.md`](docs/BUILDING.md)). **Automatic** uses the 2x pack if it is there, else the 4x pack. Changes in a few seconds, no restart. Grey when no pack is installed. | 2x: Low (holds 50–59 fps). 4x: Medium |
+| **HD textures** | **Automatic**, Off, 2x, 4x pack | Sharper textures from `texpack_2x.bin` or `texpack_4x.bin` in `ux0:data/infected/` (made from your own disc, see [HD-TEXTURES.md](HD-TEXTURES.md)). **Automatic** uses the 2x pack if it is there, else the 4x pack; what no pack holds is made on the Vita while you play and kept in `texcache_2x.bin` (256 MB at most). | 2x: Low. 4x: Medium |
 | **Texture filter** | **Smooth**, Original | Smooth: the 3D world is filtered smoothly instead of in blocky pixels. The HUD, menus and text stay exactly as the game draws them. Original: what the PSP shows. | Low |
 | **Mipmaps** | **On**, Off | Smaller copies of each texture for faraway ground and walls, so they don't shimmer. Uses about a third more texture memory. | Low |
-| **Mip blend** | **Off**, On | Optional trilinear filtering (`GL_LINEAR_MIPMAP_LINEAR`) between mip levels on HD textures. | Low |
-| **Anti-aliasing** | Auto, Off, FXAA, **MSAA 2x**, MSAA 4x | Smooths jagged edges. **MSAA 2x** (the default) uses the Vita's hardware multisampling directly on the main display target (`direct_fbo0`) for crisp geometry edges with minimal overhead. **Auto** uses FXAA when GPU time allows and scales 3D to 85% under heavy load. **FXAA** applies post-process AA on every frame. **MSAA** changes require a **restart**. | MSAA 2x: Low (50–59 fps measured). Auto/FXAA: Medium. MSAA 4x: High |
+| **Mip blending** | **Off**, On | Optional trilinear filtering (`GL_LINEAR_MIPMAP_LINEAR`) between mip levels on HD textures. | Low |
+| **Anti-aliasing** | Auto, Off, FXAA, **MSAA 2x**, MSAA 4x | Smooths jagged edges. **MSAA 2x** uses the Vita's hardware multisampling. **Auto** uses 2x MSAA or FXAA while there is room for it. **FXAA** filters every frame. A change to **MSAA** needs a restart. | MSAA 2x: Medium. Auto/FXAA: Low–Medium. MSAA 4x: High |
 | **Sharpen** | **0** (Off), 1–10 | Post-process contrast-adaptive sharpening pass (`0` = off, `1`–`10` = subtle to strong). | Medium (adds a full-screen resolve pass) |
 | **Deband** | **0** (Off), 1–10 | Interleaved gradient-noise dithering inside the post pass to smooth color banding in dark skies and fire glows. | Low (piggybacks on post pass) |
-| **Pixel lighting** | **Off**, On | Lights characters per pixel instead of per vertex for smoother highlights. Precompiled in v2.1's `shaders.vgxpack` (`0` stalls) and 2.5–3× faster via FP16 early-discard. | Medium–High (44.4 fps measured even combined with `sharpen=2`, `deband=2`, `2× MSAA`, and `200%` Horde) |
+| **Pixel lighting** | **Off**, On | Lights characters per pixel instead of per vertex. | High |
 | **Effects resolution** | **Normal**, Double | The resolution of the hidden pictures behind the glow and blur effects. Double makes glows finer. | Medium |
-| **Movie scaling** | **Sharp**, Edge, Bilinear | How the original 480×272 movies are enlarged to the screen. Sharp uses bicubic scaling; Edge uses edge-adaptive scaling; Bilinear is softer. | Low |
-| **Image scaling** | **Smooth**, Sharp, Edge | How large 2D still pictures (menus, loading plates) are enlarged to `960×544`. | Low |
+| **Movie scaling** | Edge-adaptive, **Sharp**, Bilinear | How the 480x272 movies are enlarged to the screen. | Low |
+| **Image scaling** | Edge-adaptive, **Smooth** | How large 2D pictures (menus, loading screens) are enlarged. | Low |
 | **HD movies** | **Off**, On | **Experimental.** Plays 960×544 versions of the 18 movies if you have made them (`tools/hdmovies`). Grey when they are not installed. | Low |
 
 ## Performance page
@@ -74,15 +65,14 @@ The heavier optional visuals are **Pixel lighting**, **MSAA 4x**, **Sharpen / De
 
 | Option | Values (Vita default in bold) | What it does | Cost |
 | --- | --- | --- | --- |
-| **Frame limit** | **60 fps**, 30 fps, Off | The most pictures shown per second. **60 fps** is the default in v2.0+/v2.1. **30 fps** locks to a steady 30 for cooler/longer battery play. **Off** disables vsync (may tear). | None |
+| **Frame limit** | **60 fps**, 30 fps, Off | The most frames shown per second. **30 fps** saves power. **Off** disables display sync (may tear). | None |
 | **Frame skip** | **Auto**, Off | When the drawing can't keep up, the game leaves a picture undrawn and carries on at its own speed. The action and the sound stay steady and only the picture gets choppier. It does nothing while the drawing keeps up. Off: the game waits for every picture and slows down instead. Only with the **Split** renderer. | None |
 | **Show FPS** | **Off**, On | A counter in the top-left corner: pictures per second, milliseconds per picture and the number of draws. | Low |
 | **Resolution** | **960x544**, 720x408 | The size the 3D picture and the HUD are drawn at. 720x408 draws 56 % of the pixels and is enlarged to the screen: a softer picture, less work for the graphics chip. **Restart needed.** | 960x544: Low |
 | **Renderer thread** | **Split**, On, Off | **Split** (the Vita's default and the fastest): the game runs on Core 0, GE command walking on Core 2, and GL submission on Core 1, with audio/media/I/O on Core 3. **Restart needed.** | None |
-| **CPU clock** | 444 MHz, **500 MHz** | The Vita's processor speed. `444 MHz` is the retail maximum (verified crash-free at `49–54 fps` even without Core 3); `500 MHz` gives every core ~12% more headroom via PSVshellPlus (`INSTALL.md`). A deferred 1 s boot clock check avoids racing PSVshellPlus profiles. | None (faster) |
-| **Enemy density** | **100%**, 125%, 150%, 200% | How many enemies can be alive at once in an area: 8 in mission 1 at 100%, up to 16 at 200%. **Applies at the next mission** (or retry). | 125%: Low. 200%: Medium (50.2 fps avg measured on AOT) |
+| **CPU clock** | 444 MHz, **500 MHz** | The Vita's processor speed. 500 MHz needs PSVshellPlus and takes effect from the next start after the game writes its profile; without it the game runs at 444 MHz. Higher runs hotter. | None (faster) |
+| **Enemy density** | **100%**, 125%, 150%, 200% | How many enemies can be alive at once in an area: 8 in mission 1 at 100%, up to 16 at 200%. **Applies at the next mission** (or retry). | 125%: Low. 200%: Medium |
 | **View distance** | **100%**, 150%, 200% | How far the world is drawn before fog hides it. Changes at once. | 150%–200%: Low–Medium |
-| **Intro movies** *(General page)* | **Play**, Skip | Skips startup logo/intro movies to boot straight to the title screen (`general.intro_movies=skip`). | None (faster startup) |
 
 ## Controls page
 
@@ -90,15 +80,26 @@ The heavier optional visuals are **Pixel lighting**, **MSAA 4x**, **Sharpen / De
 
 | Option | Values (default in bold) | What it does |
 | --- | --- | --- |
-| **Button layout** | **Modern**, Classic | **Modern** turns live gameplay into a twin-stick shooter (while game menus keep the standard PSP buttons): the **left stick** moves and strafes in 360°, the **right stick** aims the camera, **R** (or **R2** on PSTV/DS3/DS4) fires, **L** (or **L2**) locks on and strafes, and tapping **SELECT** (or **R3**) opens the map. **Classic** is the PSP layout unchanged. |
-| **Hold to fire** | **On**, Off | With the Modern layout, holding the fire button keeps shooting continuously instead of requiring a tap per shot. |
-| **Aim sensitivity** | 1–10 (default **4**) | How quickly the right stick turns and pitches the camera in Modern twin-stick gameplay (`95–405 deg/s`). |
-| **Invert Y** | **Off**, On | Flips the vertical (pitch) direction of the right stick in Modern twin-stick gameplay. |
+| **Button layout** | **Modern**, Classic | **Modern** is a twin-stick layout in live gameplay (game menus keep the PSP buttons): left stick moves, right stick aims, **R** (pad: **R2**) primary gun, **L** (**L2**) viral gun, rear touch upper right (**R1**) lock on, upper left (**L1**/**L3**) speed boost, tap **SELECT** (**R3**) for the map. **Classic** is the PSP layout unchanged. |
+| **Hold to fire** | **On**, Off | With the Modern layout, holding the Primary or Viral gun trigger keeps shooting continuously instead of requiring a tap per shot. |
+| **Aim sensitivity** | 1–10 (default **4**) | How fast the right stick turns and tilts the camera (Modern layout). |
+| **Invert camera Y** | **Off**, On | Flips the vertical (pitch) direction of the right stick in Modern twin-stick gameplay. |
 | **Stick deadzone** | 5%, **10%**, 15%, 20% | Circular radial deadzone with smooth rescaling applied to both sticks in all modes, eliminating stick drift without square-axis snapping. |
-| **Rear touch** | **On**, Off | On a handheld PS Vita in Modern gameplay, tapping the upper-right rear touchpad fires the viral gun (**Square**) and the upper-left activates speed boost (**Circle**). Outer and lower edges are ignored to avoid accidental palm touches. |
-| **Swap triggers** | **Off**, On | On PSTV or a paired DS3/DS4 controller in Modern gameplay, swaps **L1/R1** and **L2/R2** so the bumpers fire and lock on while the triggers activate viral gun and speed boost. |
+| **Rear touch actions** | **On**, Off | Handheld, Modern layout: the upper right of the rear pad locks on and strafes, the upper left boosts. The outer and lower edges are ignored. With **Off**, **Circle** still boosts, but there is no lock-on button (use **Classic** for that). |
+| **Swap triggers** | **Off**, On | Works on both handheld PS Vita and PSTV / paired DS3/DS4 controllers in Modern gameplay: on handheld, swaps **R** and **L** between Primary Gun and Viral Gun; on DS3/DS4, swaps **L1/R1** and **L2/R2** so the bumpers fire the Primary and Viral guns while the triggers lock on and boost. |
+
+## General page
+
+| Option | Values (default in bold) | What it does |
+| --- | --- | --- |
+| **Intro movies** | **Play**, Skip | **Skip** ends the logo and intro movies from the next start. Story movies are never skipped. |
 
 See [CONTROLS.md](CONTROLS.md) for the full handheld and PSTV/DS3/DS4 button tables. None of the controls options cost any speed.
+
+## Screen dimming
+
+The screen stays on while you play a mission, while a movie runs and while the game loads. In the game's menus, in pause and in the
+settings menu the Vita may dim it as usual.
 
 ## Speed features that are always on
 

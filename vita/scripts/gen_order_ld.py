@@ -8,8 +8,8 @@ Always preserves Vita crt0 startup sections at the very front:
   *(.text._init_vita_newlib)
   *(.text._free_vita_newlib)
 
-And emits each hot function using the GCC PGO .text.hot. + .text. + .text.unlikely. group:
-  *(.text.hot.<sym> .text.<sym> .text.unlikely.<sym>)
+And emits each hot function using the GCC PGO .text.hot. + .text. group (excluding .text.unlikely.):
+  *(.text.hot.<sym> .text.<sym>)
 
 Examples:
   python3 vita/scripts/gen_order_ld.py --sampler-bin sampler.bin --elf infected.elf --out order.ld
@@ -42,16 +42,18 @@ CRT0_FIRST = (
 # Pinned hot unprofiled runtime / vitaGL draw / NEON+AEABI memops / rend_arena / fast_tls routines
 # packed right after CRT0 so the draw-loop working set stays resident in Cortex-A9's 32 KiB L1I / iTLB.
 HOT_RUNTIME_PINS = (
-    # libvitaGL.a hot draw / uniform / swap routines
-    "vglDrawElementsDirect",
-    "vglUniformShadowWritten",
+    # libvitaGL.a hot draw / uniform / memory / swap routines
+    "glDrawElements",
     "_glDrawElements_CustomShadersIMPL",
+    "vglMalloc",
+    "vgl_wr_copy",
     "glUseProgram",
     "glUniform4fv",
     "glUniformMatrix4fv",
+    "glBindTexture",
+    "glVertexAttribPointer",
+    "glBufferData",
     "vglSwapBuffers",
-    "vglDrawObjects",
-    "vgl_flush_uniform_buffers",
     # vita_neon_memops.cpp / vita_aeabi_memops.S
     "__wrap_memcpy",
     "__wrap_memset",
@@ -482,7 +484,7 @@ def emit_order_ld(
     for sym in HOT_RUNTIME_PINS:
         if sym not in seen and RE_SAFE_SYM.match(sym):
             seen.add(sym)
-            lines.append(f"  *(.text.hot.{sym} .text.{sym} .text.unlikely.{sym})")
+            lines.append(f"  *(.text.hot.{sym} .text.{sym})")
     eligible: List[Tuple[str, float]] = []
     for sym, weight in ranked_syms:
         if weight < min_count:
@@ -496,7 +498,7 @@ def emit_order_ld(
     cum_weight = 0.0
     emitted = 0
     for sym, weight in eligible:
-        lines.append(f"  *(.text.hot.{sym} .text.{sym} .text.unlikely.{sym})")
+        lines.append(f"  *(.text.hot.{sym} .text.{sym})")
         emitted += 1
         cum_weight += weight
         if top_n > 0 and emitted >= top_n:

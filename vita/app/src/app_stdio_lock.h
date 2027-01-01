@@ -16,9 +16,11 @@ struct StdioLockStats {
     uint64_t open_calls = 0;     // fopen / freopen / fdopen / fclose
     uint32_t max_wait_us = 0;    // the longest a caller waited for the lock
     uint32_t max_hold_open_us = 0;   // the longest an open or close held it
+    uint32_t lock_timeouts = 0;      // 3 s waits that ran out (a slow or ended holder)
 };
 void stdio_lock_configure(bool stdio_on, bool fopen_on, bool timing_on = false);
-void stdio_lock_acquire();
+void stdio_lock_set_fatal_bypass(bool bypass);
+bool stdio_lock_acquire();
 void stdio_lock_release();
 StdioLockStats stdio_lock_stats();
 }  // namespace app

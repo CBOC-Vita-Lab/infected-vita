@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CBOC-Vita <344212538+CBOC-Vita@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 13:54:19 -0500
+Subject: [PATCH 121/134] tests: build the block hook test with a cross
+ compiler and run it under qemu-arm
+
+Like aot_diff_tests, so it runs on a PC and in CI.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt | 31 ++++++++++++++-----------------
+ 1 file changed, 14 insertions(+), 17 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index e93fd7a..6805607 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -292,7 +292,7 @@ if(PORTABLEKIT_AOT_DIFF_TESTS)
+         DEPENDS "${PORTABLEKIT_ROOT}/cmake/aot_source_salt.cmake" VERBATIM)
+     foreach(_diff_source src/coroutine src/decoder src/exec src/extra_instructions src/deflate src/elf32 src/guest_memory src/guest_prof
+             src/interpreter src/nid_registry src/program_analysis src/runtime src/sha256 src/arm_aot_analysis src/arm_emitter src/arm_aot_mem
+-            src/arm_aot_hooks src/arm_aot_vfpu src/arm_aot tests/aot_diff_tests)
++            src/arm_aot_hooks src/arm_aot_vfpu src/arm_aot tests/aot_diff_tests tests/arm_aot_block_hook_tests)
+         get_filename_component(_diff_name "${_diff_source}" NAME)
+         add_custom_command(OUTPUT "${_diff_dir}/${_diff_name}.o"
+             COMMAND "${PORTABLEKIT_ARM_CXX}" -std=c++20 -O2 -marm -march=armv7-a -mfpu=neon -mfloat-abi=hard -Wno-psabi -DPORTABLEKIT_ARM_AOT=1
+@@ -300,14 +300,20 @@ if(PORTABLEKIT_AOT_DIFF_TESTS)
+                     -c "${PORTABLEKIT_ROOT}/${_diff_source}.cpp" -o "${_diff_dir}/${_diff_name}.o"
+             DEPENDS "${PORTABLEKIT_ROOT}/${_diff_source}.cpp" ${_diff_headers} "${_diff_dir}/psprecomp_aot_source_salt.hpp"
+             COMMENT "Building ${_diff_name} for ARM" VERBATIM)
+-        list(APPEND _diff_objects "${_diff_dir}/${_diff_name}.o")
++        if(NOT _diff_source MATCHES "^tests/")
++            list(APPEND _diff_objects "${_diff_dir}/${_diff_name}.o")
++        endif()
++    endforeach()
++    # aot_diff_tests: whole programs; arm_aot_block_hook_tests: native accelerators at basic blocks and the affine_mul44 hook.
++    foreach(_diff_test aot_diff_tests arm_aot_block_hook_tests)
++        set(_diff_program "${CMAKE_BINARY_DIR}/bin/portablekit_${_diff_test}")
++        add_custom_command(OUTPUT "${_diff_program}"
++            COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
++            COMMAND "${PORTABLEKIT_ARM_CXX}" -static "${_diff_dir}/${_diff_test}.o" ${_diff_objects} -pthread -o "${_diff_program}"
++            DEPENDS ${_diff_objects} "${_diff_dir}/${_diff_test}.o" COMMENT "Linking portablekit_${_diff_test} for ARM" VERBATIM)
++        add_custom_target(portablekit_${_diff_test} ALL DEPENDS "${_diff_program}")
++        add_test(NAME portablekit_${_diff_test} COMMAND "${PORTABLEKIT_QEMU_ARM}" "${_diff_program}")
+     endforeach()
+-    add_custom_command(OUTPUT "${CMAKE_BINARY_DIR}/bin/portablekit_aot_diff_tests"
+-        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+-        COMMAND "${PORTABLEKIT_ARM_CXX}" -static ${_diff_objects} -pthread -o "${CMAKE_BINARY_DIR}/bin/portablekit_aot_diff_tests"
+-        DEPENDS ${_diff_objects} COMMENT "Linking portablekit_aot_diff_tests for ARM" VERBATIM)
+-    add_custom_target(portablekit_aot_diff_tests ALL DEPENDS "${CMAKE_BINARY_DIR}/bin/portablekit_aot_diff_tests")
+-    add_test(NAME portablekit_aot_diff_tests COMMAND "${PORTABLEKIT_QEMU_ARM}" "${CMAKE_BINARY_DIR}/bin/portablekit_aot_diff_tests")
+ endif()
+ 
+ # Save-data checks that need no game data: crypto test vectors and round trips,
+@@ -1054,15 +1060,6 @@ if(PORTABLEKIT_TEXKEY)
+     set_target_properties(texkey PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+ endif()
+ 
+-# Code of the on-device compiler, run: only in a build for ARM Linux (natively or
+-# through CMAKE_CROSSCOMPILING_EMULATOR=qemu-arm).
+-if(PSPRECOMP_BUILD_TESTS AND PORTABLEKIT_ARM_AOT AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^arm")
+-    add_executable(portablekit_arm_aot_block_hook_tests "${PORTABLEKIT_ROOT}/tests/arm_aot_block_hook_tests.cpp")
+-    target_link_libraries(portablekit_arm_aot_block_hook_tests PRIVATE psprecomp_core)
+-    set_target_properties(portablekit_arm_aot_block_hook_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+-    add_test(NAME portablekit_arm_aot_block_hook_tests COMMAND portablekit_arm_aot_block_hook_tests)
+-endif()
+-
+ # The desktop app's keys file as extension modules look keys up in it. The
+ # values of PortableKit's own keys come from crypto_keys_builtin.cpp, compiled
+ # under other names (tests/builtin_keys_renamed.cpp) beside the app's own.

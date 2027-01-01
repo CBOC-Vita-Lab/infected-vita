@@ -11,40 +11,34 @@ namespace app {
 namespace {
 
 constexpr const char kGuardFile[] = "boot_guard.txt";
-constexpr uint32_t kSafeModeThreshold = 2u;
+constexpr uint32_t kSafeModeThreshold = 2u;   // this start included
+constexpr uint32_t kSlowRunsThreshold = 3u;   // starts in a row that ended inside the first compile
 
 std::atomic<bool> g_begun{false};
 std::atomic<bool> g_healthy{false};
 std::atomic<bool> g_safe_mode{false};
 std::atomic<uint32_t> g_attempts{0};
+std::atomic<uint32_t> g_slow_runs{0};
+std::atomic<bool> g_in_slow{false};
 
-uint32_t parse_attempts(const char* text, size_t len) {
-    if (!text || len == 0) return 0;
-    const char* p = text;
-    const char* end = text + len;
-    // Accept "attempts=<N>" or a bare unsigned integer "<N>".
-    const char* key = "attempts=";
+// The number after `key` ("attempts=" / "slow="), 0 when absent.
+uint32_t parse_count(const char* text, size_t len, const char* key) {
+    if (!text) return 0;
     const size_t key_len = strlen(key);
-    while (p < end) {
-        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) ++p;
-        if (p >= end) break;
-        if ((size_t)(end - p) >= key_len && memcmp(p, key, key_len) == 0) {
-            p += key_len;
-            break;
-        }
-        if (*p >= '0' && *p <= '9') break;
-        while (p < end && *p != '\n') ++p;
+    for (size_t i = 0; i + key_len <= len; ++i) {
+        if ((i != 0 && text[i - 1] != '\n') || memcmp(text + i, key, key_len) != 0) continue;
+        uint32_t v = 0;
+        for (size_t j = i + key_len; j < len && text[j] >= '0' && text[j] <= '9' && v <= 1000u; ++j) v = v * 10u + (uint32_t)(text[j] - '0');
+        return v > 1000u ? 1000u : v;
     }
-    if (p >= end) return 0;
-    char buf[32];
-    size_t n = 0;
-    while (p < end && *p >= '0' && *p <= '9' && n + 1 < sizeof(buf)) {
-        buf[n++] = *p++;
-    }
-    buf[n] = '\0';
-    if (n == 0) return 0;
-    const unsigned long val = strtoul(buf, nullptr, 10);
-    return val > 1000ul ? 1000u : static_cast<uint32_t>(val);
+    return 0;
+}
+
+void write_marker(uint32_t attempts, uint32_t slow) {
+    char buf[64];
+    const int n = snprintf(buf, sizeof(buf), "attempts=%u\nslow=%u\n", (unsigned)attempts, (unsigned)slow);
+    if (n > 0 && !plat::file_write_all(plat::Root::Data, kGuardFile, buf, static_cast<size_t>(n)))
+        plat::logf("boot_guard: warning: failed to write %s", kGuardFile);
 }
 
 }  // namespace
@@ -58,24 +52,19 @@ bool boot_guard_begin(BootGuardState* out_state) {
         return g_safe_mode.load(std::memory_order_acquire);
     }
 
-    uint32_t prev = 0;
+    uint32_t prev = 0, slow = 0;
     void* raw = nullptr;
     size_t raw_size = 0;
     if (plat::file_read_all(plat::Root::Data, kGuardFile, &raw, &raw_size)) {
-        prev = parse_attempts(static_cast<const char*>(raw), raw_size);
+        prev = parse_count(static_cast<const char*>(raw), raw_size, "attempts=");
+        slow = parse_count(static_cast<const char*>(raw), raw_size, "slow=");
         free(raw);
     }
 
     const uint32_t attempts = prev + 1u;
-    const bool safe_mode = attempts >= kSafeModeThreshold;
-
-    char buf[64];
-    const int n = snprintf(buf, sizeof(buf), "attempts=%u\n", (unsigned)attempts);
-    if (n > 0) {
-        if (!plat::file_write_all(plat::Root::Data, kGuardFile, buf, static_cast<size_t>(n))) {
-            plat::logf("boot_guard: warning: failed to write %s", kGuardFile);
-        }
-    }
+    const bool safe_mode = attempts >= kSafeModeThreshold || slow >= kSlowRunsThreshold;
+    g_slow_runs.store(slow, std::memory_order_release);
+    write_marker(attempts, slow);
 
     g_attempts.store(attempts, std::memory_order_release);
     g_safe_mode.store(safe_mode, std::memory_order_release);
@@ -105,6 +94,17 @@ void boot_guard_mark_healthy() {
             plat::logf("boot_guard: warning: could not remove %s", kGuardFile);
         }
     }
+}
+
+void boot_guard_slow_begin() {
+    if (!g_begun.load(std::memory_order_acquire) || g_healthy.load(std::memory_order_acquire)) return;
+    if (g_in_slow.exchange(true, std::memory_order_acq_rel)) return;
+    write_marker(g_attempts.load() - 1u, g_slow_runs.load() + 1u);
+}
+
+void boot_guard_slow_end() {
+    if (!g_in_slow.exchange(false, std::memory_order_acq_rel) || g_healthy.load(std::memory_order_acquire)) return;
+    write_marker(g_attempts.load(), g_slow_runs.load());
 }
 
 bool boot_guard_is_safe_mode() {

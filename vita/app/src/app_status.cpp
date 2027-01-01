@@ -19,6 +19,7 @@
 #include "platform.h"
 #include "progress_beat.h"
 #include "vita_rend_arena.h"
+#include "app_prof.h"
 
 #include "psprecomp/allegrex_context.hpp"
 #include "psprecomp/exec.hpp"
@@ -31,6 +32,9 @@
 #include "settings/port_settings.hpp"
 #include "infected_bot.hpp"
 #include "infected_tuning.hpp"
+#if defined(INFECTED_AOT_ONLY)
+#include "infected_native.hpp"
+#endif
 #include "hle/hle_common.hpp"
 #include "kernel/kernel.hpp"
 #include "kernel/iso_image.hpp"
@@ -340,12 +344,12 @@ void report(const char* why) {
     char line[1300];
     snprintf(line, sizeof(line),
              "[stat] %s t=%.0fs flips=%llu(+%llu) presented=%llu(+%llu) frame=%.1fms ge=%s%.0f%% | ms/frame guest=%.1f hle=%s gewalk=%.1f (vertex=%.1f) glsubmit=%.1f present=%.1f "
-             "decode=%.1f audio=%.1f io=%.1f idle=%.1f (gesync=%.1f flipwait=%.1f) | splitwait=%.1f walkidle=%.1f glidle=%.1f | draws/f=%u gl_draws/f=%u | switches/s=%.0f calls/f lean=%.0f interp=%.0f hle=%.0f | audio q=%u underruns=%llu(+%llu) snd fill=%llu silent=%llu lost=%llu rst=%llu over=%llu lead=%lld ppm=%d | skip=%llu catchup=%d lag=%.1fms",
+             "decode=%.1f decode_bg=%.1f audio=%.1f io=%.1f idle=%.1f (gesync=%.1f flipwait=%.1f) | splitwait=%.1f walkidle=%.1f glidle=%.1f | draws/f=%u gl_draws/f=%u | switches/s=%.0f calls/f lean=%.0f interp=%.0f hle=%.0f | audio q=%u underruns=%llu(+%llu) snd fill=%llu silent=%llu lost=%llu rst=%llu over=%llu lead=%lld ppm=%d | skip=%llu catchup=%d lag=%.1fms",
              why, now.t_us / 1e6, (unsigned long long)now.flips, (unsigned long long)df, (unsigned long long)now.presented,
              (unsigned long long)(now.presented - g_last.presented), frame_ms, ge_label,
              frame_ms > 0 ? 100.0 * (split_on ? gl_busy_ms : ge_busy_ms) / frame_ms : 0.0, guest < 0 ? 0.0 : guest,
              cfg_bool("stats_hle", false) ? "on" : "off", gewalk < 0 ? 0.0 : gewalk, ms[phase::GeVertex], ms[phase::GlSubmit], ms[phase::Present],
-             ms[phase::Decode] + ms[phase::DecodeBg],
+             ms[phase::Decode], ms[phase::DecodeBg],   // decode= is the game thread's; decode_bg= is decoded ahead on another core
              ms[phase::Audio], ms[phase::IsoRead], ms[phase::Idle], ms[phase::GeSync], ms[phase::FlipWait], ms[phase::SplitWait], ms[phase::WalkIdle], ms[phase::GlIdle], draws_pf, gl_pf, (now.switches - g_last.switches) / dt,
              (now.lean_calls - g_last.lean_calls) / frames, (now.interp_calls - g_last.interp_calls) / frames, (now.hle_calls - g_last.hle_calls) / frames,
              plat::audio_is_open() ? (unsigned)plat::audio_queued_frames() : 0u, (unsigned long long)now.underruns,
@@ -415,10 +419,10 @@ void report(const char* why) {
         const plat::PowerStats ps = plat::power_stats();
         const plat::Core3Stats c3 = plat::core3_stats();
         plat::logf("[stab] audio underruns=%llu(%llu frames) cushion=%llu fades=%u pump_late=%u port_reopens=%u(fail %u) | log %s queued=%llu dropped=%llu maxq=%u | "
-                   "stdio locked=%llu opens=%llu wait<=%uus openhold<=%uus | iso reopens=%llu(fail %llu) | power ticks=%llu suspends=%u resumes=%u clock_after=%dMHz | core3 tries=%d late=%u moved=%u",
+                   "stdio locked=%llu opens=%llu wait<=%uus openhold<=%uus timeouts=%u | iso reopens=%llu(fail %llu) | power ticks=%llu suspends=%u resumes=%u clock_after=%dMHz | core3 tries=%d late=%u moved=%u",
                    (unsigned long long)snd.underruns, (unsigned long long)snd.underrun_frames, (unsigned long long)snd.cushion, as.fades, as.late_periods,
                    as.port_reopens, as.port_reopen_failures, ls.async ? "async" : "sync", (unsigned long long)ls.queued, (unsigned long long)ls.dropped,
-                   ls.max_depth, (unsigned long long)sl.locked_calls, (unsigned long long)sl.open_calls, sl.max_wait_us, sl.max_hold_open_us,
+                   ls.max_depth, (unsigned long long)sl.locked_calls, (unsigned long long)sl.open_calls, sl.max_wait_us, sl.max_hold_open_us, sl.lock_timeouts,
                    (unsigned long long)portablekit::IsoImage::reopen_total(), (unsigned long long)portablekit::IsoImage::reopen_failed_total(),
                    (unsigned long long)plat::power_tick_count(), ps.suspends, ps.resumes, ps.mhz_after_resume, c3.probe_tries, c3.late_periods, c3.threads_moved);
         InfectedArenaStats arena{};
@@ -435,6 +439,20 @@ void report(const char* why) {
                        have_stream ? "on" : "off",
                        (unsigned)(s6[2] >> 10), (unsigned)(s6[0] >> 10),
                        (unsigned)s6[3], (unsigned)s6[4], (unsigned)(s6[5] >> 10));
+        }
+    }
+    {
+        // Every tenth report: the native loops (port/host/infected_native.cpp), calls run natively / left to the original code,
+        // and the game's per-frame delays not slept because the frame was late (GameProfile::late_frame_delay_return).
+        static uint32_t native_ticks = 0;
+        if (native_ticks++ % 10u == 0u || (why && strcmp(why, "final") == 0)) {
+#if defined(INFECTED_AOT_ONLY)
+            const std::string native = infected::native::stats();
+#else
+            const std::string native;
+#endif
+            plat::logf("[native] handled/original: %s | late delays skipped=%u (%.1f ms)", native.empty() ? "none installed" : native.c_str(),
+                       (unsigned)kernel().late_delays_skipped(), kernel().late_delay_us() / 1000.0);
         }
     }
     static uint32_t flush_ticks = 0;
@@ -742,9 +760,10 @@ void set_runtime(void* runtime) {
         g_trace_left = (uint32_t)cfg_int("trace_hle", 0);
         g_hle_top = (int)cfg_int("hle_top", 0);
         // The pre-import hook is the watchdog's source of "last call" too, so it is always installed (three relaxed stores per import).
-        psprecomp::set_runtime_pre_import_hook(on_import);
+        if (!app::prof::install_hle_hooks(on_import)) psprecomp::set_runtime_pre_import_hook(on_import);
     } else {
         psprecomp::set_runtime_pre_import_hook(nullptr);
+        app::prof::remove_hle_hooks();
     }
 }
 

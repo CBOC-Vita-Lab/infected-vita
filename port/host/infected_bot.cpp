@@ -28,12 +28,14 @@ constexpr std::uint32_t kPlayerVtable = 0x08ACE3CCu;  // CInfectedPlayer, word a
 constexpr std::uint32_t kPausedMode = 0x08AACAFCu;     // engine mode word: 1 running, 2 paused by a tutorial dialog
 constexpr std::uint32_t kPoolRegistry = 0x09EAC5E4u;  // allocator table, pointer per id; id 1 = Npc
 
+constexpr std::uint32_t kPlayerCtrlSingleton = 0x08ACE57Cu, kPlayerCtrlVtable = 0x08AD16E0u;  // as in infected_controls.cpp
+
+// The player controller points at the player (+0x258). Not a scan of guest RAM: that stalled the game for a quarter of a second.
 std::uint32_t find_player() {
-    // the player object is the only one with this vtable word at +0x14
-    const auto *words = reinterpret_cast<const std::uint32_t *>(PK_GUEST_TO_HOST(kRamLo));
-    for (std::uint32_t a = kRamLo; a < kRamHi - 0x600u; a += 4u)
-        if (words[((a - kRamLo) >> 2) + 5u] == kPlayerVtable) return a;
-    return 0u;
+    const std::uint32_t ctrl = rd32(kPlayerCtrlSingleton);
+    if (!in_ram(ctrl) || rd32(ctrl + 4u) != kPlayerCtrlVtable) return 0u;
+    const std::uint32_t player = rd32(ctrl + 0x258u);
+    return in_ram(player) && rd32(player + 0x14u) == kPlayerVtable ? player : 0u;
 }
 
 std::vector<std::uint32_t> live_npcs() {
