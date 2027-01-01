@@ -1,13 +1,14 @@
 # Status
 
-What runs, where it was verified on real retail PS Vita hardware, and what remains open. Dates are 2026. All console numbers come directly from the game's own `log.txt` (`[stat]`, `[play]`, `[vgl]`, `[mem-fast]`, and `[controls]` lines).
+What runs, where it was verified on real retail PS Vita hardware, and what remains open. Dates are 2026 unless a year is given. All console numbers come directly from the game's own `log.txt` (`[stat]`, `[play]`, `[vgl]`, `[mem-fast]`, and `[controls]` lines).
 
 ## Version 2.2
 
 | What | State |
 | --- | --- |
 | Mission 1, combat, 500 MHz with the fourth core | 56.6 fps (61 s of automatic play, 29 December) |
-| Mission 2, combat, same console | 56.4 and 55.9 fps in two runs of 43 s. The first 2.2 test build on the same scene: 38.7 fps |
+| Mission 2, combat, same console | 57.0 fps over 55 s (the released code, 1 January 2027); 56.4 and 55.9 fps in two runs of 43 s before the last fix. The first 2.2 test build on the same scene: 38.7 fps |
+| Mission 2, combat, without the fourth core (`core3=0`) | 49.0 fps over 51 s (the released code, 1 January 2027) |
 | Longest run on the console | 357 s in mission 2: 52.6 fps on average over 305 s of combat, no crash, 8 screenshots right |
 | Start time | about 3 s to the game; about 25 s for the first start after installing or updating |
 | Check of the remembered drawing state (`gl_memo_verify=1`) | 2.08 million draws compared on the console, 0 differences |

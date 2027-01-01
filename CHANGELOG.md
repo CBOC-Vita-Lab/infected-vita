@@ -1,6 +1,6 @@
 # What's New
 
-## Version 2.2 — December 29, 2026
+## Version 2.2 — January 1, 2027
 
 **Fire both guns from the shoulder buttons, and get a steadier, more dependable game.**
 
